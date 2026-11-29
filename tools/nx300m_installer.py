@@ -110,8 +110,11 @@ def uninstall_mod(card, identity):
     entry = safe_path(card, 'autoexec.sh')
     mod = safe_path(card, 'nx300m-mod')
     info = json.loads((FIRST / 'manifest.json').read_text(encoding='utf-8'))
-    expected = info['files']['autoexec.sh']['sha256']
-    if not entry.is_file() or checksum(entry.read_bytes()) != expected:
+    expected = {
+        info['files']['autoexec.sh']['sha256'],
+        '4dbc6e4e853889bb1544da1d3cd9a0d73bd4167ba38f350b2f76a448664000de',
+    }
+    if not entry.is_file() or checksum(entry.read_bytes()) not in expected:
         raise ValueError('启动脚本与本工具不匹配，无法自动卸载；请保留现有脚本。')
     if not mod.is_dir() or not safe_path(card, 'nx300m-mod/mfw-service-entry.sh').is_file():
         raise ValueError('未找到可识别的 MOD 目录。')
