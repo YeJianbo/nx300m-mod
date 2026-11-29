@@ -72,6 +72,25 @@ backend_value() {
     fi
 }
 backend_value
+# Pause is often called when preview is already stopped (for example the LUT
+# engine's disable path after a previous pause, or a repeated panel toggle).
+# Starting the identity scan, private job and loader would ptrace-stop every
+# camera thread for a no-op (about 235 ms). Serialize this decision with enable
+# through the same preview lock, then return without touching the target. A
+# backend marker or unresolved guard still takes the full stop path.
+if [ "$command" = pause ] && [ -z "$value" ] &&
+   [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+    [ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
+    exec 9>/tmp/nx300m-smartfilter-preview.lock
+    flock -n 9 || fail 'another preview operation is running'
+    backend_value
+    if [ -z "$value" ] && [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        printf 'LUT_PREVIEW_PAUSED already=1\n'
+        exit 0
+    fi
+    flock -u 9 || :
+    exec 9>&-
+fi
 if [ "$command" = sync ]; then
     [ "$value" = smartfilter ] || fail 'continuous S2 is not enabled; sync does not enable it'
 fi

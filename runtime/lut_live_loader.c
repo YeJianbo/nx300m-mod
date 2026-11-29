@@ -524,10 +524,58 @@ static int inspect(unsigned pid) {
     /* Exit 0 means the read-only admission checks passed, never installation. */
     return identity&&camera&&iq_ok&&udd_ok&&abi&&code&&(slots||ram_hooks)&&!conflict?0:2;
 }
+/* Read-only admission prewarm: hash and cache the stock executable/libraries
+ * while every camera thread keeps running. It deliberately stops before
+ * attach_all(), so no ptrace stop, target memory read or slot write occurs. */
+static int admission_prewarm(unsigned pid,int fixture) {
+    char path[128],exe[512];
+    struct thread identity;unsigned long long start=0,at=now_ms();
+    struct image iq={0},udd={0},libc={0};iq.fd=udd.fd=libc.fd=-1;
+    struct stat64 app_file,check_file,iq_file,udd_file,libc_file;
+    int rc=3,appfd=-1;
+    if(!task_identity(pid,pid,&identity)){fprintf(stderr,"Prewarm: target identity unavailable.\n");return 3;}
+    start=identity.start;
+    admission_cache_begin(pid,start,fixture);
+    snprintf(path,sizeof path,"/proc/%u/exe",pid);ssize_t len=readlink(path,exe,sizeof exe-1);
+    if(len<0){fprintf(stderr,"Prewarm: target executable unavailable.\n");goto done;}
+    exe[len]=0;
+    if(fixture?(strcmp(base(exe),"lut_live_fixture.arm")&&strcmp(base(exe),"smartfilter_fixture.arm")):
+       strcmp(base(exe),"di-camera-app-nx300")){fprintf(stderr,"Prewarm: unexpected target executable.\n");goto done;}
+    if(!start||!load_maps(pid)){fprintf(stderr,"Prewarm: target maps unavailable.\n");goto done;}
+    int iq_mapped=0,udd_mapped=0;
+    for(unsigned i=0;i<nmaps;i++){if(strstr(maps[i].path,"libiq-fw-slpcam.so"))iq_mapped=1;
+        if(strstr(maps[i].path,"libudd.so.3.1"))udd_mapped=1;}
+    if(!iq_mapped||!udd_mapped){fprintf(stderr,"Prewarm: stock libraries not mapped yet.\n");rc=75;goto done;}
+    appfd=open(path,O_RDONLY|O_CLOEXEC);
+    int exact=appfd>=0&&!__fxstat64(3,appfd,&app_file)&&
+        (fixture||admission_file_hash(appfd,STOCK_APP_SIZE,STOCK_APP_SHA))&&
+        !__fxstat64(3,appfd,&check_file)&&same_admitted_file(&app_file,&check_file);
+    if(appfd>=0){close(appfd);appfd=-1;}
+    if(!exact){fprintf(stderr,"Prewarm: camera executable admission failed.\n");goto done;}
+    iq.fd=udd.fd=libc.fd=-1;
+    int iq_ok=image_open(pid,"libiq-fw-slpcam.so",STOCK_IQ_SIZE,STOCK_IQ_SHA,&iq);
+    int udd_ok=image_open(pid,"libudd.so.3.1",STOCK_UDD_SIZE,STOCK_UDD_SHA,&udd);
+    int libc_ok=image_open(pid,"libc-2.13.so",STOCK_LIBC_SIZE,STOCK_LIBC_SHA,&libc);
+    if(!libc_ok)libc_ok=image_open(pid,"libc.so.6",STOCK_LIBC_SIZE,STOCK_LIBC_SHA,&libc);
+    if(!iq_ok||!udd_ok||!libc_ok||!dynamic_abi(&iq)||
+       __fxstat64(3,iq.fd,&iq_file)||__fxstat64(3,udd.fd,&udd_file)||__fxstat64(3,libc.fd,&libc_file)) {
+        fprintf(stderr,"Prewarm: stock image admission failed.\n");goto done;
+    }
+    admission_cache_save();
+    fprintf(stderr,"Still control admission prewarm: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u; no attach\n",
+        admission_cache_hits?"cached_file_identity":"full_hash",now_ms()-at,admission_cache_hits,admission_cache_misses);
+    rc=0;
+done:
+    if(appfd>=0)close(appfd);
+    if(iq.fd>=0)close(iq.fd);
+    if(udd.fd>=0)close(udd.fd);
+    if(libc.fd>=0)close(libc.fd);
+    return rc;
+}
 int main(int argc,char **argv) {
     const char *command="status";unsigned pid=0;int next=1;
     if(argc>1&&argv[1][0]!='-'){command=argv[1];next=2;}
-    if(strcmp(command,"status")&&strcmp(command,"apply")&&strcmp(command,"restore")&&strcmp(command,"restore-known")){fprintf(stderr,"usage: lut_live_loader.arm [status|apply|restore|restore-known] --pid PID\n");return 64;}
+    if(strcmp(command,"status")&&strcmp(command,"admission-prewarm")&&strcmp(command,"apply")&&strcmp(command,"restore")&&strcmp(command,"restore-known")){fprintf(stderr,"usage: lut_live_loader.arm [status|admission-prewarm|apply|restore|restore-known] --pid PID\n");return 64;}
     const char *blob=NULL,*root=NULL;int fixture=0;
     for(int i=next;i<argc;i++){
         if(!strcmp(argv[i],"--fixture")){fixture=1;continue;}
@@ -540,11 +588,12 @@ int main(int argc,char **argv) {
     }
     if(!pid)goto usage;
     if(!strcmp(command,"status")){if(blob||root||fixture)goto usage;return inspect(pid);}
+    if(!strcmp(command,"admission-prewarm")){if(blob||root)goto usage;return admission_prewarm(pid,fixture);}
     if(!strcmp(command,"restore")){if(blob||root)goto usage;return supervised_mutate(pid,command,NULL,NULL,fixture);}
     if(!blob||!root||root[0]!='/'||strlen(root)>160||strstr(root,"..")||strstr(root,"//"))goto usage;
     for(const char *p=root;*p;p++)if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='/'||*p=='_'||*p=='-'||*p=='.'))goto usage;
     if(!strcmp(command,"apply")&&!wait_for_liveview("RAM LUT",pid,12000,fixture))return 75;
     return supervised_mutate(pid,command,blob,root,fixture);
 usage:
-    fprintf(stderr,"usage: lut_live_loader.arm [status|apply|restore|restore-known] --pid PID [--blob FILE --root DIR] [--fixture]\n");return 64;
+    fprintf(stderr,"usage: lut_live_loader.arm [status|admission-prewarm|apply|restore|restore-known] --pid PID [--blob FILE --root DIR] [--fixture]\n");return 64;
 }

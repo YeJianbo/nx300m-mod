@@ -115,6 +115,13 @@ def prepare(*, lut_method=DEFAULT_METHOD):
             or hashlib.sha256(panel_binary).hexdigest() != entry_checked.get('candidate_sha256')):
         raise RuntimeError('Panel differs from its checked in-process LUT navigation')
     sources = {
+        # The production and diagnostic loaders are one build. Package both
+        # paths from the same tested bytes: a stale ipcs-diagnostic blob was
+        # observed on 2026-11-29 while the production pair had already moved
+        # to build 3764882799, making enable-s2 report "invalid native module".
+        'bin/smartfilter_loader.arm': ('bin/smartfilter_loader.arm', BASE/'smartfilter_loader.arm'),
+        'bin/smartfilter_probe_launcher.arm': ('bin/smartfilter_probe_launcher.arm', BASE/'smartfilter_probe_launcher.arm'),
+        'lib/smartfilter_ram.bin': ('smartfilter_ram.bin', BASE/'smartfilter_ram.bin'),
         'ipcs-diagnostic/bin/smartfilter_loader.arm': ('bin/smartfilter_loader.arm', BASE/'smartfilter_loader.arm'),
         'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': ('bin/smartfilter_probe_launcher.arm', BASE/'smartfilter_probe_launcher.arm'),
         'ipcs-diagnostic/lib/smartfilter_ram.bin': ('smartfilter_ram.bin', BASE/'smartfilter_ram.bin'),
@@ -132,6 +139,11 @@ def prepare(*, lut_method=DEFAULT_METHOD):
         if data != (vm/'source-files'/tested).read_bytes():
             raise RuntimeError('Diagnostic differs from checked ARM bytes: '+target)
         package['nx300m-mod/'+target] = data
+    for relative in ('bin/smartfilter_loader.arm', 'bin/smartfilter_probe_launcher.arm',
+                     'lib/smartfilter_ram.bin'):
+        if (package['nx300m-mod/'+relative] !=
+                package['nx300m-mod/ipcs-diagnostic/'+relative]):
+            raise RuntimeError('Production/diagnostic pair differs before card write: '+relative)
     package['nx300m-mod/bin/nxui.arm'] = panel_binary
     package['nx300m-mod/lenses.txt'] = (ROOT/'mod/deployment/mfw/lenses.txt').read_bytes()
     package['nx300m-mod/REFERENCE_IMAGES.txt'] = (ROOT/'mod/metol/assets/README.md').read_bytes()
@@ -228,15 +240,19 @@ def deploy(package, report, serial, select_look=None):
             raise RuntimeError('Requested startup LUT is not in the checked package')
         package['nx300m-mod/.state/lut-choice'] = (
             '1 /mnt/mmc/'+table+' 100\n').encode('ascii')
-    baseline = {name: (root/name).read_bytes() for name in (
-        'nx300m-mod/bin/smartfilter_loader.arm', 'nx300m-mod/lib/smartfilter_ram.bin',
-        'autoexec.sh')}
+    baseline_autoexec = (root/'autoexec.sh').read_bytes()
     card.OUT = OUT
     card.deploy(package, stamp, serial, preserve_autoexec=True,
                 retire_markers=('nx300m-mod/PREVIEW_QUICK_PANEL',))
-    for name, data in baseline.items():
-        if (root/name).read_bytes() != data:
-            raise RuntimeError('Baseline/looks/startup unexpectedly changed: '+name)
+    if (root/'autoexec.sh').read_bytes() != baseline_autoexec:
+        raise RuntimeError('Startup script unexpectedly changed')
+    for relative in ('bin/smartfilter_loader.arm', 'bin/smartfilter_probe_launcher.arm',
+                     'lib/smartfilter_ram.bin'):
+        main = root/'nx300m-mod'/relative
+        diagnostic = root/'nx300m-mod/ipcs-diagnostic'/relative
+        if main.read_bytes() != diagnostic.read_bytes() or \
+                main.read_bytes() != package['nx300m-mod/'+relative]:
+            raise RuntimeError('Production/diagnostic pair differs after card write: '+relative)
     path = OUT/'reader'/('card-'+serial)/stamp/'report.json'
     deployed = json.loads(path.read_text(encoding='utf-8'))
     for key in ('shortcuts_enabled','menu_shortcut','custom_shortcut','fn_shortcut'):

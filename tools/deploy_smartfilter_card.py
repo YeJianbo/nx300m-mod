@@ -216,6 +216,23 @@ def main():
         if 'nx300m-mod/' + name not in package and not (Path('H:/nx300m-mod') / name).is_file():
             raise RuntimeError('Missing current RAM runtime asset: ' + name)
     package['nx300m-mod/runtime-files.list'] = ('\n'.join(sorted(set(manifest) | required)) + '\n').encode('ascii')
+    # A production write must not leave the diagnostic marker pointing at a
+    # different loader/blob build. This exact mismatch made enable-s2 report an
+    # invalid native module on 2026-11-29 until the diagnostic pair was replaced.
+    # Refuse before any card write; remove the marker or deploy the matched pair.
+    diagnostic_marker = Path('H:/nx300m-mod/IPCS_OPEN_DIAGNOSTIC')
+    for relative in ('bin/smartfilter_loader.arm', 'bin/smartfilter_probe_launcher.arm',
+                     'lib/smartfilter_ram.bin'):
+        candidate = package.get('nx300m-mod/' + relative)
+        diagnostic = Path('H:/nx300m-mod/ipcs-diagnostic') / relative
+        if candidate is not None:
+            if diagnostic.is_file() and candidate != diagnostic.read_bytes():
+                raise RuntimeError(
+                    'Production/diagnostic pair differs; remove the diagnostic marker or deploy '
+                    'matched assets before writing: ' + relative)
+            if diagnostic_marker.exists() and not diagnostic.is_file():
+                raise RuntimeError(
+                    'Diagnostic marker is present but its paired asset is missing: ' + relative)
     card.OUT = BASE
     card.deploy(package, stamp, serial, preserve_autoexec=True)
     output = BASE / 'reader' / ('card-' + serial) / stamp

@@ -130,7 +130,7 @@ static int liveview_ready_snapshot(unsigned pid,unsigned *state,unsigned *native
      * already passed. */
     return (native==7||native==2231780)&&*videosrc>=1&&*udd>=2?1:0;
 }
-static int wait_for_liveview(const char *owner,unsigned pid,unsigned timeout_ms,int fixture) {
+static int __attribute__((unused)) wait_for_liveview(const char *owner,unsigned pid,unsigned timeout_ms,int fixture) {
     if(fixture)return 1;
     unsigned long long deadline=core_now_ms()+timeout_ms,last=~0ULL;
     for(;;) {

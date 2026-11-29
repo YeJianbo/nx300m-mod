@@ -92,7 +92,12 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
     result=subprocess.run(['wsl.exe','-d','Debian','-u','root','-e','sh','-s'],input=script.encode(),capture_output=True)
     (OUT/'build.log').write_bytes(result.stdout+result.stderr)
     if result.returncode: raise RuntimeError(f'ARM build exit {result.returncode}: '+result.stderr.decode(errors='replace'))
-    report=dict(build_exit_code=0,artifact=str(target),stock=record,offsets=values,blob_bytes=len(blob),
+    built=ELFFile(io.BytesIO(target.read_bytes()))
+    versions=built.get_section_by_name('.gnu.version_r')
+    required=[a.name for _,aux in versions.iter_versions() for a in aux] if versions else []
+    if any(n.startswith('GLIBC_') and tuple(map(int,n[6:].split('.')))>(2,13) for n in required):
+        raise ValueError('Newer glibc ABI leaked into settings animation loader')
+    report=dict(build_exit_code=0,artifact=str(target),required_versions=required,stock=record,offsets=values,blob_bytes=len(blob),
                 no_firmware_writes=True,no_exposure_code=True,physical_camera_verified=False)
     (OUT/'build-report.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(report,indent=2))

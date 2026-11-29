@@ -3,6 +3,7 @@ import base64
 import gzip
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'outputs/review/2026-11-06-first-install-card-stall/lut-off/vm'
 BASE = ROOT / 'outputs/deployment/smartfilter-session/preview-navigation-vm'
 SOCKET = '/tmp/nx300m-off-private'
+CYCLES = int(os.environ.get('NX_LUT_OFF_CYCLES', '2'))
 PROBE = ram.PROBE[:ram.PROBE.index('request original-mode 2')] + r'''
 NX300M_MFW_RAM_BASE=/tmp/nx300m-off
 RUNTIME=$NX300M_MFW_RAM_BASE/runtime
@@ -45,14 +47,35 @@ export NX300M_MFW_RAM_BASE NX300M_MOD_ROOT="$RUNTIME" NX_STATE_DIR="$STATE" NX_S
 export NX300M_MOD_SOURCE_ROOT=/perf NX300M_MOD_SOURCE_ID=$(stat -c '%d:%i' /perf) NX_FN_KEY_LOG=/perf/fn-key.log
 export NX_LUT_VM_PID="$pid"
 ENGINE=$RUNTIME/bin/lut_engine.arm
-for cycle in 1 2; do
+# P0 admission prewarm: read-only, no attach, and the following apply must use
+# the same cached file identity instead of hashing in its stop window.
+prewarm_t0=$(cut -d' ' -f1 /proc/uptime)
+"$RUNTIME/bin/lut_live_loader.arm" admission-prewarm --pid "$pid" --fixture > prewarm.json 2> prewarm.stderr
+prewarm_rc=$?
+prewarm_t1=$(cut -d' ' -f1 /proc/uptime)
+printf '%s %s\n' "$prewarm_t0" "$prewarm_t1" > prewarm.elapsed
+[ "$prewarm_rc" = 0 ]
+grep -q 'No attach\|no attach' prewarm.stderr
+grep -q 'TracerPid:[[:space:]]*0' /proc/$pid/status
+! ls /var/run/nx300m-lut-worker-*.log >/dev/null 2>&1
+for cycle in CYCLE_LIST; do
     # Preview is explicitly enabled below; automatic boot restoration is
     # exercised separately by probe_lut_lifecycle_vm.py.
     NX300M_LUT_SKIP_PREVIEW_SYNC=1 NX300M_MOD_ROOT=/perf "$ENGINE" apply current-mono 100 > "on-$cycle.json" 2> "on-$cycle.stderr"
+    grep -q 'Still control admission: cached_file_identity' "on-$cycle.json" "on-$cycle.stderr"
     /bin/sh "$RUNTIME/smartfilter-preview.sh" enable-s2 > "preview-$cycle.json" 2> "preview-$cycle.stderr"
     request "render-$cycle" 100
     request "stream-$cycle" 116
     NX300M_MOD_ROOT=/perf "$ENGINE" disable > "off-$cycle.json" 2> "off-$cycle.stderr"
+    # Pause must be idempotent once the backend marker is gone: no identity
+    # scan, private job, loader or target stop window.
+    pause_t0=$(cut -d' ' -f1 /proc/uptime)
+    /bin/sh "$RUNTIME/smartfilter-preview.sh" pause > "pause-idempotent-$cycle.json" 2> "pause-idempotent-$cycle.stderr"
+    pause_t1=$(cut -d' ' -f1 /proc/uptime)
+    printf '%s %s\n' "$pause_t0" "$pause_t1" > "pause-idempotent-$cycle.elapsed"
+    grep -q 'LUT_PREVIEW_PAUSED already=1' "pause-idempotent-$cycle.json"
+    ! grep -q 'SF_STAGE.*stage=identity' "pause-idempotent-$cycle.stderr"
+    ! grep -q 'Target stop window' "pause-idempotent-$cycle.stderr"
     request "stream-stopped-$cycle" 117
     [ ! -e /var/run/nx300m-preview-backend ]
     [ ! -e /var/run/nx300m-lut-selection ]
@@ -73,7 +96,7 @@ for cycle in 1 2; do
     cat /proc/$pid/status > "target-$cycle.status"
 done
 echo LUT_OFF_ARM_PASSED
-'''
+'''.replace('CYCLE_LIST', ' '.join(str(i) for i in range(1, CYCLES + 1)))
 
 
 def call(action, command='', vm_timeout=180):
@@ -139,7 +162,7 @@ def run():
             time.sleep(.5)
         else:
             raise TimeoutError('ARM boot timeout')
-        result = call('exec', '/bin/sh /arm-vm/mfw-probe.sh')
+        result = call('exec', '/bin/sh /arm-vm/mfw-probe.sh', vm_timeout=max(180, CYCLES*90))
         arm_vm.write_json(OUT/'execution.json', result)
         boundary.OUT=OUT
         boundary.call=call
@@ -147,7 +170,7 @@ def run():
         if result['exit_code'] or 'LUT_OFF_ARM_PASSED' not in result['output']:
             raise RuntimeError('Off probe failed; see execution.json and guest evidence')
         windows=[]
-        for cycle in (1, 2):
+        for cycle in range(1, CYCLES + 1):
             text=(guest/f'off-{cycle}.json').read_text()+(guest/f'off-{cycle}.stderr').read_text()
             assert 'operation=pause phase=end rc=0' in text
             assert 'operation=restore phase=end rc=0' in text
@@ -156,10 +179,26 @@ def run():
             assert re.search(r'TracerPid:\s+0\b', (guest/f'target-{cycle}.status').read_text())
             session=next(json.loads(line) for line in (guest/f'stopped-{cycle}.json').read_text().splitlines() if '"type":"ipcs_session"' in line)
             assert session['held']==0 and session['opens']==session['closes']
-        assert len(windows)==2
-        report.update(passed=True, cycles=2, original_still_slots_restored=True,
+        assert len(windows)==CYCLES
+        prewarm_text=(guest/'prewarm.stderr').read_text()
+        assert 'no attach' in prewarm_text and 'full_hash' in prewarm_text
+        p0,p1=(float(v) for v in (guest/'prewarm.elapsed').read_text().split())
+        pause_ms=[]
+        for cycle in range(1, CYCLES + 1):
+            assert 'cached_file_identity' in ((guest/f'on-{cycle}.json').read_text()+
+                                             (guest/f'on-{cycle}.stderr').read_text())
+            assert 'already=1' in (guest/f'pause-idempotent-{cycle}.json').read_text()
+            q0,q1=(float(v) for v in (guest/f'pause-idempotent-{cycle}.elapsed').read_text().split())
+            pause_ms.append(round((q1-q0)*1000))
+            assert (q1-q0) < 0.5
+        report.update(passed=True, cycles=CYCLES, original_still_slots_restored=True,
                       session_references_balanced=True, target_responsive_and_detached=True,
-                      ordinary_off_has_no_diagnostic_attach=True, still_stop_windows_vm_ms=windows)
+                      ordinary_off_has_no_diagnostic_attach=True, still_stop_windows_vm_ms=windows,
+                      admission_prewarm_no_attach=True,
+                      admission_prewarm_vm_ms=round((p1-p0)*1000),
+                      apply_reused_prewarmed_identity=True,
+                      pause_already_stopped_no_loader=True,
+                      pause_already_stopped_vm_ms=pause_ms)
     except Exception as exc:
         report['error']=str(exc)
         raise

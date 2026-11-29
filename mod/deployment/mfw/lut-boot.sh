@@ -24,9 +24,51 @@ state=${NX_SERVICE_STATE_DIR:-${NX_STATE_DIR:-/tmp/nx300m-mfw/state}}
 # executable and eight stock libraries on its first transaction per camera
 # process (1.7 s observed). When the saved preview preference is Off the boot
 # restore below does not run, so the first manual preview paid that hash. One
-# read-only `status` per boot warms the same /var/run cache in the background;
-# preview-preference=1 boots already warm it through enable-s2. The marker is
+# read-only `admission-prewarm` per boot warms the same /var/run cache in the
+# background; preview-preference=1 boots already warm it through enable-s2. The marker is
 # in RAM and a failed attempt removes it so the next wake retries.
+# LUT loader admission prewarm (2026-11-29): the first LUT selection otherwise
+# hashes the stock executable and three stock libraries inside its admission
+# window (about 2.3 s). The dedicated read-only command stops before attach_all
+# and only fills the /var/run cache, so it neither stops a thread nor writes a
+# target slot. The camera process and its stock library mappings appear a little
+# after wake; retry only that not-ready state, then leave the next wake to retry
+# a real failure. The marker is RAM-only.
+if [ "$fixture" = 0 ] && [ -x "$HERE/bin/lut_live_loader.arm" ] &&
+   [ ! -e "$state/lut-admission-prewarmed" ]; then
+    (
+        # Both admission prewarms hash overlapping stock files. Serialize only
+        # the actual hash work so they never compete on the single camera CPU;
+        # each still waits for its own readiness independently.
+        exec 8>"$state/admission-prewarm.lock"
+        lut_prewarm_try=0
+        while [ "$lut_prewarm_try" -lt 60 ]; do
+            lut_camera=
+            for process in /proc/[0-9]*; do
+                IFS= read -r lut_comm 2>/dev/null < "$process/comm" || continue
+                case $lut_comm in di-camera-app*) ;; *) continue ;; esac
+                lut_exe=$(readlink "$process/exe" 2>/dev/null) || continue
+                [ "$lut_exe" = /usr/bin/di-camera-app-nx300 ] || continue
+                lut_camera=${process#/proc/}
+                break
+            done
+            if [ -n "$lut_camera" ]; then
+                flock 8
+                lut_prewarm_rc=0
+                nice -n 19 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
+                    --pid "$lut_camera" >/dev/null 2>&1 || lut_prewarm_rc=$?
+                flock -u 8 || :
+                if [ "$lut_prewarm_rc" -eq 0 ]; then
+                    : > "$state/lut-admission-prewarmed" 2>/dev/null || :
+                    break
+                fi
+                [ "$lut_prewarm_rc" -eq 75 ] || break
+            fi
+            lut_prewarm_try=$((lut_prewarm_try+1))
+            sleep 1
+        done
+    ) &
+fi
 if [ "$fixture" = 0 ] && [ -x "$HERE/smartfilter-preview.sh" ] &&
    [ ! -e "$state/admission-prewarmed" ]; then
     preview_pref=0
@@ -35,12 +77,15 @@ if [ "$fixture" = 0 ] && [ -x "$HERE/smartfilter-preview.sh" ] &&
     fi
     if [ "$preview_pref" != 1 ]; then
         (
+            exec 8>"$state/admission-prewarm.lock"
+            flock 8
             # Dedicated loader command: hashes the stock images and returns
             # before attach_all. Plain `status` stops every camera thread
             # under ptrace, which must never happen on a wake.
             if nice -n 19 /bin/sh "$HERE/smartfilter-preview.sh" admission-prewarm >/dev/null 2>&1; then
                 : > "$state/admission-prewarmed" 2>/dev/null || :
             fi
+            flock -u 8 || :
         ) &
     fi
 fi

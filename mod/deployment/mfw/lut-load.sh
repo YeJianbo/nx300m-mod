@@ -25,6 +25,7 @@ fail() { journal_cap; journal "FAIL $*"; printf 'NX300M LUT: %s\n' "$*" >&2; exi
 [ "$#" -le 1 ] || fail 'use status, apply or restore'
 operation=${1:-status}
 case $operation in status|apply|restore) ;; *) fail 'use status, apply or restore' ;; esac
+journal "script-begin op=$operation"
 CODE_ROOT=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 ROOT=$CODE_ROOT
 fixture=${NX_SF_PROBE_FIXTURE:-0}
@@ -52,19 +53,29 @@ if [ "$operation" != status ]; then
     flock -n 9 || fail 'preview control is running; no LUT installation attempted'
 fi
 pids=
-for entry in /proc/[0-9]*/exe; do
-    target=$(readlink "$entry" 2>/dev/null) || continue
+for process in /proc/[0-9]*; do
+    # comm is a shell built-in read and Linux truncates it to 15 bytes. It only
+    # narrows candidates: the executable target below remains the identity gate.
+    # This avoids one readlink process transition per unrelated card process.
+    IFS= read -r comm 2>/dev/null < "$process/comm" || continue
+    case $comm in
+        di-camera-app*) ;;
+        smartfilter_fix*) [ "$fixture" = 1 ] || continue ;;
+        *) continue ;;
+    esac
+    target=$(readlink "$process/exe" 2>/dev/null) || continue
     case $target in
         /usr/bin/di-camera-app-nx300|/usr/bin/di-camera-app)
-            value=${entry#/proc/}; pids="$pids ${value%/exe}" ;;
+            value=${process#/proc/}; pids="$pids $value" ;;
         /mnt/mmc/bin/smartfilter_fixture.arm)
-            if [ "$fixture" = 1 ]; then value=${entry#/proc/}; pids="$pids ${value%/exe}"; fi ;;
+            if [ "$fixture" = 1 ]; then value=${process#/proc/}; pids="$pids $value"; fi ;;
     esac
 done
 set -- $pids
 [ "$#" -eq 1 ] || fail 'expected exactly one running original camera process'
 camera_pid=$1
 journal_cap
+journal "identity-end camera_pid=$camera_pid"
 journal "op=$operation begin camera_pid=$camera_pid root=$ROOT"
 runtime=
 cleanup() {
@@ -117,6 +128,7 @@ run_loader() {
         status) "$loader_bin" status --pid "$camera_pid" 9>&- ;;
     esac
 }
+journal "runtime-ready"
 loader_exit=0
 run_loader || loader_exit=$?
 journal "loader op=$operation rc=$loader_exit"
