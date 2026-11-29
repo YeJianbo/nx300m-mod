@@ -124,6 +124,16 @@ journal "loader op=$operation rc=$loader_exit"
 # match to a saved immutable code image. Never overwrite unidentified hooks.
 if [ "$operation" = apply ] && { [ "$loader_exit" -eq 3 ] || [ "$loader_exit" -eq 7 ]; }; then
     recovered=0
+    skip_known=0
+    if [ "$loader_exit" -eq 3 ]; then
+        status_json=$("$loader_bin" status --pid "$camera_pid" 2>/dev/null || :)
+        case $status_json in
+            *'"rw_slots_original":true'*'"ram_hooks_installed":false'*)
+                skip_known=1
+                journal "apply rc=3 with original RW slots; skipping compat restore-known"
+                ;;
+        esac
+    fi
     if [ "$loader_exit" -eq 7 ]; then
         restore_exit=0
         "$loader_bin" restore --pid "$camera_pid" 9>&- || restore_exit=$?
@@ -132,7 +142,7 @@ if [ "$operation" = apply ] && { [ "$loader_exit" -eq 3 ] || [ "$loader_exit" -e
             4|5) journal "recovery restore rc=$restore_exit"; exit "$restore_exit" ;;
         esac
     fi
-    if [ "$recovered" -eq 0 ]; then
+    if [ "$recovered" -eq 0 ] && [ "$skip_known" -eq 0 ]; then
         # Saved code images are only consulted during known-hook recovery.
         # A normal status/apply must not copy and reread every legacy image.
         ensure_runtime
@@ -157,7 +167,7 @@ if [ "$operation" = apply ] && { [ "$loader_exit" -eq 3 ] || [ "$loader_exit" -e
         loader_exit=0
         run_loader || loader_exit=$?
         journal "loader op=$operation rc=$loader_exit after-recovery"
-    else
+    elif [ "$skip_known" -eq 0 ]; then
         journal "recovery exhausted: resident hooks match no saved image"
         printf 'Resident hooks did not match saved code; read-only status follows.\n' >&2
         "$loader_bin" status --pid "$camera_pid" 9>&- || :

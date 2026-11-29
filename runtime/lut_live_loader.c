@@ -258,7 +258,7 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
     if(abort_requested)goto done;
     stopped_at=now_ms();
     if(!attach_all(pid)){fprintf(stderr,"Thread admission/attach failed; no slot write.\n");goto done;}
-    for(unsigned i=0;i<nstops;i++)if(stops[i].tid==pid)main_thread=&stops[i];
+    main_thread=pick_syscall_thread(pid,before,nstops);
     if(!main_thread||!task_identity(pid,pid,&identity)||identity.start!=start||!load_maps(pid))goto done;
     snprintf(path,sizeof path,"/proc/%u/exe",pid);appfd=open(path,O_RDONLY|O_CLOEXEC);
     exact=appfd>=0&&!__fxstat64(3,appfd,&check_file)&&same_admitted_file(&app_file,&check_file);
@@ -352,20 +352,40 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
         free(blob);goto done;
     }
     memcpy(blob+h.config_offset,&cfg,sizeof cfg);
-    uint32_t size=(h.data_offset+h.data_size+4095)&~4095U,args[6]={0,size,3,0x22,0xffffffff,0},region;
+    uint32_t size=(h.data_offset+h.data_size+4095)&~4095U,args[6]={0,size,3,0x22,0xffffffff,0},region=0;
+    fprintf(stderr,"Syscall thread selected: pid=%u tid=%u threads=%u\n",pid,main_thread->tid,nstops);
     stage="mmap2";
     int called=remote_syscall(main_thread,libc.bias+STOCK_SVC,192,args,&region);
-    if(!called||kernel_error(region)||region%4096){free(blob);goto done;}
+    if(!called||kernel_error(region)||region%4096){
+        fprintf(stderr,"LUT loader mmap2 failed: tid=%u called=%d result=%08x size=%u\n",main_thread->tid,called,region,size);
+        free(blob);goto done;
+    }
     owned_region=region;owned_size=size;
     stage="private-map-copy";
-    if(!load_maps(pid)||!cover(region,size,1,0)){free(blob);goto done;}
-    int wrote=poke(pid,region,blob,h.blob_size);free(blob);if(!wrote)goto done;
-    uint32_t result;uint32_t flush[6]={region,region+h.code_size,0,0,0,0};
+    if(!load_maps(pid)||!cover(region,size,1,0)){
+        fprintf(stderr,"LUT loader private-map-copy mapping check failed: pid=%u region=%08x size=%u\n",pid,region,size);
+        free(blob);goto done;
+    }
+    int wrote=poke(pid,region,blob,h.blob_size);free(blob);
+    if(!wrote){
+        fprintf(stderr,"LUT loader poke failed: pid=%u region=%08x size=%u errno=%d\n",pid,region,h.blob_size,errno);
+        goto done;
+    }
+    uint32_t result=0;uint32_t flush[6]={region,region+h.code_size,0,0,0,0};
     stage="cacheflush";
-    if(!remote_syscall(main_thread,libc.bias+STOCK_SVC,0xf0002,flush,&result)||kernel_error(result))goto done;
+    called=remote_syscall(main_thread,libc.bias+STOCK_SVC,0xf0002,flush,&result);
+    if(!called||kernel_error(result)){
+        fprintf(stderr,"LUT loader cacheflush failed: tid=%u called=%d result=%08x region=%08x size=%u\n",main_thread->tid,called,result,region,h.code_size);
+        goto done;
+    }
     uint32_t protect[6]={region,h.code_size,5,0,0,0};
     stage="mprotect";
-    if(!remote_syscall(main_thread,libc.bias+STOCK_SVC,125,protect,&result)||kernel_error(result))goto done;
+    result=0;
+    called=remote_syscall(main_thread,libc.bias+STOCK_SVC,125,protect,&result);
+    if(!called||kernel_error(result)){
+        fprintf(stderr,"LUT loader mprotect failed: tid=%u called=%d result=%08x region=%08x size=%u\n",main_thread->tid,called,result,region,h.code_size);
+        goto done;
+    }
     if(!load_maps(pid)||!cover(region,h.code_size,0,1)||!cover(region+h.data_offset,h.data_size,1,0))goto done;
     state.magic=NX_LUT_RAM_MAGIC;state.abi=1;state.pid=pid;state.start=start;state.iq=iq.bias;state.udd=udd.bias;
     state.region=region;state.length=size;state.update=region+h.update_entry;state.ipcs=region+h.ipcs_entry;state.config=region+h.config_offset;
@@ -391,10 +411,12 @@ done:
         else patched=0;}
     if(rc&&reuse_enabled){uint32_t disabled=0,actual;
         if(!poke(pid,state.config+28,&disabled,4)||!read_exact(mem,&actual,4,state.config+28)||actual)transaction_poisoned=1;}
-    if(rc&&owned_region&&!patched&&!transaction_poisoned){uint32_t args[6]={owned_region,owned_size,0,0,0,0},value;
-        if(remote_syscall(main_thread,libc.bias+STOCK_SVC,91,args,&value)&&!kernel_error(value)){
+    if(rc&&owned_region&&!patched&&!transaction_poisoned){uint32_t args[6]={owned_region,owned_size,0,0,0,0},value=0;
+        int unmapped=remote_syscall(main_thread,libc.bias+STOCK_SVC,91,args,&value);
+        if(unmapped&&!kernel_error(value)){
             if(state_written){state_path(pid,path,sizeof path);unlink(path);state_written=0;}}
-        else fprintf(stderr,"Unused private mapping retained after failure; no hooks claim success.\n");}
+        else fprintf(stderr,"Unused private mapping retained after failure (munmap tid=%u called=%d result=%08x region=%08x size=%u); no hooks claim success.\n",
+            main_thread->tid,unmapped,value,owned_region,owned_size);}
     if(rc&&state_written)fprintf(stderr,"Partial transaction recorded in tmpfs; retained mapping/state require inspect.\n");
     if(mem>=0)close(mem);
     if(iq.fd>=0)close(iq.fd);

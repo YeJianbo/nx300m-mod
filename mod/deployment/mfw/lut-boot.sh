@@ -19,9 +19,48 @@ for candidate in "$source_root/.state/lut-choice.0" "$source_root/.state/lut-cho
 done
 [ -n "$saved" ] || exit 0
 case $(stat -f -c '%T' "$HERE") in tmpfs|ramfs) ;; *) exit 1 ;; esac
-exec 5>"${NX_STATE_DIR:-/tmp/nx300m-mfw/state}/lut-boot.lock"
+state=${NX_SERVICE_STATE_DIR:-${NX_STATE_DIR:-/tmp/nx300m-mfw/state}}
+# Admission-cache prewarm (2026-11-28): the smartfilter loader hashes the stock
+# executable and eight stock libraries on its first transaction per camera
+# process (1.7 s observed). When the saved preview preference is Off the boot
+# restore below does not run, so the first manual preview paid that hash. One
+# read-only `status` per boot warms the same /var/run cache in the background;
+# preview-preference=1 boots already warm it through enable-s2. The marker is
+# in RAM and a failed attempt removes it so the next wake retries.
+if [ "$fixture" = 0 ] && [ -x "$HERE/smartfilter-preview.sh" ] &&
+   [ ! -e "$state/admission-prewarmed" ]; then
+    preview_pref=0
+    if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then
+        IFS= read -r preview_pref < "$source_root/.state/lut-preview" || preview_pref=0
+    fi
+    if [ "$preview_pref" != 1 ]; then
+        (
+            # Dedicated loader command: hashes the stock images and returns
+            # before attach_all. Plain `status` stops every camera thread
+            # under ptrace, which must never happen on a wake.
+            if nice -n 19 /bin/sh "$HERE/smartfilter-preview.sh" admission-prewarm >/dev/null 2>&1; then
+                : > "$state/admission-prewarmed" 2>/dev/null || :
+            fi
+        ) &
+    fi
+fi
+# Off-state fast path (2026-11-28): a deliberate Off choice with no engine or
+# preview residency has nothing to restore. choice-status is a read-only read
+# of the same unified store; without this gate every wake waited for camera
+# readiness and ran a boot engine only to end at stock. Fixture runs keep the
+# old path so the VM contracts are unchanged.
+if [ "$fixture" = 0 ] && [ -x "$HERE/bin/lut_engine.arm" ]; then
+    choice_line=$("$HERE/bin/lut_engine.arm" choice-status 2>/dev/null) || choice_line=
+    case $choice_line in
+        'CHOICE valid=1 recorded=1 off=1 '*)
+            if [ ! -e /var/run/nx300m-lut-ram-hook ] && [ ! -e /var/run/nx300m-lut-hook ] &&
+               [ ! -e /var/run/nx300m-preview-backend ]; then
+                exit 0
+            fi ;;
+    esac
+fi
+exec 5>"$state/lut-boot.lock"
 flock -n 5 || exit 0
-state=${NX_STATE_DIR:-/tmp/nx300m-mfw/state}
 boot_status() {
     printf '%s\n' "$1" > "$state/lut-boot.status.$$"
     mv -f "$state/lut-boot.status.$$" "$state/lut-boot.status"
@@ -86,13 +125,77 @@ fi
 restored_preview=0
 case $preview in
     1)
-        # The engine leaves no RAM selection when the saved choice is LUT Off.
-        # Keep the preference for the next look, or enable the restored look now.
-        selection=/var/run/nx300m-lut-selection
-        [ ! -L "$selection" ] || exit 1
-        if [ -f "$selection" ]; then
-            /bin/sh "$HERE/smartfilter-preview.sh" enable-s2
-            restored_preview=1
+        # Wait for liveview readiness on cold boot before touching SmartFilter
+        # admission: right after battery re-insertion the stock camera libraries
+        # may appear in maps seconds before videosrc/udd are running liveview.
+        if [ "$fixture" != 1 ] && [ ! -e /var/run/nx300m-preview-backend ] && [ -x "$HERE/bin/lut_engine.arm" ]; then
+            lv_wait=0
+            while [ "$lv_wait" -lt 240 ]; do
+                lv_rc=0
+                "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
+                if [ "$lv_rc" = 0 ] || [ "$lv_rc" = 2 ] || [ -e /var/run/nx300m-preview-backend ]; then
+                    break
+                fi
+                lv_wait=$((lv_wait+1))
+                sleep 0.5 2>/dev/null || sleep 1
+            done
+        fi
+        if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then
+            IFS= read -r preview < "$source_root/.state/lut-preview" || preview=0
+        fi
+        if [ "$preview" = 1 ]; then
+            # The engine leaves no RAM selection when the saved choice is LUT Off.
+            # Keep the preference for the next look, or enable the restored look now.
+            selection=/var/run/nx300m-lut-selection
+            [ ! -L "$selection" ] || exit 1
+            if [ -f "$selection" ]; then
+                if [ -f /var/run/nx300m-preview-backend ]; then
+                    IFS= read -r current_backend < /var/run/nx300m-preview-backend || current_backend=
+                    [ "$current_backend" != smartfilter ] || restored_preview=1
+                fi
+                if [ "$restored_preview" != 1 ]; then
+                    if [ "$fixture" = 1 ]; then
+                        /bin/sh "$HERE/smartfilter-preview.sh" enable-s2
+                        restored_preview=1
+                    else
+                        boot_try=0
+                        while [ "$boot_try" -lt 3 ]; do
+                            boot_rc=0
+                            /bin/sh "$HERE/smartfilter-preview.sh" enable-s2 || boot_rc=$?
+                            if [ "$boot_rc" -eq 0 ]; then
+                                restored_preview=1
+                                break
+                            fi
+                            if [ -e /var/run/nx300m-preview-backend ]; then
+                                IFS= read -r current_backend < /var/run/nx300m-preview-backend || current_backend=
+                                if [ "$current_backend" = smartfilter ]; then
+                                    restored_preview=1
+                                    break
+                                fi
+                            fi
+                            # Never retry past an uncertain tracer guard; only
+                            # transient lock/playback races (rc=6 lock busy, rc=75 mode switch) retry.
+                            [ ! -e /tmp/nx300m-smartfilter-preview.uncertain ] || exit "$boot_rc"
+                            if [ "$boot_rc" -ne 6 ] && [ "$boot_rc" -ne 75 ]; then
+                                exit "$boot_rc"
+                            fi
+                            boot_try=$((boot_try+1))
+                            [ "$boot_try" -lt 3 ] || exit "$boot_rc"
+                            sleep 1
+                            if [ -x "$HERE/bin/lut_engine.arm" ]; then
+                                wait_retry=0
+                                while [ "$wait_retry" -lt 60 ]; do
+                                    lv_rc=0
+                                    "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
+                                    [ "$lv_rc" != 0 ] && [ "$lv_rc" != 2 ] || break
+                                    wait_retry=$((wait_retry+1))
+                                    sleep 0.5 2>/dev/null || sleep 1
+                                done
+                            fi
+                        done
+                    fi
+                fi
+            fi
         fi ;;
     0) : ;;
     *) printf 'LUT_BOOT invalid preview preference; Still retained\n' >&2; exit 1 ;;

@@ -4,7 +4,7 @@ set -eu
 set -f
 [ "$#" -eq 1 ] || exit 64
 case $1 in
-    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|lens-cs-probe|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|preview-stop|preview-restore|preview-status|preview-diag-export|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|telnet-status|telnet-toggle|telnet-password|telnet-disable) action=$1 ;;
+    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|preview-stop|preview-restore|preview-status|preview-diag-export|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|telnet-status|telnet-toggle|telnet-password|telnet-disable) action=$1 ;;
     fw-*) action=$1 ;;
     *) exit 64 ;;
 esac
@@ -122,7 +122,13 @@ case $action in
                             target="$data/.state/fw-auto-iso-max"
                             if [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; }; then
                                 tmp="$data/.state/fw-auto-iso-max.tmp.$$"
+                                # The camera's exFAT driver corrupts the directory
+                                # when rename() replaces an existing file (763
+                                # duplicate fn-key.log entries on the log path).
+                                # Remove the old dirent first; a missing target is
+                                # an absent preference, not a corrupted one.
                                 if printf '%s\n' "$ceiling_value" > "$tmp" 2>/dev/null &&
+                                   rm -f "$target" 2>/dev/null &&
                                    mv "$tmp" "$target" 2>/dev/null &&
                                    [ -f "$target" ] && [ ! -L "$target" ]; then
                                     exit 0
@@ -192,7 +198,10 @@ case $action in
                         # outside this boundary.
                         if [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; }; then
                             tmp="$data/.state/$pref.tmp.$$"
+                            # Same exFAT rule as the ceiling write above: unlink
+                            # the old dirent before renaming a replacement in.
                             if printf '%s\n' "$value" > "$tmp" 2>/dev/null &&
+                               rm -f "$target" 2>/dev/null &&
                                mv "$tmp" "$target" 2>/dev/null &&
                                [ -f "$target" ] && [ ! -L "$target" ]; then
                                 persist_ok=1
@@ -226,7 +235,12 @@ case $action in
             IFS= read -r current < "$data/.state/lut-preview" || current=0
         fi
         case $current in 1) next=0 ;; *) next=1 ;; esac
-        NX300M_MOD_SOURCE_ROOT=$data "$engine" save-preview "$next" ||
+        # nx_lut_data_root requires the source root and identity together;
+        # this panel entry can run without the staged identity in its env.
+        engine_source_id=${NX300M_MOD_SOURCE_ID:-}
+        [ -n "$engine_source_id" ] || engine_source_id=$(stat -c '%d:%i' "$data" 2>/dev/null) || engine_source_id=
+        NX300M_MOD_SOURCE_ROOT=$data NX300M_MOD_SOURCE_ID="$engine_source_id" \
+            "$engine" save-preview "$next" ||
             fail 'preview preference write failed'
         case $next in
             1) printf 'FW_MOD 预览偏好已开 · 应用 LUT 后生效\n' ;;
@@ -380,72 +394,23 @@ case $action in
             '
             exit 0
         fi
-        /bin/sh "$script" "$operation" 5>&-
+        if [ "$operation" = sync ] && [ -x "$ROOT/bin/lut_engine.arm" ] && [ -f /var/run/nx300m-lut-selection ]; then
+            # 5>&- releases the boot-restore lock, 6>&- the shared media lease:
+            # the engine may fork detached workers that outlive this panel
+            # entry, and an inherited lease fd would pin media access for
+            # their whole lifetime. NX300M_LUT_ENGINE_OWNS_LOCK is not read by
+            # lut_engine.arm itself; the sync child closes its own fds.
+            engine_source_id=${NX300M_MOD_SOURCE_ID:-}
+            [ -n "$engine_source_id" ] || engine_source_id=$(stat -c '%d:%i' "$SOURCE_ROOT" 2>/dev/null) || engine_source_id=
+            NX300M_MOD_SOURCE_ROOT="$SOURCE_ROOT" NX300M_MOD_SOURCE_ID="$engine_source_id" \
+                "$ROOT/bin/lut_engine.arm" sync-preview 5>&- 6>&-
+            exit $?
+        fi
+        /bin/sh "$script" "$operation" 5>&- 6>&-
         case $operation in
             enable-s2-stock) printf 'S2 原样已请求；保持原厂滤镜关闭。单位表处理仅允许独立单帧探针。\n' ;;
             restore) printf '预览已关闭。S2 为软停，完全退出需正常关机重启。\n' ;;
         esac
-        exit 0
-        ;;
-    lens-cs-probe)
-        probe=$ROOT/bin/manual-lens-probe.arm
-        [ -f "$probe" ] && [ ! -L "$probe" ] && [ -x "$probe" ] || fail '镜头探针不可用'
-        rc=0
-        data=$("$probe" 2>&1) || rc=$?
-        ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf unknown)
-        log_dir=$SOURCE_ROOT/logs
-        log_file=$log_dir/lens-cs-probe.log
-        saved=0
-        sample_count=0
-        if { [ -d "$log_dir" ] || mkdir -p "$log_dir" 2>/dev/null; } && [ -d "$log_dir" ] && [ ! -L "$log_dir" ] && [ ! -L "$log_file" ]; then
-            if { printf 'TS=%s RC=%s\n%s\n' "$ts" "$rc" "$data" >> "$log_file"; } 2>/dev/null; then
-                saved=1
-                sample_count=$(grep -c '^TS=' "$log_file" 2>/dev/null || printf 1)
-            fi
-        fi
-        printf '%s\n' "$data" | awk -v rc="$rc" -v saved="$saved" -v count="$sample_count" '
-            function grab(key,    pat, p, s, c, i) {
-                pat = "\"" key "\":"
-                p = index($0, pat)
-                if (!p) return "?"
-                s = substr($0, p + length(pat))
-                if (substr(s, 1, 1) == "\"") {
-                    s = substr(s, 2)
-                    p = index(s, "\"")
-                    return p ? substr(s, 1, p - 1) : "?"
-                }
-                for (i = 1; i <= length(s); i++) {
-                    c = substr(s, i, 1)
-                    if (c == "," || c == "}" || c == "]") break
-                }
-                return i > 1 ? substr(s, 1, i - 1) : "?"
-            }
-            substr($0, 1, 1) == "{" {
-                found = 1
-                reason = grab("reason")
-                eready = grab("electronic_ready")
-                raw = grab("state_signed")
-                phys = grab("physical_attached")
-                iqr = grab("ready")
-                shd = grab("shading")
-                mode = grab("mode")
-                flags = grab("flags")
-                cs_src = grab("cs_source")
-                cs_ok = grab("sampled")
-                cs_dev = grab("device_mapping")
-                printf "电子镜头：%s (raw=%s)\n", (eready=="true" ? "就绪" : eready=="false" ? "未就绪" : "未知"), raw
-                printf "卡口开关：%s · IQ ready=%s\n", (phys=="true" ? "闭合" : phys=="false" ? "断开" : "未知"), iqr
-                printf "IQ shading=%s\n", (shd=="0x00000000" ? "空" : shd)
-                printf "PP mode=%s flags=%s cs=%s\n", mode, flags, (cs_ok=="true" ? "已采样" : cs_dev=="true" ? "设备映射" : cs_src=="0x00000000" ? "空" : reason)
-                if (saved == 1) printf "已追加保存到 logs/lens-cs-probe.log (第 %s 次)\n", count
-                else printf "警告：仅显示结果，未写入日志卡\n"
-            }
-            END {
-                if (!found) {
-                    printf "探针退出 rc=%s\n", rc
-                }
-            }
-        '
         exit 0
         ;;
 esac
@@ -453,6 +418,13 @@ case $action in
     disable-autostart)
         if [ ! -e "$SOURCE_ROOT/DISABLED" ]; then : > "$SOURCE_ROOT/DISABLED"; fi
         [ -f "$SOURCE_ROOT/DISABLED" ] || fail 'source DISABLED is not a regular file'
+        # One audit line on the card log: an unexpected disabled boot must be
+        # attributable to a user action, not look like a random marker.
+        if [ -n "${NX_FN_KEY_LOG:-}" ]; then
+            printf '%s panel action disable-autostart source=%s\n' \
+                "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$SOURCE_ROOT" \
+                >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+        fi
         # This is a next-boot preference. The source marker stops the next
         # staging pass; copying it into the running RAM root also kills the
         # current shortcut helper and strands the user outside the settings.
@@ -462,6 +434,11 @@ case $action in
         [ ! -e "$SOURCE_ROOT/DISABLED" ] || fail 'cannot clear source DISABLED'
         [ ! -e "$ROOT/DISABLED" ] || { [ -f "$ROOT/DISABLED" ] && rm -f "$ROOT/DISABLED"; }
         [ ! -e "$ROOT/DISABLED" ] || fail 'cannot clear DISABLED'
+        if [ -n "${NX_FN_KEY_LOG:-}" ]; then
+            printf '%s panel action enable-autostart source=%s\n' \
+                "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$SOURCE_ROOT" \
+                >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+        fi
         ;;
 esac
 if record_alive; then

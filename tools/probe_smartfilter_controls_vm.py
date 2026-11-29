@@ -115,7 +115,14 @@ open_preview() {
     /bin/sh /perf/mod/mfw-panel.sh > "/perf/$label.log" 2>&1 &
     panel=$!
     wait_log "$label" '^READY '
-    /perf/close.arm key Down Return
+    # Wheel semantics: Down activates the highlighted item. 连续预览 is the
+    # first fn-menu entry, so one Down opens the preview submenu directly;
+    # a trailing Return would activate the submenu's own first row.
+    /perf/close.arm key Down
+    # Diagnostics for the preview-menu action chain (2026-11-20 investigation).
+    ls -la /perf/mod/smartfilter-preview.sh /perf/mod/mfw-panel-actions.sh /perf/mod/fn-panel/mfw-panel-actions.sh >&2 || :
+    NX300M_MOD_ROOT=/perf/mod /bin/sh /perf/mod/smartfilter-preview.sh capabilities >&2 || printf 'capabilities rc=%s
+' "$?" >&2
     wait_log "$label" 'MENU file=.*/gui_preview.NX300M items=7'
 }
 finished() {
@@ -153,6 +160,12 @@ open_preview rejected
 choose Right
 wait_log "$label" '^BACKEND kind=5 ok=0'
 grep -q 'fixture rejected preview' "/perf/$label.log"
+# failure_stays_operable: the panel must survive the rejected action.
+kill -0 "$panel"
+/perf/close.arm key Menu
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
+kill -0 "$panel"
+# Menu from the main menu reaches close_choice and ends the panel.
 /perf/close.arm key Menu
 finished
 rm /perf/reject-preview
@@ -197,7 +210,7 @@ choose Down Down
 finished
 open_preview back
 choose Down Down Right
-wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=8'
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
 /perf/close.arm key Menu
 finished
 for operation in enable-s2-stock probe-once status restore diag-export; do
@@ -295,6 +308,12 @@ open_preview rejected
 choose
 wait_log "$label" '^BACKEND kind=5 ok=0'
 grep -q 'fixture rejected preview' "/perf/$label.log"
+# failure_stays_operable: the panel must survive the rejected action.
+kill -0 "$panel"
+/perf/close.arm key Menu
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
+kill -0 "$panel"
+# Menu from the main menu reaches close_choice and ends the panel.
 /perf/close.arm key Menu
 finished
 rm /perf/reject-preview
@@ -302,6 +321,9 @@ open_preview status
 choose Down Down
 wait_log "$label" 'output=预览模块：已启用'
 kill -0 "$panel"
+# status is read-only: the panel returns to the main menu afterwards.
+/perf/close.arm key Menu
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
 /perf/close.arm key Menu
 finished
 open_preview restore
@@ -310,7 +332,7 @@ finished
 [ ! -e /var/run/nx300m-preview-backend ]
 open_preview back
 choose Down Down Down
-wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=8'
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
 /perf/close.arm key Menu
 finished
 for operation in test-monochrome test-monochrome-timing enable-s2 sync status restore; do
@@ -339,7 +361,7 @@ panel=$!
 wait_log "$label" '^READY .*panel=560x240'
 /perf/close.arm snapshot /perf/quick-menu.ppm
 choose Down Down
-wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=8'
+wait_log "$label" 'MENU file=.*/gui_mfw.NX300M items=6'
 /perf/close.arm key Menu
 finished
 
@@ -505,6 +527,7 @@ def main():
         PROBE = PROBE[:begin] + "printf '%s\\n' '" + json.dumps(LIVE_CHECKS) + "'" + PROBE[end:]
         BOUNDARY = BOUNDARY.replace(
             "    enable-s2-stock) printf 'smartfilter\\n' > /var/run/nx300m-preview-backend ;;",
+            "    capabilities) printf 'continuous-s2\\n'; exit 0 ;;\\n"
             "    enable-s2|test-monochrome|test-monochrome-timing) [ ! -e /perf/reject-preview ] || { printf 'fixture rejected preview\\n' >&2; exit 66; }; printf 'smartfilter\\n' > /var/run/nx300m-preview-backend ;;\\n"
             "    sync) [ -f /var/run/nx300m-preview-backend ] || exit 65 ;;".replace(';;\\n', ';;\n'))
     vm.OUT = OUT

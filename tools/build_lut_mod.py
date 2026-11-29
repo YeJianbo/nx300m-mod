@@ -26,7 +26,7 @@ def build(include_diagnostics=False):
     # A packaged old binary must not silently lag the current adapter/backend.
     for binary, sources in (
         (module, ('runtime/lut_port.c', 'mod/metol/mod_paths.h')),
-        (engine, ('mod/metol/lut_engine.c', 'mod/metol/lut_engine_shared.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'mod/metol/mod_paths.h')),
+        (engine, ('mod/metol/lut_engine.c', 'mod/metol/lut_engine_shared.h', 'mod/metol/lut_blend_cache.h', 'mod/metol/factory_lut.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'mod/metol/mod_paths.h')),
         (ui, ('mod/metol/nxui.c', 'mod/metol/nxui_ximage.h', 'mod/metol/panel_input.h')),
         (live_loader, ('runtime/lut_live_loader.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/live_loader_core.h', 'tools/build_lut_live_loader.py')),
         (blob, ('runtime/lut_ram_blob.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/lut_ram_blob.ld', 'tools/build_lut_ram_blob.py')),

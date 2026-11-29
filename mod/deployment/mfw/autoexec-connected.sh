@@ -5,12 +5,20 @@ export PATH
 [ "$#" -eq 0 ] || exit 1
 service=/mnt/mmc/nx300m-mod
 lens=/mnt/mmc/nx300m-lens-debug
-[ ! -e "$service/DISABLED" ] || exit 0
+# A disabled boot must leave evidence: this check ran before log setup, so a
+# silent exit here looked identical to a broken card. One line, then stop.
+if [ -e "$service/DISABLED" ]; then
+    mkdir -p "$service/logs" 2>/dev/null || :
+    printf '%s autoexec skip: DISABLED marker\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        >>"$service/logs/fn-key.log" 2>/dev/null || :
+    exit 0
+fi
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 # Wi-Fi may not have an address at boot. The daemon listens on all interfaces
 # and refreshes discovery as the stock Remote Viewfinder brings Wi-Fi up.
 export NX_REMOTE_LISTEN=0.0.0.0:8781
-export NX_REMOTE_CUSTOM_KEY=0 NX_REMOTE_PANEL_SHORTCUT=0
+export NX_REMOTE_CUSTOM_KEY=0 NX_REMOTE_PANEL_SHORTCUT=1
 # Physical entry for the panel and zero-UI look cycling. The Custom button
 # carries the mod gestures (tap = next look, hold = panel); Fn stays stock.
 export NX_REMOTE_PANEL_KEY=custom
@@ -18,6 +26,30 @@ export NX_REMOTE_PANEL_KEY=custom
 # RAM state directory, so the trigger chain logs to this card file instead.
 mkdir -p "$service/logs" 2>/dev/null || :
 export NX_FN_KEY_LOG="$service/logs/fn-key.log"
+# Boot-time rotation (P2-4 v2): the card log previously grew without bound
+# (1.5 MB in one session). At boot the log is quiescent — the daemon, helper
+# and every other writer start after this point — so cap it here: over
+# 1048576 bytes keeps the newest 262144 bytes.
+#
+# The camera's exFAT driver corrupts the directory when rename() replaces an
+# existing file: 763 duplicate FN-KEY.LOG entries and cross-linked clusters
+# accumulated from the old `mv temp log` form, and every later append in that
+# directory failed silently. Never rename over an existing dirent on the card:
+# write the tail to a temp name, unlink the old log, then rename the temp.
+# A failed rename leaves only the temp file; the next boot treats the missing
+# log as empty and starts a fresh one.
+boot_log_size=$(stat -c %s "$NX_FN_KEY_LOG" 2>/dev/null) || boot_log_size=0
+case $boot_log_size in ''|*[!0-9]*) boot_log_size=0 ;; esac
+if [ "$boot_log_size" -ge 1048576 ]; then
+    if tail -c 262144 "$NX_FN_KEY_LOG" 2>/dev/null | sed '1d' > "$NX_FN_KEY_LOG.rotating" &&
+        [ -s "$NX_FN_KEY_LOG.rotating" ] &&
+        rm -f "$NX_FN_KEY_LOG" 2>/dev/null &&
+        mv "$NX_FN_KEY_LOG.rotating" "$NX_FN_KEY_LOG" 2>/dev/null; then
+        :
+    else
+        rm -f "$NX_FN_KEY_LOG.rotating" 2>/dev/null || :
+    fi
+fi
 printf '%s autoexec start panel=%s menu=%s\n' \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${NX_REMOTE_PANEL_SHORTCUT:-0}" "${NX_REMOTE_MENU_KEY:-0}" \
     >>"$NX_FN_KEY_LOG" 2>/dev/null || :
@@ -35,7 +67,11 @@ if [ -r "$service/mfw-service-entry.sh" ]; then
         /bin/sh "$service/mfw-service-entry.sh"
     service_exit=$?
 fi
-[ "$wifi_exit" -eq 0 ] && [ "$service_exit" -eq 0 ]
-printf '%s autoexec exit wifi=%s service=%s\n' \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$wifi_exit" "$service_exit" \
+# The conjunction is the exit code: an external reviewer correctly noted the
+# trailing log line used to swallow it. Log first, then propagate the status.
+wifi_service_rc=0
+[ "$wifi_exit" -eq 0 ] && [ "$service_exit" -eq 0 ] || wifi_service_rc=1
+printf '%s autoexec exit wifi=%s service=%s rc=%s\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$wifi_exit" "$service_exit" "$wifi_service_rc" \
     >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+exit "$wifi_service_rc"

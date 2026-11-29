@@ -50,7 +50,7 @@ export NX300M_MOD_SOURCE_ROOT=/perf NX300M_MOD_SOURCE_ID="$source_id" NX_SF_PROB
 printf '%s\n' "$source_id" > source.id
 cat /proc/$pid/stat > actual-camera.stat
 cat /proc/mounts > mounts.txt
-for pair in smartfilter-live-preview.sh:smartfilter-live-preview.sh smartfilter-probe-collector.sh:smartfilter-probe-collector.sh bin/smartfilter_probe_launcher.arm:bin/smartfilter_probe_launcher.arm bin/smartfilter_loader.arm:bin/smartfilter_loader.arm smartfilter_ram.bin:lib/smartfilter_ram.bin monochrome.d4lut:preview-tests/monochrome.d4lut; do
+for pair in smartfilter-live-preview.sh:smartfilter-live-preview.sh smartfilter-probe-collector.sh:smartfilter-probe-collector.sh bin/smartfilter_probe_launcher.arm:bin/smartfilter_probe_launcher.arm bin/smartfilter_loader.arm:bin/smartfilter_loader.arm bin/ram_asset_verify.arm:bin/ram_asset_verify.arm smartfilter_ram.bin:lib/smartfilter_ram.bin monochrome.d4lut:preview-tests/monochrome.d4lut; do
     cp "/mnt/mmc/${pair%:*}" "$RUNTIME/${pair#*:}"
     cmp -s "/mnt/mmc/${pair%:*}" "$RUNTIME/${pair#*:}"
 done
@@ -136,6 +136,21 @@ request synced-first 10
 request synced-second 10
 wrap synced-after ok status
 cmp "$SELECTION" selection.synced-original
+
+# The liveview fps cap is control-stage input: a valid card preference rides
+# every s2 control, a value outside the enum falls back to 30, and a symbolic
+# link is a hard reject like every other state file. The ABI4 loader accepts
+# and validates the argument; the cap itself is the session blob's behavior.
+mkdir -p /perf/.state
+printf '45\n' > /perf/.state/lut-fps
+wrap synced-fps45 ok sync
+printf 'garbage\n' > /perf/.state/lut-fps
+wrap synced-fps-fallback ok sync
+rm -f /perf/.state/lut-fps
+ln -s /perf/looks /perf/.state/lut-fps
+wrap synced-fps-symlink reject sync
+[ "$(grep -c 'symbolic link' synced-fps-symlink.stderr)" -ge 1 ]
+rm -f /perf/.state/lut-fps
 
 # All preflight rejects must leave the resident generation and originals intact.
 # There is one wrapper invocation per case; no retry harness is used.
@@ -308,6 +323,7 @@ def prepare():
     resources = {
         'bin/smartfilter_loader.arm': BUILD / 'smartfilter_loader.arm',
         'bin/smartfilter_probe_launcher.arm': BUILD / 'smartfilter_probe_launcher.arm',
+        'bin/ram_asset_verify.arm': ROOT / 'outputs/controls/ram-asset-verify/ram_asset_verify.arm',
         'smartfilter_ram.bin': BUILD / 'smartfilter_ram.bin',
         'lib/libnx-smartfilter-lut.so': BUILD / 'libnx-smartfilter-lut.so',
         'lib/libmisc.so': cached / 'lib/libmisc.so',
@@ -429,6 +445,14 @@ def verify(guest):
                        for a, b in zip(frame('synced-first')[y_bytes:], original[y_bytes:]))
     check('half_strength_software_reference_pixels', chroma_error <= 2 and
           frame('synced-first') == frame('synced-second'))
+    fps45, fps_fallback = receipt('synced-fps45'), receipt('synced-fps-fallback')
+    check('fps_preference_rides_s2_control_and_falls_back', fps45['installed'] and
+          fps45['requested_generation'] > synced['requested_generation'] and
+          fps_fallback['installed'] and
+          fps_fallback['requested_generation'] > fps45['requested_generation'] and
+          fps_fallback['look_id'] == fps45['look_id'] == 'monochrome')
+    check('fps_symlinked_preference_rejected', int(text('synced-fps-symlink.exit')) != 0 and
+          'symbolic link' in text('synced-fps-symlink.stderr'))
     reject_text = {'missing-table': 'missing or linked', 'invalid-path': 'invalid look ID',
                    'invalid-strength': 'strength must be 0..100', 'source-id': 'source identity changed',
                    'missing-builtin': 'missing or linked', 'uncertain-sync': '禁止重武装',

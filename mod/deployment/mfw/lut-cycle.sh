@@ -44,11 +44,19 @@ if [ -r /var/run/nx300m-lut-selection ]; then
             read -r tune_version base_key tune_values < "${path%/table.d4lut}/tune.txt" || :
             case $tune_version:$base_key in 1:*[!a-z0-9_-]*|1:) ;; 1:*) current=$base_key ;; esac
         fi ;;
+    nx-blend-*)
+        if [ -f "${path%/table.d4lut}/blend.txt" ]; then
+            base=$(sed -n 's/^a=//p' "${path%/table.d4lut}/blend.txt" 2>/dev/null | head -1)
+            case $base in ''|*[!a-z0-9_-]*) ;; *) current=$base ;; esac
+        fi ;;
     esac
     case $strength in ''|*[!0-9]*) strength=100 ;; esac
     [ "$strength" -ge 0 ] && [ "$strength" -le 100 ] || strength=100
 fi
 keys=$(mktemp /tmp/nx300m-lut-cycle.XXXXXX)
+# The catalogue temp dies with the script: every exit path between here and
+# the explicit rm (set -e failures included) releases the tmpfs file.
+trap 'rm -f "$keys" "$keys.favorites" 2>/dev/null || :' EXIT
 catalogue=$ROOT/looks.txt
 [ ! -r "$ROOT/looks-cycle.txt" ] || catalogue=$ROOT/looks-cycle.txt
 favorites=$ROOT/.state/lut-favorites
@@ -82,7 +90,11 @@ output=$(NX300M_MOD_ROOT="$ROOT" "$engine" apply "$next" "$strength" 2>&1) || re
 printf '%s\n' "$output"
 note "lut cycle engine: $output"
 note "lut cycle engine exit=$result next=$next"
-[ "$result" -eq 0 ] || { feedback 'LUT 切换失败，请重试'; exit "$result"; }
+case $result in
+    0) : ;;
+    6) note 'lut cycle: look staged; preview sync deferred rc=6' ;;
+    *) feedback 'LUT 切换失败，请重试'; exit "$result" ;;
+esac
 # Show which look is active: flash the panel over the viewfinder briefly.
 # It highlights the current selection and closes itself; best effort only.
 label=$(awk -F'|' -v k="$next" '$1==k{print $2; exit}' "$ROOT/looks.txt" 2>/dev/null || :)
@@ -93,4 +105,7 @@ case $output in
     *LUT_DISABLED*) feedback 'LUT 已关闭 · 原厂拍摄' ;;
     *) feedback "$label · 已保存，等待原厂 LUT 重载" ;;
 esac
+# rc 6 means the look is staged and the preview sync was deferred to the
+# boot worker: from the user's perspective the cycle succeeded.
+[ "$result" -eq 6 ] && result=0
 exit "$result"

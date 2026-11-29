@@ -62,6 +62,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pairing: CameraPairing
     private var pendingNfcLaunch = false
     private var pendingNfcCredential: NfcWifiCredential? = null
+    /* A connection-auth prompt pauses the same connect intent instead of
+     * ending it: while this dialog is up the connect coroutine has returned
+     * with established=false, and the finally block below must not treat the
+     * wait as a failure that cancels the NFC auto-launch. */
+    private var pendingKeyDialog = false
     private var nfcReadJob: Job? = null
     private var nfcDialog: androidx.appcompat.app.AlertDialog? = null
     private var nfcScanDialog: androidx.appcompat.app.AlertDialog? = null
@@ -706,6 +711,47 @@ class MainActivity : AppCompatActivity() {
         connect(found.ip, network ?: found.network, found)
     }
 
+    private fun requestCameraKey(found: CameraDiscovery.Result.Found, network: android.net.Network?) {
+        val input = android.widget.EditText(this).apply {
+            hint = "连接密钥"
+            setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            filters = arrayOf(android.text.InputFilter.LengthFilter(16))
+        }
+        val dialog = NxDialogBuilder(this)
+            .setTitle("连接鉴权")
+            .setMessage("查看相机「手机连接 → 显示连接密钥」")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("连接", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val key = input.text.toString().trim().lowercase(java.util.Locale.ROOT)
+                if (!key.matches(Regex("[0-9a-f]{16}"))) {
+                    input.error = "输入 16 位连接密钥"
+                    return@setOnClickListener
+                }
+                getSharedPreferences("camera_auth", MODE_PRIVATE).edit()
+                    .putString("${found.ip}:${found.daemonPort}", key).apply()
+                pendingKeyDialog = false
+                dialog.dismiss()
+                connect(found.ip, network, found)
+            }
+        }
+        /* Cancel and every other dismissal path (back press, outside tap)
+         * clear the paused connect intent: the user abandoned the NFC
+         * auto-launch on purpose. */
+        dialog.setOnDismissListener {
+            if (pendingKeyDialog) {
+                pendingKeyDialog = false
+                pendingNfcLaunch = false
+                pendingNfcCredential = null
+            }
+        }
+        dialog.show()
+    }
+
     private fun connect(ipRaw: String, selectedNetwork: android.net.Network? = null,
                         discovered: CameraDiscovery.Result.Found? = null) {
         val ip = ipRaw.trim().removePrefix("http://").removePrefix("https://").substringBefore('/')
@@ -752,6 +798,29 @@ class MainActivity : AppCompatActivity() {
                         val connectedPort = verify.daemonPort
                         val connectedCgiPort = if (discovered != null || cgiPort == NxCamera.CGI_PORT)
                             verify.cgiPort else cgiPort
+                        val authRequired = com.nxwa.nxconnect.data.MiniJson.bool(
+                            com.nxwa.nxconnect.data.MiniJson.parseObject(verify.info.raw), "http_auth") == true
+                        if (authRequired) {
+                            val key = getSharedPreferences("camera_auth", MODE_PRIVATE)
+                                .getString("$ip:$connectedPort", null)
+                            if (key == null) {
+                                pendingKeyDialog = true
+                                requestCameraKey(verify, verify.network ?: route)
+                                return@launch
+                            }
+                            val response = com.nxwa.nxconnect.net.NxHttp.getBytes(
+                                "http://$ip:$connectedPort/api/v1/auth/status", 3_000,
+                                com.nxwa.nxconnect.net.CameraAuthBinder(
+                                    com.nxwa.nxconnect.net.AndroidHttpBinder(verify.network ?: route),
+                                    ip, setOf(connectedPort), key))
+                            if (response.code == 401) {
+                                status("连接密钥不正确", R.color.nx_warn)
+                                pendingKeyDialog = true
+                                requestCameraKey(verify, verify.network ?: route)
+                                return@launch
+                            }
+                            if (response.code != 200) throw com.nxwa.nxconnect.net.NxException("连接鉴权失败：HTTP ${response.code}")
+                        }
                         NxApp.connect(ip, connectedPort, connectedCgiPort,
                             com.nxwa.nxconnect.net.CameraProfile.fromInfo(verify.info.raw), network = verify.network ?: route)
                         established = true
@@ -805,7 +874,10 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (connectionAttempt == attempt) {
                     connectionJob = null
-                    if (!established) pendingNfcLaunch = false
+                    /* Waiting for the connection key pauses the NFC intent
+                     * instead of cancelling it; the key dialog itself clears
+                     * the intent on cancel/dismiss. */
+                    if (!established && !pendingKeyDialog) pendingNfcLaunch = false
                     setBusy(false)
                 }
             }

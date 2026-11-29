@@ -6,7 +6,7 @@ struct mapping { uint32_t lo, hi, offset; unsigned devmajor, devminor;
     unsigned long long inode; char perm[5], path[512]; };
 static struct mapping maps[MAX_MAPS];
 static unsigned nmaps;
-struct thread { unsigned tid; unsigned long long start; char state; int tracer; };
+struct thread { unsigned tid; unsigned long long start, sigpnd; char state; int tracer; };
 static struct thread before[MAX_THREADS], after[MAX_THREADS];
 
 /* SHA-256 authenticates the actual mapped file against the build's original
@@ -65,9 +65,10 @@ static int task_identity(unsigned pid,unsigned tid,struct thread *t) {
     for(unsigned field=3;field<22;field++){p=strchr(p,' ');if(!p)return 0;p++;}
     char *end;t->start=strtoull(p,&end,10);if(end==p||!t->start)return 0;
     snprintf(path,sizeof path,"/proc/%u/task/%u/status",pid,tid);f=fopen(path,"r");if(!f)return 0;
-    unsigned tgid=0;t->tracer=-1;
+    unsigned tgid=0;t->tracer=-1;t->sigpnd=0;
     while(fgets(line,sizeof line,f)){if(!strncmp(line,"Tgid:",5))tgid=(unsigned)strtoul(line+5,NULL,10);
-        if(!strncmp(line,"TracerPid:",10))t->tracer=(int)strtol(line+10,NULL,10);}
+        if(!strncmp(line,"TracerPid:",10))t->tracer=(int)strtol(line+10,NULL,10);
+        if(!strncmp(line,"SigPnd:",7))t->sigpnd=strtoull(line+7,NULL,16);}
     ok=!ferror(f);fclose(f);t->tid=tid;return ok && tgid==pid && t->tracer>=0;
 }
 static int thread_cmp(const void *a,const void *b) {unsigned x=((const struct thread*)a)->tid,y=((const struct thread*)b)->tid;return (x>y)-(x<y);}
@@ -206,7 +207,7 @@ static int code_check(int mem,uint32_t address,const unsigned char *expected) {
 struct arm_regs {uint32_t r[18];};
 struct stopped {unsigned tid;int attached,stopped,signal,event;struct arm_regs regs;};
 static struct stopped stops[MAX_THREADS];
-static unsigned nstops;
+static unsigned nstops,attached_pid;
 static int transaction_poisoned;
 static volatile sig_atomic_t abort_requested;
 static void request_abort(int sig) {(void)sig;abort_requested=1;}
@@ -216,11 +217,12 @@ static unsigned long long now_ms(void) {
 }
 static int wait_stop(struct stopped *s,unsigned timeout) {
     unsigned long long deadline=now_ms()+timeout;
-    for(;;){int status;pid_t n=waitpid((pid_t)s->tid,&status,WNOHANG|__WALL);
+    for(unsigned spin=0;;spin++){int status;pid_t n=waitpid((pid_t)s->tid,&status,WNOHANG|__WALL);
         if(n==(pid_t)s->tid){if(!WIFSTOPPED(status))return 0;s->stopped=1;s->signal=WSTOPSIG(status);s->event=status>>16;return 1;}
         if(n<0&&errno!=EINTR)return 0;
         if(now_ms()>=deadline)return 0;
-        struct timespec pause={0,1000000};nanosleep(&pause,NULL);}
+        long ns=spin<8?50000:spin<24?200000:1000000;
+        struct timespec pause={0,ns};nanosleep(&pause,NULL);}
 }
 static int detach_all(void) {
     int ok=1;
@@ -231,10 +233,11 @@ static int detach_all(void) {
         if(ptrace(PTRACE_DETACH,stops[i].tid,NULL,(void*)(long)sig)<0)ok=0;
         else stops[i].attached=0;
     }
+    if(ok)attached_pid=0;
     return ok;
 }
 static int attach_all(unsigned pid) {
-    nstops=0;transaction_poisoned=0;
+    nstops=0;transaction_poisoned=0;attached_pid=pid;
     /* Enumerate again after attach: no thread can escape through an unchecked
      * newly-created TID. Any churn aborts before writing target memory. */
     unsigned n=0;if(!threads(pid,before,&n))return 0;
@@ -246,12 +249,42 @@ static int attach_all(unsigned pid) {
         s->attached=1;
         if(ptrace(PTRACE_INTERRUPT,s->tid,NULL,NULL)<0)return 0;
         if(!wait_stop(s,1500))return 0;
-        if(s->event!=PTRACE_EVENT_STOP)return 0;
+        if(s->event!=PTRACE_EVENT_STOP&&!(s->event==0&&s->signal>0))return 0;
         if(ptrace(PTRACE_GETREGS,s->tid,NULL,&s->regs)<0)return 0;
     }
     unsigned m=0;if(!threads(pid,after,&m)||m!=n)return 0;
-    for(unsigned i=0;i<n;i++)if(before[i].tid!=after[i].tid||before[i].start!=after[i].start)return 0;
+    for(unsigned i=0;i<n;i++){
+        if(before[i].tid!=after[i].tid||before[i].start!=after[i].start)return 0;
+        before[i].sigpnd|=after[i].sigpnd;
+    }
     return 1;
+}
+static inline struct stopped *pick_syscall_thread(unsigned pid,const struct thread *meta,unsigned nmeta) {
+    struct stopped *best=NULL;unsigned best_rank=0;
+    for(unsigned i=0;i<nstops;i++){
+        struct stopped *s=&stops[i];
+        if(!s->attached||!s->stopped)continue;
+        if(s->event!=PTRACE_EVENT_STOP&&!(s->event==0&&s->signal>0))continue;
+        const struct thread *m=NULL;
+        if(meta){
+            if(i<nmeta&&meta[i].tid==s->tid)m=&meta[i];
+            else for(unsigned j=0;j<nmeta;j++)if(meta[j].tid==s->tid){m=&meta[j];break;}
+        }
+        unsigned rank=0;
+        if(s->tid!=pid){
+            if(s->event==PTRACE_EVENT_STOP){
+                if(m&&m->state=='S'&&!m->sigpnd&&s->regs.r[0]<0xfffffdf0U)rank=5;
+                else if(s->regs.r[0]<0xfffffdf0U)rank=4;
+                else rank=3;
+            }else{
+                rank=2;
+            }
+        }else{
+            rank=1;
+        }
+        if(rank>best_rank){best_rank=rank;best=s;if(best_rank==5)break;}
+    }
+    return best;
 }
 static int poke(unsigned tid,uint32_t address,const void *data,unsigned length) {
     const unsigned char *p=data;
@@ -260,25 +293,65 @@ static int poke(unsigned tid,uint32_t address,const void *data,unsigned length) 
         if(ptrace(PTRACE_POKEDATA,tid,(void*)(uintptr_t)(address+i),(void*)(uintptr_t)word)<0)return 0;}
     return 1;
 }
-static int syscall_stop(struct stopped *s) {
-    s->stopped=0;
-    if(ptrace(PTRACE_SYSCALL,s->tid,NULL,NULL)<0){s->stopped=1;return 0;}
-    if(wait_stop(s,1500))return s->signal==(SIGTRAP|0x80);
-    /* These calls neither acquire userspace locks nor enter target functions.
-     * Recover only after a real ptrace stop. Never detach a running borrowed
-     * context. An uninterruptible kernel task is an explicit fatal state. */
-    abort_requested=1;
-    fprintf(stderr,"RECOVERY_PENDING: TID %u syscall deadline; waiting for a real stop before restoring context.\n",s->tid);
-    fflush(stderr);
-    /* A supervisor bounds the CLI wait. This tracer remains alive until the
-     * target really stops, so its borrowed registers can never escape just
-     * because a timeout expires. It performs no later installation on abort. */
-    while(!s->stopped){
-        ptrace(PTRACE_INTERRUPT,s->tid,NULL,NULL);
-        if(wait_stop(s,1500))break;
-        if(ptrace(PTRACE_GETREGS,s->tid,NULL,&s->regs)<0&&errno==ESRCH){transaction_poisoned=1;return 0;}
+enum { MAX_DEFERRED_SIGS=32 };
+struct deferred_sig { int sig; int has_info; siginfo_t info; };
+static int deferrable_signal(int sig) {
+    if(sig>=SIGRTMIN&&sig<=SIGRTMAX)return 1;
+    switch(sig){
+        case SIGALRM:case SIGVTALRM:case SIGPROF:
+        case SIGUSR1:case SIGUSR2:case SIGCHLD:
+        case SIGWINCH:case SIGIO:case SIGURG:case SIGCONT:
+            return 1;
+        default:
+            return 0;
     }
-    return 0;
+}
+static int syscall_stop(struct stopped *s,uint32_t expected_pc,struct deferred_sig *deferred,unsigned *ndeferred,int *timed_out) {
+    unsigned long long deadline=now_ms()+1500;
+    unsigned stops_seen=0;
+    for(;;){
+        unsigned long long now=now_ms();
+        if(now>=deadline){*timed_out=1;return 0;}
+        unsigned budget=(unsigned)(deadline-now);
+        s->stopped=0;
+        if(ptrace(PTRACE_SYSCALL,s->tid,NULL,NULL)<0){
+            if(errno==ESRCH)transaction_poisoned=1;
+            s->stopped=1;return 0;
+        }
+        if(!wait_stop(s,budget)){
+            *timed_out=1;
+            /* These calls neither acquire userspace locks nor enter target functions.
+             * Recover only after a real ptrace stop. Never detach a running borrowed
+             * context. An uninterruptible kernel task is an explicit fatal state. */
+            abort_requested=1;
+            fprintf(stderr,"RECOVERY_PENDING: TID %u syscall deadline; waiting for a real stop before restoring context.\n",s->tid);
+            fflush(stderr);
+            /* A supervisor bounds the CLI wait. This tracer remains alive until the
+             * target really stops, so its borrowed registers can never escape just
+             * because a timeout expires. It performs no later installation on abort. */
+            while(!s->stopped){
+                ptrace(PTRACE_INTERRUPT,s->tid,NULL,NULL);
+                if(wait_stop(s,1500))break;
+                if(ptrace(PTRACE_GETREGS,s->tid,NULL,&s->regs)<0&&errno==ESRCH){transaction_poisoned=1;return 0;}
+            }
+            return 0;
+        }
+        if(s->signal==(SIGTRAP|0x80)&&s->event==0)return 1;
+        if(s->event==PTRACE_EVENT_STOP){
+            if(++stops_seen>=64)return 0;
+            continue;
+        }
+        if(s->event==0&&deferrable_signal(s->signal)){
+            if(*ndeferred>=MAX_DEFERRED_SIGS||++stops_seen>=64)return 0;
+            struct arm_regs probe;
+            if(ptrace(PTRACE_GETREGS,s->tid,NULL,&probe)<0||probe.r[15]!=expected_pc)return 0;
+            struct deferred_sig *d=&deferred[(*ndeferred)++];
+            d->sig=s->signal;
+            d->has_info=ptrace(PTRACE_GETSIGINFO,s->tid,NULL,&d->info)==0;
+            continue;
+        }
+        return 0;
+    }
 }
 static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint32_t a[6],uint32_t *result) {
     struct arm_regs original,call,check={0},entry={0};
@@ -287,16 +360,51 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
     if(ptrace((enum __ptrace_request)27,s->tid,NULL,vfp)<0){fprintf(stderr,"Cannot preserve ARM VFP state.\n");return 0;}
     call=original;for(unsigned i=0;i<6;i++)call.r[i]=a[i];
     call.r[7]=nr;call.r[15]=svc;call.r[16]=(original.r[16]&~(1U<<5));call.r[17]=a[0];
-    if(ptrace(PTRACE_SETOPTIONS,s->tid,NULL,(void*)(long)PTRACE_O_TRACESYSGOOD)<0||ptrace(PTRACE_SETREGS,s->tid,NULL,&call)<0)return 0;
-    int ok=syscall_stop(s);
-    if(ok)ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
-    if(ok)entry=check;
-    if(ok)ok=check.r[7]==nr && check.r[15]==svc+4;
-    if(ok)ok=syscall_stop(s);
-    if(ok)ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
-    if(ok)*result=check.r[0];
-    if(!ok)fprintf(stderr,"Remote syscall %u failed: original pc=%08x r0=%08x r7=%u orig_r0=%08x; entry pc=%08x r0=%08x r7=%u orig_r0=%08x; latest pc=%08x r0=%08x r7=%u orig_r0=%08x sig=%d event=%d errno=%d\n",
-        nr,original.r[15],original.r[0],original.r[7],original.r[17],entry.r[15],entry.r[0],entry.r[7],entry.r[17],check.r[15],check.r[0],check.r[7],check.r[17],s->signal,s->event,errno);
+    struct deferred_sig deferred[MAX_DEFERRED_SIGS];
+    unsigned ndeferred=0;
+    const char *phase="setup";
+    int timed_out=0,have_check=0;
+    if(s->event==0&&s->signal>0&&s->signal!=(SIGTRAP|0x80)){
+        if(!deferrable_signal(s->signal)){
+            fprintf(stderr,"Remote syscall %u failed: tid=%u phase=setup pending_sig=%d\n",nr,s->tid,s->signal);
+            return 0;
+        }
+        struct deferred_sig *d=&deferred[ndeferred++];
+        d->sig=s->signal;
+        d->has_info=ptrace(PTRACE_GETSIGINFO,s->tid,NULL,&d->info)==0;
+        s->signal=0;s->event=PTRACE_EVENT_STOP;
+    }
+    int ok=ptrace(PTRACE_SETOPTIONS,s->tid,NULL,(void*)(long)PTRACE_O_TRACESYSGOOD)==0&&
+           ptrace(PTRACE_SETREGS,s->tid,NULL,&call)==0;
+    if(ok){
+        phase="enter";
+        ok=syscall_stop(s,svc,deferred,&ndeferred,&timed_out);
+        if(ok){
+            ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
+            if(ok){have_check=1;entry=check;ok=check.r[7]==nr&&check.r[15]==svc+4;}
+        }
+    }
+    if(ok){
+        phase="exit";have_check=0;
+        ok=syscall_stop(s,svc+4,deferred,&ndeferred,&timed_out);
+        if(ok){
+            ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
+            if(ok){have_check=1;*result=check.r[0];}
+        }
+    }
+    if(!ok){
+        int saved_errno=errno;
+        if(!have_check&&s->stopped)(void)ptrace(PTRACE_GETREGS,s->tid,NULL,&check);
+        fprintf(stderr,"Remote syscall %u failed: tid=%u phase=%s timed_out=%d stopped=%d deferred=%u "
+                "original pc=%08x r0=%08x r7=%u orig_r0=%08x; entry pc=%08x r0=%08x r7=%u orig_r0=%08x; "
+                "latest pc=%08x r0=%08x r7=%u orig_r0=%08x sig=%d event=%d errno=%d\n",
+                nr,s->tid,phase,timed_out,s->stopped,ndeferred,
+                original.r[15],original.r[0],original.r[7],original.r[17],
+                entry.r[15],entry.r[0],entry.r[7],entry.r[17],
+                check.r[15],check.r[0],check.r[7],check.r[17],
+                s->signal,s->event,saved_errno);
+        errno=saved_errno;
+    }
     if(!s->stopped){transaction_poisoned=1;return 0;}
     while(ptrace(PTRACE_SETREGS,s->tid,NULL,&original)<0||ptrace(PTRACE_GETREGS,s->tid,NULL,&check)<0||memcmp(&original,&check,sizeof original)){
         if(errno==ESRCH){transaction_poisoned=1;return 0;}
@@ -307,6 +415,34 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
         abort_requested=1;
         if(ptrace((enum __ptrace_request)28,s->tid,NULL,vfp)<0){transaction_poisoned=1;return 0;}
     }
+    if(s->stopped&&!transaction_poisoned&&ndeferred){
+        int saved_errno=errno;
+        unsigned tgid=attached_pid?attached_pid:s->tid;
+        for(unsigned i=0;i<ndeferred;i++){
+            long sent=-1;
+            if(deferred[i].has_info){
+                sent=syscall(
+#ifdef __NR_rt_tgsigqueueinfo
+                    __NR_rt_tgsigqueueinfo,
+#else
+                    363,
+#endif
+                    (long)tgid,(long)s->tid,(long)deferred[i].sig,&deferred[i].info);
+            }
+            if(sent<0){
+                (void)syscall(
+#ifdef __NR_tgkill
+                    __NR_tgkill,
+#else
+                    268,
+#endif
+                    (long)tgid,(long)s->tid,(long)deferred[i].sig);
+            }
+        }
+        errno=saved_errno;
+    }
+    if(ok&&!abort_requested&&ndeferred)
+        fprintf(stderr,"Remote syscall %u deferred and replayed %u async signal(s) on tid=%u.\n",nr,ndeferred,s->tid);
     return ok&&!abort_requested;
 }
 static int kernel_error(uint32_t v){return v>=0xfffff001U;}

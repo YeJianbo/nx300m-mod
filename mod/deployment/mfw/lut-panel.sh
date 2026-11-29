@@ -32,6 +32,12 @@ journal_cap() {
 journal_cap
 journal "panel begin pid=$$ args=$*"
 fail() { journal "PANEL-FAIL $*"; printf 'NX300M LUT panel: %s\n' "$*" >&2; exit 1; }
+# The tag names a second lock file: keep it a fixed whitelist so an
+# environment variable can never compose an unexpected lock path.
+case ${NXUI_LOCK_TAG:-} in
+    ""|-flash) ;;
+    *) fail 'unsupported NXUI_LOCK_TAG' ;;
+esac
 force_dry=0
 lifetime=
 while [ "$#" -gt 0 ]; do
@@ -76,6 +82,28 @@ awk -v path="$ram_tmp" '
 # panel a user may open while the flash is still on screen.
 exec 8>"$ram_tmp/nx300m-panel-launch${NXUI_LOCK_TAG:-}.lock"
 flock -n 8 || fail 'a native panel is already open'
+# Startup sweep, executed only while this process holds the panel launch lock:
+# a live panel inherits the locked fd across exec, so acquiring it proves no
+# other untagged panel is running and existing runtime directories are stale.
+# Only the whitelisted prefix, only plain directories (symlinks never match),
+# only older than ten minutes; younger crash leftovers wait for a later sweep.
+# Two guards close the tagged-launcher blind spot: a cycle-flash launcher (its
+# own -flash lock) skips sweeping entirely, and the untagged launcher first
+# try-locks the flash lock the same way the launcher itself holds it (exec
+# opened fd + fd-form flock — the file argument form uses fcntl and does not
+# interoperate with it). A live tagged panel still holds that lock, so the
+# sweep is skipped for this run instead of pulling its runtime directory away.
+if [ -z "${NXUI_LOCK_TAG:-}" ]; then
+    exec 9>"$ram_tmp/nx300m-panel-launch-flash.lock"
+    if flock -n 9; then
+        find "$ram_tmp" -maxdepth 1 -type d -name 'nx300m-lut-panel.*' -mmin +10 \
+            -exec rm -rf '{}' \; 2>/dev/null || :
+        flock -u 9 2>/dev/null || :
+    else
+        journal "panel sweep skipped: cycle-flash launcher alive"
+    fi
+    exec 9>&-
+fi
 runtime=$(mktemp -d "$ram_tmp/nx300m-lut-panel.XXXXXX") || fail 'cannot allocate RAM panel directory'
 ram_assets=0
 if [ -n "${NX300M_MFW_RAM_BASE:-}" ] && [ "$CODE" = "$NX300M_MFW_RAM_BASE/runtime" ]; then

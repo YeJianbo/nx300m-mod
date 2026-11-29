@@ -959,7 +959,6 @@ static void read_output(void) {
     }
 }
 static void exec_lut_engine(const char *action, const char *key) {
-    lut_save_navigation();
     if (lut_mode && !strcmp(action, "apply") && key && !strcmp(key, "__off")) {
         if (arm_runner && *arm_runner)
             execl(arm_runner, arm_runner, "-cpu", "cortex-a9", "-L", "/", engine, "disable", (char *)0);
@@ -1030,6 +1029,7 @@ static int start_child(int kind, int index, const char *command) {
         } else message("演示模式 · 未执行菜单命令");
         return 1;
     }
+    if (kind == 1 && lut_mode) lut_save_navigation();
     if (pipe(pipefd) < 0) return 0;
     pid = fork();
     if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return 0; }
@@ -1126,11 +1126,12 @@ static int start_mfw_action(const char *action) {
     mfw_child_readonly = readonly;
     mfw_cancel_started = 0;
     pipe_eof = child_timed_out = child_slow = output_len = 0; output[0] = 0; child_started = now_ms();
-    if (mfw_child_preview) mfw_status_message(mfw_child_readonly ? "正在读取预览状态…" : "正在更新预览，完成后返回取景…");
+    if (mfw_child_preview) mfw_status_message(mfw_child_readonly ? "正在读取预览状态…" : (mfw_preview == 5 || mfw_preview == 10) ? "正在更新预览帧率…" : "正在更新预览，完成后返回取景…");
     else if (mfw_child_readonly)
         mfw_status_message(!strcmp(action, "status") ? "正在读取机身服务状态…" :
                            !strcmp(action, "hotspot-status") ? "正在读取热点状态…" :
                            !strcmp(action, "telnet-status") ? "正在读取 Telnet 状态…" :
+                           !strcmp(action, "lens-cs-probe") ? "正在采集镜头与 CS 状态…" :
                            "正在读取网络连接信息…");
     return 1;
 }
@@ -1147,7 +1148,7 @@ static void activate_mfw_item(int index) {
     if(child)return;
     if(feature_action(action))return;
     if(!strcmp(action,"back")&&mfw_preview>=2){
-        int parent=mfw_preview==6||mfw_preview==9?3:mfw_preview==2||mfw_preview==8?5:0;
+        int parent=mfw_preview==6||mfw_preview==9?3:mfw_preview==2||mfw_preview==8||mfw_preview==10?5:0;
         if(parent){feature_page(parent);return;}
     }
     if (!mfw_action_allowed(action)) { message("此操作不可用"); return; }
@@ -1256,7 +1257,12 @@ static void poll_child(void) {
          log_output[out++]=*p++;
      }
      log_output[out]=0;
-     fprintf(stderr, "BACKEND kind=%d ok=%d elapsed_ms=%lld output=%s\n", busy_kind, success, now_ms()-child_started, log_output);}
+     if (((busy_kind == 1 && lut_mode) || (busy_kind == 5 && mfw_child_preview)) && out > 160)
+         fprintf(stderr, "BACKEND kind=%d ok=%d elapsed_ms=%lld output_streamed=%zu\n",
+                 busy_kind, success, now_ms()-child_started, out);
+     else
+         fprintf(stderr, "BACKEND kind=%d ok=%d elapsed_ms=%lld output=%s\n",
+                 busy_kind, success, now_ms()-child_started, log_output);}
     if (busy_kind == 1 && live) {
         fflush(stderr);
         if (fsync(STDERR_FILENO) && errno != EINVAL && errno != EROFS)
@@ -1280,7 +1286,27 @@ static void poll_child(void) {
         if (success) {
             if(fw_slot>=0)mfw_fw_retry[fw_slot][0]=0;
             snprintf(mfw_status, sizeof mfw_status, "%.*s", (int)sizeof mfw_status-1, output);
-            message("");
+            if (mfw_preview==3 && (strstr(output, "已追加保存到 logs/lens-cs-probe.log") || strstr(output, "电子镜头："))) {
+                char summary[160] = "";
+                const char *saved_line = strstr(output, "已追加保存到 logs/lens-cs-probe.log");
+                const char *iq_line = strstr(output, "IQ shading=");
+                const char *pp_line = strstr(output, "PP mode=");
+                if (saved_line) {
+                    const char *e = strchr(saved_line, '\n');
+                    int len = e ? (int)(e - saved_line) : (int)strlen(saved_line);
+                    if (iq_line) {
+                        const char *ie = strchr(iq_line, '\n');
+                        int ilen = ie ? (int)(ie - iq_line) : (int)strlen(iq_line);
+                        if (pp_line) {
+                            const char *pe = strchr(pp_line, '\n');
+                            int plen = pe ? (int)(pe - pp_line) : (int)strlen(pp_line);
+                            snprintf(summary, sizeof summary, "%.*s | %.*s | %.*s", len, saved_line, ilen, iq_line, plen, pp_line);
+                        } else snprintf(summary, sizeof summary, "%.*s | %.*s", len, saved_line, ilen, iq_line);
+                    } else snprintf(summary, sizeof summary, "%.*s", len, saved_line);
+                } else snprintf(summary, sizeof summary, "%.*s", (int)sizeof summary - 1, output);
+                summary[strcspn(summary, "\r\n")] = 0;
+                message(summary);
+            } else message("");
             /* A firmware control answered with read-back state: rebuild the
              * settings/exposure page from the fresh response, keeping the
              * result text visible. */
@@ -1302,6 +1328,12 @@ static void poll_child(void) {
             }
             if (mfw_child_preview && !mfw_child_readonly) {
                 if(lut_mode){mfw_status[0]=0;message("LUT 预览设置已更新");}
+                else if(mfw_preview==5||mfw_preview==10){
+                    mfw_status[0]=0;
+                    feature_page(mfw_preview);
+                    message(strstr(output,"LUT_PREVIEW_DEFERRED")||strstr(output,"LUT_PREVIEW_BUSY_PENDING")
+                            ?"已保存 · 返回取景后生效":"LUT 取景帧率已更新");
+                }
                 else queue.close_requested = 1;
             }
         } else if (mfw_child_readonly) {

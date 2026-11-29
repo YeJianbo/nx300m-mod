@@ -178,7 +178,7 @@ static void feature_page(int page_id) {
         feature_add("选择镜头","lens-select",feature_lens_count?"选择预设":"暂无预设",feature_lens_count>0);
         snprintf(value,sizeof value,"%d mm",feature_focal);
         feature_add("记录焦距","lens-focal",feature_lens_selected<0?"先选择镜头":value,feature_lens_selected>=0&&feature_lenses[feature_lens_selected].max>feature_lenses[feature_lens_selected].min);
-        feature_add("手动镜头泛绿修复","unavailable","未完成实机验证",0);
+        feature_add("泛绿状态采样","lens-cs-probe","未开修复 · 点按写入日志",1);
         feature_add("照片 EXIF 自动关联","unavailable","尚未接入拍摄事件",0);
     }else if(page_id==4){
         feature_add("A 挡自动快门范围","unavailable","尚未接入",0);
@@ -206,11 +206,10 @@ static void feature_page(int page_id) {
         {char mode_value[128];snprintf(mode_value,sizeof mode_value,"当前 %s · 点按切 P/A/S/M",feature_mode_name(feature_current_mode));
          feature_add("软件切档","fw-mode",mode_value,feature_fw_loaded&&feature_current_mode>=0);}
         {char fps_value[128];
-         const char *fps_next=feature_saved_fps==30?"45":feature_saved_fps==45?"60":"30";
          const char *fps_note=feature_fps_state==2?" · 无效已回退":feature_fps_state==0?" · 默认":"";
-         snprintf(fps_value,sizeof fps_value,"%d fps%s · 点按切 %s%s",
-             feature_saved_fps,fps_note,fps_next,feature_preview_enabled?" · 同步":" · 启用预览后生效");
-         feature_add("LUT 取景帧率","lut-fps",fps_value,1);}
+         snprintf(fps_value,sizeof fps_value,"%d fps%s%s",
+             feature_saved_fps,fps_note,feature_preview_enabled?" · 实时预览中":" · 启用预览后生效");
+         feature_add("LUT 取景帧率","lut-fps-menu",fps_value,1);}
         char flag[NXUI_PATH];snprintf(flag,sizeof flag,"%s/DISABLED",nx_ui_data_root());
         feature_add("MOD 开机自动启动",access(flag,F_OK)?"disable-autostart":"enable-autostart",access(flag,F_OK)?"开":"关",1);
         feature_add("模块状态","modules","查看",1);feature_add("调试与日志","debug","进入",1);
@@ -290,6 +289,17 @@ static void feature_page(int page_id) {
         feature_add("镜头标注","unavailable",feature_lens_selected<0?"未记录":feature_lenses[feature_lens_selected].label,0);
         feature_add("保存范围","unavailable","仅记录预设和焦距",0);
         feature_add("照片 EXIF","unavailable","尚未关联拍摄事件",0);
+    }else if(page_id==10){
+        static const int fps_options[]={30,45,60};
+        static const char *fps_notes[]={"推荐 · 稳定低功耗","较流畅 · 实验档位","最高帧率 · 实验档位"};
+        for(int i=0;i<3;i++){
+            char action[32],label[32],fps_text[96];
+            snprintf(action,sizeof action,"lut-fps-%d",fps_options[i]);
+            snprintf(label,sizeof label,"%d fps",fps_options[i]);
+            snprintf(fps_text,sizeof fps_text,"%s%s",fps_options[i]==feature_saved_fps?"当前 · ":"",fps_notes[i]);
+            feature_add(label,action,fps_text,1);
+        }
+        mfw_selected=feature_saved_fps==45?1:feature_saved_fps==60?2:0;
     }
     resize_panel();dirty=1;
 }
@@ -297,14 +307,14 @@ static int feature_action(const char *action) {
     if(!strcmp(action,"lenses")){feature_page(3);return 1;}
     if(!strcmp(action,"exposure")){feature_page(4);return 1;}
     if(!strcmp(action,"settings")){feature_page(5);return 1;}
-    if(!strcmp(action,"lut-fps")){
+    if(!strcmp(action,"lut-fps-menu")){feature_page(10);return 1;}
+    if(!strcmp(action,"lut-fps-30")||!strcmp(action,"lut-fps-45")||!strcmp(action,"lut-fps-60")){
         /* Save failure and a saved selection stay distinct facts: the card
          * write decides the message, and a running preview re-syncs through
-         * the same control chain a LUT change uses. The blob defers the
-         * sensor-rate rebuild while capture/encoding is busy. */
+         * the same control chain a LUT change uses without auto-closing. */
         if(mfw_readonly){message("截图模式不保存设置");return 1;}
         if(child){message("上一个操作仍在执行");return 1;}
-        int next=feature_saved_fps==30?45:feature_saved_fps==45?60:30;
+        int next=atoi(action+8);
         char text[32];snprintf(text,sizeof text,"%d\n",next);
         if(!nx_ui_pref_write("lut-fps",text)){message("保存失败 · 请重试");return 1;}
         int page=mfw_preview;feature_page(page);

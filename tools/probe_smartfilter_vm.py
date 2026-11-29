@@ -45,11 +45,12 @@ def configure():
     vm.PROBE = PROBE
 
 
-def call(action, command=''):
+def call(action, command='', vm_timeout=60):
     result = subprocess.run(['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'python3',
                              arm_vm.wsl_path(__file__), '--linux', action,
                              base64.b64encode(command.encode()).decode()],
-                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+                            capture_output=True, text=True, encoding='utf-8', errors='replace',
+                            timeout=max(60, int(vm_timeout) + 60))
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout)
     return json.loads(result.stdout)

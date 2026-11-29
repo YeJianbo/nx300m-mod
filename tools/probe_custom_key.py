@@ -45,8 +45,8 @@ def generate_fixture(output):
     adapted = adapted.replace('(off_t)address', '((off_t)address+lab_bias)')
     adapted = adapted.replace('    if(lseek(context->fd,',
                               '    if(!access("/tmp/nx-custom-lab-read-failure",F_OK))return 0;\n    if(lseek(context->fd,', 1)
-    adapted = adapted.replace('static int custom_key_context_preview(struct custom_key_context *context) {',
-        'static int custom_key_context_preview(struct custom_key_context *context) {\n'
+    adapted = adapted.replace('static int custom_key_context_ready(struct custom_key_context *context,int allow_playback) {',
+        'static int custom_key_context_ready(struct custom_key_context *context,int allow_playback) {\n'
         '    if(!access("/tmp/nx-custom-lab-preview-stall",F_OK))sleep(5);', 1)
     start = adapted.index('static int custom_key_context_open(')
     end = adapted.index('/* The singleton application', start)

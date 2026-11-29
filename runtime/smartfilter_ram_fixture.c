@@ -310,7 +310,9 @@ static unsigned ram_get_mode(unsigned mode) {
      * populate ip for the dynamic resolver. Call the original getter instead. */
     if(address==ram_capture_base+stock_slots[NX_SFR_STILL_MODE].resolver)
         address=ram_capture_base+stock_slots[NX_SFR_STILL_MODE].address;
-    unsigned (*call)(void *)=(void *)(uintptr_t)address; return call(parameter);
+    unsigned (*call)(void *)=(void *)(uintptr_t)address;
+    unsigned rv=call(parameter);
+    return rv;
 }
 static void ram_block_here(void) {
     if(!ram_block) return;
@@ -605,9 +607,13 @@ int main(void) {
         if(request) { int count=fscanf(request,"%u %u",&seq,&command); fclose(request); if(count!=2) seq=0; }
         if(!seq||seq==last) { usleep(10000); continue; }
         last=seq; int result=0;
-        printf("request seq=%u command=%u\n",seq,command); fflush(stdout);
         if(command==0) break;
-        if(command==2) { result=(int)ram_get_mode(NX_SFR_STILL_HOST_MODE); REQUIRE(ram_get_mode(1)==1&&ram_get_mode(3)==3); }
+        if(command==2) {
+            result=(int)ram_get_mode(NX_SFR_STILL_HOST_MODE);
+            unsigned m1=ram_get_mode(1);
+            unsigned m3=ram_get_mode(3);
+            REQUIRE(m1==1&&m3==3);
+        }
         else {
             const struct nx_sfr_header *h=(void *)(uintptr_t)(*ram_slots[0]&~4095U);
             REQUIRE(h->magic==NX_SFR_MAGIC&&(unsigned)h+h->entry[0]==*ram_slots[0]);

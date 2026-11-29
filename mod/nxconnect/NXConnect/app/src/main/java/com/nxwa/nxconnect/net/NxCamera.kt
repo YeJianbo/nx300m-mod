@@ -45,8 +45,10 @@ class NxCamera(
     val ip: String,
     val port: Int = PORT,
     val cgiPort: Int = CGI_PORT,
-    private val binder: HttpBinder = HttpBinder.None,
+    binder: HttpBinder = HttpBinder.None,
+    authKey: String? = null,
 ) {
+    private val binder: HttpBinder = authKey?.let { CameraAuthBinder(binder, ip, setOf(port, cgiPort), it) } ?: binder
     /** Share the captured camera route with the stock service on another port. */
     val httpBinder: HttpBinder get() = binder
 

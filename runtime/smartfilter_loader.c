@@ -211,6 +211,15 @@ static int target_open(unsigned pid,int fixture,struct target *t) {
     if(!target_sites(pid,fixture,t)) return 0;
     admission_cache_save(); return 1;
 }
+/* Read-only identity warm-up: target_open hashes the stock executable and
+ * eight images and saves the /var/run admission cache. Close immediately; no
+ * attach, no thread stop, no target memory access. */
+static int admission_prewarm(unsigned pid,int fixture) {
+    struct target t;target_init(&t);
+    int ok=target_open(pid,fixture,&t);
+    target_close(&t);
+    return ok?0:3;
+}
 static int same_file(const struct stat64 *a,const struct stat64 *b) {
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&
         a->st_mtim.tv_sec==b->st_mtim.tv_sec&&a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&
@@ -314,6 +323,7 @@ static int work_mapping(const struct ram_state *s) {
 }
 static int resident(struct target *t,const struct ram_state *s,const struct nx_sfr_header *h,
                     const unsigned char *blob,struct nx_sfr_config *cfg,struct nx_sfr_runtime *runtime) {
+    const int live_read=!nstops;
     if(s->start!=t->start||s->build!=h->build||!s->region||s->region%4096||s->region>UINT32_MAX-h->blob_size||
        s->length!=h->blob_size||s->config!=s->region+h->config_offset||s->runtime!=s->region+h->runtime_offset) return 0;
     for(unsigned i=0;i<STOCK_IMAGES;++i) if(s->bias[i]!=t->images[i].bias) return 0;
@@ -322,14 +332,26 @@ static int resident(struct target *t,const struct ram_state *s,const struct nx_s
     unsigned char actual[4096];
     for(unsigned off=0;off<h->code_size;off+=sizeof actual)
         if(!read_exact(t->mem,actual,sizeof actual,s->region+off)||memcmp(actual,blob+off,sizeof actual)) return 0;
-    if(!read_exact(t->mem,cfg,sizeof *cfg,s->config)||!read_exact(t->mem,runtime,sizeof *runtime,s->runtime)||
-       cfg->abi!=NX_SFR_ABI||cfg->size!=sizeof *cfg||cfg->enabled>1||cfg->strength>100||!cfg->generation||
-       !id_valid(cfg->look_id)||!table_valid(cfg->table)||runtime->initialized>3||
-       cfg->profile!=s->profile||cfg->profile>NX_SFR_S2||cfg->insert_enabled>1||
-       cfg->work_base!=s->work_base||cfg->work_size!=s->work_size||!work_mapping(s)||cfg->timing_enabled>1||cfg->probe_once>1||
-       runtime->timing.schema>NX_SFT_SCHEMA||runtime->timing.enabled>1||runtime->timing.armed>1||runtime->timing.frozen>1) return 0;
-    if(runtime->timing.schema==NX_SFT_SCHEMA&&(!runtime->timing.window||runtime->timing.generation!=cfg->generation||
-       !id_valid(runtime->timing.look_id)||strcmp(runtime->timing.look_id,cfg->look_id))) return 0;
+    /* Without stopping threads, mail_consume() on the frame callback can span
+     * the cfg and timing reads across one generation handoff. Retry briefly
+     * instead of falsely rejecting an intact resident. */
+    for(unsigned attempt=0;attempt<(live_read?4U:1U);++attempt) {
+        if(!read_exact(t->mem,cfg,sizeof *cfg,s->config)||!read_exact(t->mem,runtime,sizeof *runtime,s->runtime)) return 0;
+        if(cfg->abi!=NX_SFR_ABI||cfg->size!=sizeof *cfg||cfg->enabled>1||cfg->strength>100||!cfg->generation||
+           !id_valid(cfg->look_id)||!table_valid(cfg->table)||runtime->initialized>3||
+           cfg->profile!=s->profile||cfg->profile>NX_SFR_S2||cfg->insert_enabled>1||
+           cfg->work_base!=s->work_base||cfg->work_size!=s->work_size||!work_mapping(s)||cfg->timing_enabled>1||cfg->probe_once>1||
+           runtime->timing.schema>NX_SFT_SCHEMA||runtime->timing.enabled>1||runtime->timing.armed>1||runtime->timing.frozen>1) {
+            if(!live_read||attempt+1U>=4U) return 0;
+            struct timespec settle={0,2000000}; nanosleep(&settle,NULL); continue;
+        }
+        if(runtime->timing.schema==NX_SFT_SCHEMA&&(!runtime->timing.window||runtime->timing.generation!=cfg->generation||
+           !id_valid(runtime->timing.look_id)||strcmp(runtime->timing.look_id,cfg->look_id))) {
+            if(!live_read||attempt+1U>=4U) return 0;
+            struct timespec settle={0,2000000}; nanosleep(&settle,NULL); continue;
+        }
+        break;
+    }
     if(runtime->probe.state>NX_SFR_PROBE_BLOCKED||runtime->probe.outcome>NX_SFR_PROBE_INVALID||
        (runtime->probe.slot!=UINT32_MAX&&runtime->probe.slot>=NX_SFT_FRAMES)) return 0;
     if(cfg->probe_once&&(cfg->profile!=NX_SFR_S2||cfg->strength!=100||!cfg->timing_enabled||
@@ -584,13 +606,24 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
     while(hashed<hashed_end) { hash^=*hashed++; hash*=16777619U; }
     mail.checksum=hash;
     uint32_t base=s->runtime+offsetof(struct nx_sfr_runtime,mail);
-    /* Everything after seq in one publish, then seq last: the mailbox stays
-     * inert for the consumer until the complete request is present. */
+    /* Clear seq first so a concurrent frame callback sees an idle mailbox
+     * while the body is written, then publish the new non-zero seq last. */
+    unsigned seq_zero=0;
+    if(!poke_free(pid,base,&seq_zero,sizeof seq_zero)) return -1;
     if(!poke_free(pid,base+sizeof(unsigned),(const unsigned char *)&mail+sizeof(unsigned),
                   sizeof mail-sizeof(unsigned))) return -1;
     unsigned seq_publish=mail.seq;
     if(!poke_free(pid,base,&seq_publish,sizeof seq_publish)) return -1;
-    unsigned long long budget=2000,rejected_before=live.mail_rejected,extended=0;
+    /* Same-rate transitions finish on the first consumed frame; a cap change
+     * must wait until the queued 0x39 rebuild converges active_sensor_fps. */
+    unsigned eff_fps=fps?fps:30U;
+    unsigned want_fps=0;
+    if(resident_fps!=eff_fps&&live.active_sensor_fps&&
+       (!live.saved_sensor_fps||eff_fps<=live.saved_sensor_fps||live.active_sensor_fps<live.saved_sensor_fps)) {
+        want_fps=live.saved_sensor_fps&&live.saved_sensor_fps<eff_fps?live.saved_sensor_fps:eff_fps;
+        if(want_fps==live.active_sensor_fps) want_fps=0;
+    }
+    unsigned long long budget=want_fps?4000ULL:2000ULL,rejected_before=live.mail_rejected,extended=0;
     { const char *override=getenv("NX_SF_HOT_POLL_MS");
       if(override&&*override) {
           /* Digits only: the toolchain's atol resolves to a glibc-2.38
@@ -607,7 +640,9 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
             fprintf(stderr,"Hot transaction: the resident rejected the published request; no target change.\n");
             return 3;
         }
-        if(live.synced_generation==generation&&live.bridge.stats.applied_generation==generation) {
+        int generation_ready=live.synced_generation==generation&&live.bridge.stats.applied_generation==generation;
+        int fps_ready=!want_fps||(!live.refresh_queued&&!live.refresh_pending&&live.active_sensor_fps==want_fps);
+        if(generation_ready&&fps_ready) {
             cfg->generation=generation; cfg->strength=strength; cfg->fps_limit=fps;
             cfg->enabled=1; cfg->insert_enabled=1;
             strcpy(cfg->look_id,look); memcpy(cfg->table,table_words,sizeof cfg->table);
@@ -705,7 +740,15 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     if(!target_refresh(pid,fixture,t)) { fprintf(stderr,"Original process or mappings changed during admission.\n"); goto done; }
     int has_state=access(path,F_OK)==0;
     if(has_state) {
-        if(!state_read(path,pid,&s)||!resident(t,&s,&h,blob,&cfg,&runtime)) {
+        if(!state_read(path,pid,&s)) {
+            fprintf(stderr,"Resident module state is unreadable. Restore with its matching loader; retained state must not be deleted.\n"); goto done;
+        }
+        for(unsigned i=0;i<nstops;++i)
+            if(stops[i].regs.r[15]>=s.region&&stops[i].regs.r[15]<s.region+h.code_size) {
+                t_checks=now_ms(); t_commit=t_checks;
+                rc=4; goto done;
+            }
+        if(!resident(t,&s,&h,blob,&cfg,&runtime)) {
             fprintf(stderr,"Resident module differs from this process/build. Restore with its matching loader; retained state must not be deleted.\n"); goto done;
         }
         installed=slots_match(t,&s,&h,1);
@@ -812,9 +855,9 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     if(runtime.bridge.fault&&strcmp(command,"restore")) { fprintf(stderr,"Backend recovery required; restore the candidate first.\n"); goto done; }
     if(!has_state) {
         if(!strcmp(command,"restore")) { status_pending=1; rc=0; goto done; }
-        struct stopped *leader=NULL;
-        for(unsigned i=0;i<nstops;++i) if(stops[i].tid==pid) leader=&stops[i];
+        struct stopped *leader=pick_syscall_thread(pid,before,nstops);
         if(!leader) goto done;
+        fprintf(stderr,"Syscall thread selected: pid=%u tid=%u threads=%u\n",pid,leader->tid,nstops);
         allocation_leader=leader;
         bind_config(t,&cfg); cfg.generation=1; strcpy(cfg.look_id,"stock");
         cfg.timing_enabled=timing_requested<0?1U:(unsigned)timing_requested;
@@ -1094,7 +1137,7 @@ int main(int argc,char **argv) {
     unsigned pid=0,strength=100; int fixture=0,s2=0,first=1,strength_given=0;
     if(argc>1&&argv[1][0]!='-') { command=argv[1]; first=2; }
     if(strcmp(command,"status")&&strcmp(command,"apply")&&strcmp(command,"stock")&&strcmp(command,"restore")&&
-       strcmp(command,"diag-export")&&strcmp(command,"probe-save")
+       strcmp(command,"diag-export")&&strcmp(command,"probe-save")&&strcmp(command,"admission-prewarm")
 #ifdef NX_SFR_SESSION
        &&strcmp(command,"open-export")&&strcmp(command,"kdd-probe")&&strcmp(command,"hot-apply")
 #endif
@@ -1203,9 +1246,16 @@ int main(int argc,char **argv) {
         close(lock); probe_failure(command,"unresolved_operation",0); return 3;
     }
 #endif
+    /* Admission-only warm-up: hash stock files under the same control lock,
+     * then return without forking the supervisor or stopping any thread. */
+    if(!strcmp(command,"admission-prewarm")) {
+        int warmed=admission_prewarm(pid,fixture);
+        close(lock);
+        return warmed;
+    }
     int result=supervise(pid,command,blob,table,look,strength,fixture,s2);
     close(lock); return result;
 usage:
-    fprintf(stderr,"usage: smartfilter_loader.arm [status|apply|stock|restore|hot-apply|diag-export|probe-save] --pid PID --blob FILE [--table FILE --look ID --strength 0..100 | --probe-once] [--expect PID:START:BUILD:WINDOW:GEN] [--probe-file FILE --source-id DEV:INO --ack-idle-no-capture] [--timing 0|1] [--fps-limit 30|45|60] [--keep-timing (restore only)] [--s2] [--fixture]\n");
+    fprintf(stderr,"usage: smartfilter_loader.arm [status|apply|stock|restore|hot-apply|diag-export|probe-save|admission-prewarm] --pid PID --blob FILE [--table FILE --look ID --strength 0..100 | --probe-once] [--expect PID:START:BUILD:WINDOW:GEN] [--probe-file FILE --source-id DEV:INO --ack-idle-no-capture] [--timing 0|1] [--fps-limit 30|45|60] [--keep-timing (restore only)] [--s2] [--fixture]\n");
     return 64;
 }

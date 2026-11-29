@@ -1,7 +1,7 @@
 static void draw_feature_page(void) {
     struct nk_style_button saved=ctx->style.button;
     ctx->style.button.rounding=7;ctx->style.button.border=0;ctx->style.button.text_alignment=NK_TEXT_LEFT;
-    static const char *titles[]={"","","","镜头管理","曝光增强","系统设置","选择镜头","手机连接","模块状态","镜头信息"};
+    static const char *titles[]={"","","","镜头管理","曝光增强","系统设置","选择镜头","手机连接","模块状态","镜头信息","LUT 取景帧率"};
     if(nk_begin(ctx,"NXWA",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
         nk_layout_space_begin(ctx,NK_STATIC,(float)height-18,40);
         lut_place(4,0,560,42);nk_label(ctx,titles[mfw_preview],NK_TEXT_LEFT);

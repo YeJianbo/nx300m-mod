@@ -6,6 +6,7 @@
 #include <time.h>
 #include <sys/syscall.h>
 #include "lut_engine_shared.h"
+#include "lut_blend_cache.h"
 
 static unsigned long long control_ms(void) {
     struct timespec t={0,0};syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&t);
@@ -108,7 +109,7 @@ static int ensure_adapter(void) {
     }
     return 0;
 }
-static int stage(const char *path,unsigned int strength) {
+static int stage_full(const char *path,unsigned int strength,unsigned int *generation_out,int announce) {
     unsigned long long started=control_ms();
     int ready=ensure_adapter();if(ready) return ready;
     fprintf(stderr,"LUT_CONTROL phase=adapter-ready elapsed_ms=%llu\n",control_ms()-started);
@@ -117,8 +118,12 @@ static int stage(const char *path,unsigned int strength) {
     char st[224];
     snprintf(st,sizeof st,"rc=%d strength=%u path=%s",result,strength,path);
     nx_lut_journal(result?"stage-failed":"stage",st);
-    if (!result) printf("STAGED generation=%u strength=%u path=%s; awaiting original firmware LUT callback\n",generation,strength,path);
+    if (!result&&announce) printf("STAGED generation=%u strength=%u path=%s; awaiting original firmware LUT callback\n",generation,strength,path);
+    if (generation_out) *generation_out=generation;
     return result;
+}
+static int stage(const char *path,unsigned int strength) {
+    return stage_full(path,strength,NULL,1);
 }
 /* Viewfinder stage evidence. libudd.so.3.1 exports ipcs_reg_base (pointer to
  * the IPCS register block) and ipcs_hl_3d_lut_onoff toggles bit 13 at
@@ -128,23 +133,6 @@ static int stage(const char *path,unsigned int strength) {
 #define UDD_REG_BASE_SIZE 4U
 #define IPCS_LUT_ENABLE 0x1040U
 #define IPCS_LUT_ENABLE_BIT 13U
-static int camera_pid_scan(void) {
-    DIR *tasks=opendir("/proc");if (!tasks) return 0;
-    struct dirent *entry;int pid=0;
-    while ((entry=readdir(tasks))) {
-        char *end;long value=strtol(entry->d_name,&end,10);
-        if (*entry->d_name && !*end && value>1) {
-            char path[64],exe[128];ssize_t len;
-            snprintf(path,sizeof path,"/proc/%ld/exe",value);
-            len=readlink(path,exe,sizeof exe-1);
-            if (len>0) { exe[len]=0;
-                char *name=strrchr(exe,'/');name=name?name+1:exe;
-                if (!strcmp(name,"di-camera-app-nx300")) {pid=(int)value;break;}
-            }
-        }
-    }
-    closedir(tasks);return pid;
-}
 static int udd_base(int pid,unsigned long *base) {
     char path[64];snprintf(path,sizeof path,"/proc/%d/maps",pid);
     FILE *maps=fopen(path,"r");if (!maps) return 0;
@@ -157,7 +145,7 @@ static int udd_base(int pid,unsigned long *base) {
     fclose(maps);return found;
 }
 static int stage_state(void) {
-    int pid=camera_pid_scan();
+    int pid=nx_lut_camera_pid_scan();
     if (!pid) { puts("REJECT original camera process not found");return 3; }
     unsigned long udd=0;
     if (!udd_base(pid,&udd)) { puts("REJECT libudd mapping not found");return 3; }
@@ -225,6 +213,16 @@ static int action(int argc,char **argv) {
         if (argc!=2) return 2;
         int ready=nx_lut_hook_ready();printf("{\"ready\":%s}\n",ready?"true":"false");
         return ready?0:3;
+    }
+    if (!strcmp(argv[1],"liveview-ready")) {
+        if (argc!=2) return 2;
+        int ready=nx_lut_liveview_ready(nx_lut_camera_pid_scan());
+        printf("{\"liveview_ready\":%s}\n",ready?"true":"false");
+        return ready?0:3;
+    }
+    if (!strcmp(argv[1],"sync-preview")) {
+        if (argc!=2) return 2;
+        return nx_lut_sync_preview_ex(2);
     }
     if (!strcmp(argv[1],"begin")) {
         int restored=nx_lut_restore_selection();
@@ -301,6 +299,32 @@ static int action(int argc,char **argv) {
         else puts("STOCK_SELECTED");
         return 0;
     }
+    if (!strcmp(argv[1],"blend")) {
+        unsigned int percent=0;
+        if (argc!=5 || !nx_lut_id_valid(argv[2]) || !nx_lut_id_valid(argv[3]) ||
+            !nx_lut_uint(argv[4],&percent) || percent>100) return 2;
+        /* One-shot in-camera blend (B-9³): generate or cache-hit the blended
+         * direct table plus its factory-composed variant, then stage the
+         * direct table. The hot path still receives one table at strength
+         * 100; no per-frame multi-LUT mixing is introduced. */
+        char blend_path[256];
+        int result=nx_blend_cache(argv[2],argv[3],percent,blend_path);
+        if (result) {
+            char detail[224];
+            snprintf(detail,sizeof detail,"a=%s b=%s percent_b=%u rc=%d",argv[2],argv[3],percent,result);
+            nx_lut_journal("blend-failed",detail);
+            return result;
+        }
+        unsigned int generation=0;
+        result=stage_full(blend_path,100,&generation,0);
+        if (result && result!=6) return result;
+        printf("BLENDED dir=%s generation=%u a=%s b=%s percent_b=%u\n",blend_path,generation,argv[2],argv[3],percent);
+        printf("STAGED generation=%u strength=100 path=%s; awaiting original firmware LUT callback\n",generation,blend_path);
+        char detail[224];
+        snprintf(detail,sizeof detail,"a=%s b=%s percent_b=%u generation=%u rc=%d",argv[2],argv[3],percent,generation,result);
+        nx_lut_journal("blend",detail);
+        return result;
+    }
     unsigned int strength=100;
     if (strcmp(argv[1],"apply") || (argc!=3 && argc!=4 && argc!=11) || !nx_lut_id_valid(argv[2]) ||
         (argc>=4 && !nx_lut_strength(argv[3],&strength))) return 2;
@@ -321,7 +345,9 @@ static int action(int argc,char **argv) {
     if (result) { nx_lut_journal("apply-failed","catalog unavailable");return result; }
     for (int i=0;i<count;i++) if (!strcmp(looks[i].id,argv[2])) {
         char path[256];int composed;
-        if (!nx_lut_validate_look(argv[2],path,&composed)) {
+        /* Memoized validation: apply is a control event and the catalog loop
+         * above already revalidated every look this process has seen. */
+        if (!nx_lut_validate_look_memo(argv[2],path,&composed)) {
             char detail[224];
             snprintf(detail,sizeof detail,"look=%s invalid table composed=%d",argv[2],composed);
             nx_lut_journal("apply-failed",detail);
@@ -359,7 +385,7 @@ int main(int argc,char **argv) {
         if(strcmp(argv[2],"0")&&strcmp(argv[2],"1"))return 2;
         return nx_lut_preview_preference((unsigned)(argv[2][0]-'0'))?0:4;
     }
-    if (argc>=2 && !strcmp(argv[1],"ready")) return action(argc,argv);
+    if (argc>=2 && (!strcmp(argv[1],"ready") || !strcmp(argv[1],"liveview-ready"))) return action(argc,argv);
     if (argc>=2 && !strcmp(argv[1],"stage-state")) return stage_state();
     /* Panel and HTTP requests share the same private runtime state. */
     int lock=nx_lut_lock(0,1);if (lock<0) return 4;

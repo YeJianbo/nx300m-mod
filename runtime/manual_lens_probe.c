@@ -38,7 +38,8 @@ static unsigned int map_count;
 static char map_text[MAP_TEXT_CAP];
 static uint32_t biases[4];
 static int bias_found[4], mem_fd = -1, saved_errno;
-static unsigned int pid, process_matches, verified_checks;
+static unsigned int pid, process_matches, verified_checks, mismatched_checks;
+static const char *mismatched_symbol = "";
 static int lens_table_verified;
 static unsigned long long start_ticks;
 static const char *reason = "observed", *stage = "complete";
@@ -235,15 +236,24 @@ static int verify_stock(void) {
     if (n != (int)sizeof probe_exe_header || memcmp(bytes, probe_exe_header, sizeof probe_exe_header)) {
         problem(2, "verification", "executable_header_mismatch"); return 0;
     }
+    int core_ok = 1;
     for (unsigned int i = 0; i < ARRAY_SIZE(probe_checks); i++) {
         const struct stock_check *check = &probe_checks[i];
         if (check->size > sizeof bytes || biases[check->module] > UINT32_MAX - check->address ||
             !memory(biases[check->module] + check->address, bytes, check->size, (int)check->module)) {
             problem(3, "verification", "stock_function_read_failed"); return 0;
         }
-        if (memcmp(bytes, check->bytes, check->size)) { problem(2, "verification", "stock_bytes_mismatch"); return 0; }
+        if (memcmp(bytes, check->bytes, check->size)) {
+            if (!mismatched_checks) mismatched_symbol = check->name;
+            mismatched_checks++;
+            /* Module 0 UI/Wi-Fi functions may carry user firmware patches; still
+             * allow reading Lens/IQ/PP state when all module 1..3 checks match. */
+            if (check->module != 0) core_ok = 0;
+            continue;
+        }
         verified_checks++;
     }
+    if (!core_ok) { problem(2, "verification", "stock_bytes_mismatch"); return 0; }
     if (biases[2] > UINT32_MAX - PROBE_LENS_STATE_TABLE_ADDRESS ||
         !memory(biases[2] + PROBE_LENS_STATE_TABLE_ADDRESS, bytes, sizeof probe_lens_state_table, 2)) {
         problem(3, "verification", "stock_readiness_table_read_failed"); return 0;
@@ -345,7 +355,7 @@ output:
     printf("{\"schema\":1,\"ok\":%s,\"exit_code\":%d,\"reason\":\"%s\",\"stage\":\"%s\",\"errno\":%d,", result_code ? "false" : "true", result_code, reason, stage, saved_errno);
     printf("\"scope\":\"unlocked_read_only_observation\",\"atomic\":false,\"full_pipeline_consistency_verified\":false,\"hardware_lut_observed\":false,\"physical_color_verified\":false,");
     printf("\"pid\":%u,\"matching_processes\":%u,\"process_start_ticks\":%llu,\"identity_rechecked\":%s,\"singleton_pointers_rechecked\":%s,", pid, process_matches, start_ticks, identity_rechecked ? "true" : "false", pointers_rechecked ? "true" : "false");
-    printf("\"verification\":{\"scope\":\"executable_header_and_selected_stock_symbols\",\"checked_symbols\":%u,\"required_symbols\":%u,\"load_biases\":[", verified_checks, (unsigned int)ARRAY_SIZE(probe_checks));
+    printf("\"verification\":{\"scope\":\"executable_header_and_selected_stock_symbols\",\"checked_symbols\":%u,\"required_symbols\":%u,\"mismatched_symbols\":%u,\"first_mismatch\":\"%s\",\"load_biases\":[", verified_checks, (unsigned int)ARRAY_SIZE(probe_checks), mismatched_checks, mismatched_symbol);
     for (unsigned int i = 0; i < 4; i++) { if (i) printf(","); if (bias_found[i]) printf("\"0x%08x\"", biases[i]); else printf("null"); }
     printf("],\"readiness_table_verified\":%s},\"gpio\":{\"diagnostic_only\":true,\"pin\":%u,\"known\":%s,\"raw\":", lens_table_verified ? "true" : "false", PROBE_GPIO_NUMBER, gpio_known ? "true" : "false");
     if (gpio_known) printf("%d,\"physical_attached\":%s", gpio_raw, gpio_raw ? "false" : "true"); else printf("null,\"physical_attached\":null");

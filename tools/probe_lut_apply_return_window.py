@@ -1,4 +1,4 @@
-﻿"""Exercise the apply/disable return transaction in an isolated user space.
+"""Exercise the apply/disable return transaction in an isolated user space.
 
 Real ARM code runs unchanged under QEMU user mode: `mod/metol/lut_engine.c`
 service_control(), nx_lut_stage_with_strength()/nx_lut_stock() and

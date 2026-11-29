@@ -469,7 +469,16 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
             int want_fps=c->enabled&&c->strength&&c->insert_enabled&&!get(&s->s2_fault)&&
                 !get(&s->bridge.fault)&&!get(&s->control_pause);
             sync_sensor_fps((unsigned)want_fps);
-            put(&s->s2_path,0);goto stock;
+            /* A stopped Create owned by a still capture is transient: the same
+             * retained topology resumes on the following running Create.
+             * Clearing s2_path here made every capture look like a topology
+             * mismatch, so the frame callback queued another 0x39 rebuild
+             * (51 refreshes for 36 captures) right as the user took the next
+             * shot. Keep the path while a capture/lease/hold window is open;
+             * a stock-side stop outside that window still forces the rebuild. */
+            if(!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->capture_hold_ms))
+                put(&s->s2_path,0);
+            goto stock;
         }
         #endif
         /* Create reads this before configuring B2Y/LDC. Keep its decision for
@@ -616,6 +625,13 @@ static unsigned mail_hash(const struct nx_sfr_mailbox *m) {
     while(p<end) { h^=*p++; h*=16777619U; }
     return h;
 }
+/* Snapshot length: everything after seq through the table end. The producer
+ * publishes exactly this range in one poke_free before the single-word seq
+ * store, so a stable snapshot of it is the producer's complete request. */
+#define NX_SFR_MAIL_BODY_OFFSET ((unsigned)sizeof(unsigned))
+static unsigned mail_body_bytes(void) {
+    return (unsigned)sizeof(struct nx_sfr_mailbox)-NX_SFR_MAIL_BODY_OFFSET;
+}
 static int mail_id_valid(const char *id) {
     unsigned n=0; if(!id||!id[0]) return 0;
     for(;id[n];++n) if(n>=NX_SF_LOOK_ID_SIZE-1||!((id[n]>='a'&&id[n]<='z')||(id[n]>='0'&&id[n]<='9')||id[n]=='_'||id[n]=='-')) return 0;
@@ -626,17 +642,42 @@ static int mail_table_valid(const unsigned short *table) {
         if(table[i]>1023||(i%NX_SF_CHANNEL_WORDS==729&&table[i])) return 0;
     return 1;
 }
+/* Seqlock consume: keep the 4.4 KB snapshot off the camera frame-thread
+ * stack, read the mailbox body through volatile accesses ordered between two
+ * acquire seq loads + an acquire fence, and reject/retry any torn overwrite
+ * without letting the compiler fold away the re-check under -O2. */
+#define NX_SFR_MAIL_SNAPSHOT_TRIES 4
+static struct nx_sfr_mailbox mail_snap;
 static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     struct nx_sfr_mailbox *m=&s->mail;
-    unsigned generation=get(&m->seq);
-    int ok=generation&&generation!=c->generation&&m->checksum==mail_hash(m)&&
-        mail_id_valid(m->look_id)&&mail_table_valid(m->table)&&m->strength<=100&&
-        (m->fps_limit==0||m->fps_limit==30||m->fps_limit==45||m->fps_limit==60);
+    unsigned generation=0;
+    int stable=0;
+    for(unsigned attempt=0;attempt<NX_SFR_MAIL_SNAPSHOT_TRIES&&!stable;attempt++) {
+        generation=get(&m->seq);
+        if(!generation) return;                      /* nothing armed or writer busy */
+        {
+            const volatile unsigned char *src=(const volatile unsigned char *)m+NX_SFR_MAIL_BODY_OFFSET;
+            unsigned char *dst=(unsigned char *)&mail_snap+NX_SFR_MAIL_BODY_OFFSET;
+            unsigned n=mail_body_bytes();
+            while(n--) *dst++=*src++;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(get(&m->seq)!=generation) continue;        /* seq cleared or updated under us */
+        mail_snap.seq=generation;
+        stable=1;
+    }
+    if(!stable) return;                              /* retry next boundary */
+    int ok=generation&&generation!=c->generation&&mail_snap.checksum==mail_hash(&mail_snap)&&
+        mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&mail_snap.strength<=100&&
+        (mail_snap.fps_limit==0||mail_snap.fps_limit==30||mail_snap.fps_limit==45||mail_snap.fps_limit==60);
     if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); put(&m->seq,0); return; }
-    copy(c->look_id,m->look_id,sizeof c->look_id);
-    copy(c->table,m->table,sizeof c->table);
-    c->strength=m->strength;
-    c->fps_limit=m->fps_limit;
+    /* Commit the validated snapshot, never a later live re-read: those bytes
+     * were checked, and any publish after our stable check belongs to the
+     * next boundary. */
+    copy(c->look_id,mail_snap.look_id,sizeof c->look_id);
+    copy(c->table,mail_snap.table,sizeof c->table);
+    c->strength=mail_snap.strength;
+    c->fps_limit=mail_snap.fps_limit;
     c->enabled=1;
     c->insert_enabled=1;
     /* Keep the diagnostic ledger consistent with the consumed request: the
@@ -644,8 +685,8 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
      * to match the committed config. Same frame thread, ordered before the
      * generation release store. */
     s->timing.generation=generation;
-    s->timing.strength=m->strength;
-    copy(s->timing.look_id,m->look_id,sizeof s->timing.look_id);
+    s->timing.strength=mail_snap.strength;
+    copy(s->timing.look_id,mail_snap.look_id,sizeof s->timing.look_id);
     __atomic_store_n(&c->generation,generation,__ATOMIC_RELEASE);
     __sync_fetch_and_add(&s->mail_consumed,1);
     put(&m->seq,0);

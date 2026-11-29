@@ -118,7 +118,6 @@ object NxHttp {
         val conn = binder.openConnection(URL(url))
         conn.connectTimeout = minOf(timeoutMs, DEFAULT_CONNECT_TIMEOUT_MS)
         conn.readTimeout = timeoutMs
-        conn.instanceFollowRedirects = true
         conn.useCaches = false
         conn.setRequestProperty("Accept", "*/*")
         // 默认关闭 keep-alive：某些 mongoose 版本对长连接处理不完善，一次性请求更稳。

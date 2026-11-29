@@ -1,11 +1,10 @@
-"""Settings-page LUT liveview fps row on real ARM nxui in a private VM.
+"""Settings-page LUT liveview fps submenu on real ARM nxui in a private VM.
 
-Row index 4 on the system settings page (after software mode switch). Covers
-the old-card default display state, 30/45/60 cycling with physical Down/OK
-keys and a touch tap on the row, invalid saved values falling back to 30,
-distinguished save failure (card write blocked, value untouched) and the
-running-preview sync dispatch through the unchanged panel-actions chain with
-a recording stub. The real camera panel and SD card stay named boundaries.
+Row index 4 on the system settings page (after software mode switch) opens the
+page 10 fps submenu. Covers old-card defaults, 30/45/60 selection via keys and
+touch without leaving the panel, invalid saved values falling back to 30,
+distinguished save failure (card write blocked, value untouched), running
+preview sync dispatch keeping the submenu open, and playback deferral.
 """
 import argparse
 import hashlib
@@ -36,7 +35,7 @@ key() { /perf/close.arm key "$1"; /rescue/busybox usleep 200000; }
 tap() { /perf/close.arm tap "$1" "$2"; /rescue/busybox usleep 300000; }
 fps_row() { key KP_Down; key KP_Down; key KP_Down; key KP_Down; }
 
-# --- Pass A: old card without the preference; Down/OK cycles 30->45->60->30.
+# --- Pass A: old card without the preference; submenu opens at 30, selects 45->60->30.
 NX_STATE_DIR=/tmp/fps-passA /rescue/busybox timeout 60 /perf/mod/bin/nxui.arm --mfw-services \
     --root /perf/mod --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf \
     --font-metadata /perf/mod/fonts/mfw-font.charset > /perf/fps-a.log 2>&1 &
@@ -47,22 +46,22 @@ until grep -q '^FIRST_FRAME ' /perf/fps-a.log; do
 done
 [ ! -e /perf/mod/.state/lut-fps ]
 for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
-# KP_Down moves the feature-page selection directly (no per-step log line);
-# row identity is proven by the pref value that only the fps row writes.
 fps_row
+key KP_Enter
+key KP_Down
 key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 45 ]
-fps_row
+key KP_Down
 key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 60 ]
-fps_row
+key KP_Down
 key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 30 ]
 ! grep -q '^BACKEND kind=5' /perf/fps-a.log
-key Menu; key Menu
+key Menu; key Menu; key Menu
 wait "$panel"
 
-# --- Pass B: invalid saved values fall back to 30, then cycle from there.
+# --- Pass B: invalid saved values fall back to 30, submenu moves to 45.
 printf 'abc\n' > /perf/mod/.state/lut-fps
 NX_STATE_DIR=/tmp/fps-passB /rescue/busybox timeout 60 /perf/mod/bin/nxui.arm --mfw-services \
     --root /perf/mod --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf \
@@ -75,13 +74,13 @@ done
 for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
 fps_row
 key KP_Enter
+key KP_Down
+key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 45 ]
-key Menu; key Menu
+key Menu; key Menu; key Menu
 wait "$panel"
 
-# --- Pass B2: the whole file is one enum value and a single LF — the same
-# grammar the control script reads (probe_preview_fps_vm B5). Every
-# malformed byte sequence displays the fallback, so OK cycles to 45.
+# --- Pass B2: malformed byte sequences display the fallback (cursor 0 -> Down -> 45).
 gidx=0
 for variant in '45xyz\n' ' 45\n' '45' '45\n60\n' '45\n\n'; do
     gidx=$((gidx+1))
@@ -97,8 +96,10 @@ for variant in '45xyz\n' ' 45\n' '45' '45\n60\n' '45\n\n'; do
     for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
     fps_row
     key KP_Enter
+    key KP_Down
+    key KP_Enter
     [ "$(cat /perf/mod/.state/lut-fps)" = 45 ]
-    key Menu; key Menu
+    key Menu; key Menu; key Menu
     wait "$panel"
 done
 rm -f /perf/mod/.state/lut-fps
@@ -118,15 +119,17 @@ done
 for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
 fps_row
 key KP_Enter
+key KP_Down
+key KP_Enter
 [ ! -e /perf/mod/.state/lut-fps ]
 rm /perf/mod/.state
 mv /perf/mod/.state-keep /perf/mod/.state
 key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 45 ]
-key Menu; key Menu
+key Menu; key Menu; key Menu
 wait "$panel"
 
-# --- Pass D: touch on the row cycles too.
+# --- Pass D: touch on settings row opens submenu, touch on 60 fps selects it.
 NX_STATE_DIR=/tmp/fps-passD /rescue/busybox timeout 60 /perf/mod/bin/nxui.arm --mfw-services \
     --root /perf/mod --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf \
     --font-metadata /perf/mod/fonts/mfw-font.charset > /perf/fps-d.log 2>&1 &
@@ -137,11 +140,12 @@ until grep -q '^FIRST_FRAME ' /perf/fps-d.log; do
 done
 for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
 tap 240 274
+tap 240 176
 [ "$(cat /perf/mod/.state/lut-fps)" = 60 ]
-key Menu; key Menu
+key Menu; key Menu; key Menu
 wait "$panel"
 
-# --- Pass E: preview running with a saved selection dispatches preview-sync.
+# --- Pass E: preview running dispatches preview-sync AND stays open in submenu.
 printf 'smartfilter\n' > /var/run/nx300m-preview-backend
 printf '3 /perf/mod/looks/x/table.d4lut 90\n' > /var/run/nx300m-lut-selection
 mkdir -p /tmp/nx300m-mfw/state
@@ -157,11 +161,17 @@ done
 for key_name in KP_Right KP_Right KP_Right KP_Right KP_Enter; do key "$key_name"; done
 fps_row
 key KP_Enter
+key KP_Down
+key KP_Enter
 [ "$(cat /perf/mod/.state/lut-fps)" = 30 ]
 attempt=0
 until grep -q 'FPS_STUB sync' /perf/fps-sync.log; do
     kill -0 "$panel"; attempt=$((attempt+1)); [ "$attempt" -lt 100 ]; /rescue/busybox usleep 100000
 done
+# Verify the panel did NOT auto-close back to liveview after sync completed.
+/rescue/busybox usleep 400000
+kill -0 "$panel"
+key Menu; key Menu; key Menu
 wait "$panel"
 rm -f /var/run/nx300m-preview-backend /var/run/nx300m-lut-selection
 kill "$bridge" 2>/dev/null || :

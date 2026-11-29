@@ -11,7 +11,7 @@ command=${1:-status}
 case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
     probe-once|test-identity) command=probe-once ;;
-    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|stock|status|stop|restore|diag-export|pause) ;;
+    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, stock, status, stop, restore, diag-export or probe-once' ;;
 esac
 uid=$(id -u)

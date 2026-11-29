@@ -19,6 +19,7 @@
 #include "mod_paths.h"
 #include "lut_tune.h"
 #include "lut_choice_store.h"
+#include "lut_table_cache.h"
 #include "../../runtime/lut_ram_blob.h"
 #include "../../runtime/lut_ram_blob_build.h"
 
@@ -163,6 +164,22 @@ static inline int nx_lut_validate_look(const char *id,char *path,int *composed_a
     *composed_available=1;
     return nx_lut_file(relative,variant) && nx_lut_table_valid(variant);
 }
+/* Read the primary source id out of a blend cache blend.txt. Fixed
+ * key=value line format written by lut_blend_cache.h; unknown lines are
+ * ignored and the first a= line decides. */
+static inline int nx_blend_recipe_source(const char *file,char *out,size_t size) {
+    FILE *in=fopen(file,"r");if(!in)return 0;
+    char line[256];int found=0;
+    while(fgets(line,sizeof line,in)) {
+        line[strcspn(line,"\r\n")]=0;
+        if(strncmp(line,"a=",2))continue;
+        const char *value=line+2;
+        size_t n=strlen(value);
+        if(n&&n<size&&nx_lut_id_valid(value)){memcpy(out,value,n+1);found=1;}
+        break;
+    }
+    fclose(in);return found;
+}
 /* Resolve cached output tables back to their catalogue identity. Selection
  * syntax and the existing RAM hook ABI do not change. */
 static inline int nx_lut_selection_id(const char *selected,char id[64],struct nx_lut_tune *t) {
@@ -172,16 +189,102 @@ static inline int nx_lut_selection_id(const char *selected,char id[64],struct nx
     memcpy(id,key,(size_t)(end-key));id[end-key]=0;
     if(!nx_lut_id_valid(id))return 0;
     memset(t,0,sizeof *t);
+    if(!strncmp(id,"nx-blend-",9)) {
+        /* Blend cache output: the saved choice stores the generated
+         * directory. Restore maps it back to the primary source look so a
+         * blend can never strand boot/restore on a catalogue entry that
+         * does not exist; the blend itself stays a session-scoped
+         * selection. */
+        char relative[128],file[256],base[64];
+        snprintf(relative,sizeof relative,"looks/%s/blend.txt",id);
+        if(!nx_lut_file(relative,file))return 0;
+        if(!nx_blend_recipe_source(file,base,sizeof base))return 0;
+        if(!nx_lut_id_valid(base)||!strncmp(base,"nx-blend-",9)||!strncmp(base,"nx-tune-",8))return 0;
+        strcpy(id,base);return 1;
+    }
     if(strncmp(id,"nx-tune-",8))return 1;
     char relative[128],file[256],base[64];unsigned strength;
     snprintf(relative,sizeof relative,"looks/%s/tune.txt",id);
     if(!nx_lut_file(relative,file)||!nx_tune_read(file,base,t,&strength)||!nx_lut_id_valid(base)||!strncmp(base,"nx-tune-",8))return 0;
     strcpy(id,base);return 1;
 }
+/* Validated-table verdict memo. The HTTP catalogue re-validates every
+ * deployed look on every request; before this memo that cost two full 4380
+ * byte data reads per look per request (~500 card reads for a 252-look
+ * deployment). The memo answers "was this exact file already validated
+ * good?" from its identity alone, so a re-validation pass issues only
+ * stat-class calls and no data reads. Freshness contract is identical to
+ * lut_table_cache.h: dev/ino/size/mtime/ctime identity, same-tick same-size
+ * rewrites are the documented residual and deployable composers publish via
+ * rename. Entries are bounded at 2x the catalogue maximum with LRU reuse. */
+#define NX_TABLE_VERDICT_SLOTS (2*NX_LUT_MAX_LOOKS)
+struct nx_table_verdict_slot { nx_table_stat_t st; int verdict; unsigned long long last_use; };
+static struct { unsigned used, clock; unsigned data_reads, memo_hits;
+    struct nx_table_verdict_slot slots[NX_TABLE_VERDICT_SLOTS]; }
+    nx_table_verdict_memo;
+static int nx_table_verdict_lookup(const nx_table_stat_t *st,int *verdict) {
+    for (unsigned i=0;i<nx_table_verdict_memo.used;i++) {
+        struct nx_table_verdict_slot *s=&nx_table_verdict_memo.slots[i];
+        if (nx_table_meta_equal(&s->st,st)) {
+            *verdict=s->verdict;
+            s->last_use=++nx_table_verdict_memo.clock;
+            return 1;
+        }
+    }
+    return 0;
+}
+static void nx_table_verdict_store(const nx_table_stat_t *st,int verdict) {
+    struct nx_table_verdict_slot *victim;
+    if (nx_table_verdict_memo.used<NX_TABLE_VERDICT_SLOTS)
+        victim=&nx_table_verdict_memo.slots[nx_table_verdict_memo.used++];
+    else {
+        victim=&nx_table_verdict_memo.slots[0];
+        for (unsigned i=1;i<NX_TABLE_VERDICT_SLOTS;i++)
+            if (nx_table_verdict_memo.slots[i].last_use<victim->last_use)
+                victim=&nx_table_verdict_memo.slots[i];
+    }
+    victim->st=*st;victim->verdict=verdict;
+    victim->last_use=++nx_table_verdict_memo.clock;
+}
+/* Same verdict and path output as nx_lut_validate_look, with each table file
+ * read at most once per identity: a memo hit replaces the data read with a
+ * stat the caller already needed. */
+static inline int nx_lut_validate_look_memo(const char *id,char *path,int *composed_available) {
+    char relative[128],variant[256];
+    *composed_available=0;
+    if (!nx_lut_id_valid(id)) return 0;
+    snprintf(relative,sizeof relative,"looks/%s/table.d4lut",id);
+    if (!nx_lut_file(relative,path)) return 0;
+    nx_table_stat_t st;
+    if (nx_table_stat(path,&st) || !S_ISREG(st.st_mode)) return 0;
+    int verdict=0;
+    if (!nx_table_verdict_lookup(&st,&verdict)) {
+        verdict=nx_lut_table_valid(path);
+        nx_table_verdict_memo.data_reads++;
+        nx_table_verdict_store(&st,verdict);
+    } else nx_table_verdict_memo.memo_hits++;
+    if (!verdict) return 0;
+    snprintf(relative,sizeof relative,"looks/%s/table-stock3d.d4lut",id);
+    const char *root=nx_lut_data_root();if (!root) return 0;
+    snprintf(variant,sizeof variant,"%s/%s",root,relative);
+    struct stat state;
+    if (lstat(variant,&state)) return errno==ENOENT;
+    *composed_available=1;
+    if (!nx_lut_file(relative,variant)) return 0;
+    if (nx_table_stat(variant,&st) || !S_ISREG(st.st_mode)) return 0;
+    if (!nx_table_verdict_lookup(&st,&verdict)) {
+        verdict=nx_lut_table_valid(variant);
+        nx_table_verdict_memo.data_reads++;
+        nx_table_verdict_store(&st,verdict);
+    } else nx_table_verdict_memo.memo_hits++;
+    return verdict;
+}
 /* looks.txt uses the same 9-column format as NXUI. Refuse ambiguous IDs and
  * malformed metadata instead of letting CLI and HTTP select different rows. */
 static inline int nx_lut_catalog_read(struct nx_lut_look *looks,int *count,int verify_tables) {
     char path[256];*count=0;
+    unsigned hits_before=nx_table_verdict_memo.memo_hits;
+    unsigned reads_before=nx_table_verdict_memo.data_reads;
     if (!nx_lut_file("looks.txt",path)) return 4;
     FILE *in=fopen(path,"r");if (!in) return 4;
     char line[1024];int result=0;
@@ -200,10 +303,19 @@ static inline int nx_lut_catalog_read(struct nx_lut_look *looks,int *count,int v
         struct nx_lut_look *look=&looks[(*count)++];
         strcpy(look->id,columns[0]);strcpy(look->label,columns[1]);
         look->composed_available=0;
-        look->table_valid=verify_tables?nx_lut_validate_look(look->id,path,&look->composed_available):0;
+        look->table_valid=verify_tables?nx_lut_validate_look_memo(look->id,path,&look->composed_available):0;
     }
     if (ferror(in)) result=4;
-    fclose(in);return result;
+    fclose(in);
+    /* One bounded line per full validation pass (control/HTTP events only,
+     * never per frame). data_reads is the card-read amplification the memo
+     * removed: a warm pass must show data_reads=0. */
+    if (verify_tables && !result)
+        fprintf(stderr,"CATALOG_VALIDATION looks=%d memo_hits=%u data_reads=%u slots=%u/%d\n",
+            *count,nx_table_verdict_memo.memo_hits-hits_before,
+            nx_table_verdict_memo.data_reads-reads_before,
+            nx_table_verdict_memo.used,NX_TABLE_VERDICT_SLOTS);
+    return result;
 }
 /* Selection needs the index and its one table. HTTP catalogue requests retain
  * full availability checks for every entry. */
@@ -631,13 +743,23 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             fputs("PREVIEW-WARNING cannot start the boot restore worker; preference retained\n",stderr);return 6;
         }
         if (!worker) {
-            setsid();
-            int devnull=open("/dev/null",O_RDWR);
-            if (devnull>=0) { dup2(devnull,0);dup2(devnull,1);dup2(devnull,2);if(devnull>2)close(devnull); }
-            char *const args[]={"sh",(char*)boot_script,NULL};
-            extern char **environ;
-            execve("/bin/sh",args,environ);_exit(127);
+            /* Double-fork: a long-lived host (the remote backend) must not
+             * accumulate a zombie for the boot worker's whole runtime. */
+            pid_t grand=fork();
+            if (grand<0) _exit(126);
+            if (!grand) {
+                setsid();
+                if (setenv("NX_STATE_DIR",control_state,1) ||
+                        setenv("NX_SERVICE_STATE_DIR",control_state,1)) _exit(126);
+                int devnull=open("/dev/null",O_RDWR);
+                if (devnull>=0) { dup2(devnull,0);dup2(devnull,1);dup2(devnull,2);if(devnull>2)close(devnull); }
+                char *const args[]={"sh",(char*)boot_script,NULL};
+                extern char **environ;
+                execve("/bin/sh",args,environ);_exit(127);
+            }
+            _exit(0);   /* intermediate exits; init reparents the real worker */
         }
+        { int wstatus=0; while (waitpid(worker,&wstatus,0)<0 && errno==EINTR) {} }
         fputs("PREVIEW-RESTORE scheduled per saved preference; boot worker owns completion\n",stderr);
         return 0;
     }
@@ -665,9 +787,12 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             defer_generation=read_generation;
             unsigned synced_generation=0;char pending_state[24];
             unsigned pending_staged=0;
-            int already_synced=nx_lut_preview_pending_read(&pending_staged,pending_state,sizeof pending_state,&synced_generation) &&
+            /* allow_defer==2 marks a setting change (such as lut-fps) for an
+             * unchanged selection generation: never skip on prior synced_generation. */
+            int already_synced=allow_defer==1 &&
+                nx_lut_preview_pending_read(&pending_staged,pending_state,sizeof pending_state,&synced_generation) &&
                 synced_generation>=defer_generation;
-            nx_lut_preview_pending_write(defer_generation,already_synced?"synced":"pending",synced_generation);
+            nx_lut_preview_pending_write(defer_generation,already_synced?"synced":"pending",already_synced?synced_generation:0);
             if (!already_synced) {
                 char detail[96];
                 snprintf(detail,sizeof detail,"generation=%u state=pending",defer_generation);
@@ -694,6 +819,18 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
                 setenv("NX300M_MOD_SOURCE_ROOT",root,1) || setenv("NX300M_MOD_SOURCE_ID",source_id,1) ||
                 setenv("NX300M_SF_ENGINE_SYNC","1",1) ||
                 (control_state && setenv("NX_STATE_DIR",control_state,1))) _exit(126);
+        /* Close everything above stdio: in the remote backend this child
+         * would otherwise hold the HTTP listener and every connection fd for
+         * the whole sync chain lifetime. */
+        DIR *fds=opendir("/proc/self/fd");
+        if (fds) {
+            int own=dirfd(fds);struct dirent *entry;
+            while ((entry=readdir(fds))) {
+                char *end;long fd=strtol(entry->d_name,&end,10);
+                if (*entry->d_name && !*end && fd>2 && fd!=own) close((int)fd);
+            }
+            closedir(fds);
+        }
         char *const args[]={"sh",script,(char*)operation,NULL};
         extern char **environ;
         execve("/bin/sh",args,environ);_exit(127);
@@ -882,6 +1019,13 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
     }
     int devnull=open("/dev/null",O_RDWR);
     if (devnull>=0) { dup2(devnull,0);dup2(devnull,1);dup2(devnull,2);if (devnull>2) close(devnull); }
+    /* One waiter at a time: a newer apply relies on THIS worker re-reading
+     * the latest request when it wakes, so a second waiter would only
+     * duplicate the sync and race the pending record. A newer control whose
+     * worker cannot take this lock proceeds without a second waiter. */
+    int singleton=open("/var/run/nx300m-lut-deferred-sync.lock",O_RDONLY|O_CREAT|O_CLOEXEC,0600);
+    if (singleton<0) _exit(6);
+    if (flock(singleton,LOCK_EX|LOCK_NB)) { close(singleton); _exit(0); }
     unsigned long long budget=120000;
     { const char *override=getenv("NX_LUT_DEFERRED_SYNC_WAIT_MS");
       if (override && *override) { long v=atol(override);if (v>=100) budget=(unsigned long long)v; } }
@@ -926,11 +1070,17 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
           if (!cam_pid && fixture && !strcmp(fixture,"1")) break; }
         if (waited>=budget) {
             if (!expired) {
-                expired=1;
-                nx_lut_preview_pending_write(staged,"expired",0);
-                nx_lut_journal("preview-expired","liveview never returned; selection stays saved");
-                snprintf(note,sizeof note,"generation=%u waited_ms=%llu",staged,waited);
-                nx_lut_card_log("LUT_PREVIEW_EXPIRED",note);
+                unsigned pending_staged=0;char pending_state[24];unsigned pending_synced=0;
+                /* A newer control re-armed the pending record while this
+                 * waiter was waiting: its state stands, never expired. */
+                if (!nx_lut_preview_pending_read(&pending_staged,pending_state,sizeof pending_state,&pending_synced) ||
+                    pending_staged<=staged) {
+                    expired=1;
+                    nx_lut_preview_pending_write(staged,"expired",0);
+                    nx_lut_journal("preview-expired","liveview never returned; selection stays saved");
+                    snprintf(note,sizeof note,"generation=%u waited_ms=%llu",staged,waited);
+                    nx_lut_card_log("LUT_PREVIEW_EXPIRED",note);
+                }
             }
             if (tail_waited>=tail) {
                 nx_lut_journal("preview-tail-expired","tail budget exhausted; selection stays saved");
@@ -973,7 +1123,10 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         nx_lut_journal("preview-sync-skipped","a newer control already synced the current request");
         close(lock);_exit(0);
     }
-    nx_lut_preview_pending_write(staged,"syncing",synced_generation);
+    /* From here on the pending record tracks the LATEST saved generation the
+     * sync actually targets, not this worker's armed value: rapid re-selection
+     * during playback must leave "synced 5", never a stale "3". */
+    nx_lut_preview_pending_write(generation,"syncing",synced_generation);
     unsigned long long started=nx_lut_control_ms();
     pid_t child=fork();
     if (!child) {
@@ -1010,7 +1163,7 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         if (done!=child) uncertain=1;
     }
     if (uncertain) {
-        nx_lut_preview_pending_write(staged,"uncertain",synced_generation);
+        nx_lut_preview_pending_write(generation,"uncertain",synced_generation);
         nx_lut_journal("preview-uncertain","deferred sync chain left running for its recovery owner");
         snprintf(note,sizeof note,"generation=%u reason=chain-deadline",staged);
         nx_lut_card_log("LUT_PREVIEW_UNCERTAIN",note);
@@ -1022,20 +1175,20 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         /* Armed, not applied (hot-apply honest pending): the resident
          * consumes the request at the next safe frame boundary on its own.
          * Keep the pending record pending — never synced. */
-        nx_lut_preview_pending_write(staged,"pending",synced_generation);
+        nx_lut_preview_pending_write(generation,"pending",synced_generation);
         snprintf(note,sizeof note,"generation=%u armed elapsed_ms=%llu",generation,elapsed);
         nx_lut_journal("preview-armed",note);
         nx_lut_card_log("LUT_PREVIEW_ARMED",note);
         _exit(0);
     }
     if (rc) {
-        nx_lut_preview_pending_write(staged,"failed",synced_generation);
+        nx_lut_preview_pending_write(generation,"failed",synced_generation);
         snprintf(note,sizeof note,"generation=%u rc=%d elapsed_ms=%llu",generation,rc,elapsed);
         nx_lut_journal("preview-failed",note);
         nx_lut_card_log("LUT_PREVIEW_FAILED",note);
         _exit(6);
     }
-    nx_lut_preview_pending_write(staged,"synced",generation);
+    nx_lut_preview_pending_write(generation,"synced",generation);
     snprintf(note,sizeof note,"generation=%u strength=%u elapsed_ms=%llu",generation,strength,elapsed);
     nx_lut_journal("preview-sync-complete",note);
     nx_lut_card_log("LUT_PREVIEW_SYNCED",note);
@@ -1043,13 +1196,22 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
 }
 static inline int nx_lut_deferred_sync_start(unsigned staged,const char *runtime,
         const char *state_dir,const char *script,const char *source_root,const char *source_id) {
+    /* Double-fork: a long-lived host must not hold a zombie for the worker's
+     * whole wait (up to the budget plus the hard-capped tail). */
     pid_t worker=fork();
     if (worker<0) return -1;
     if (!worker) {
-        setsid();
-        nx_lut_deferred_sync_worker(staged,runtime,state_dir,script,source_root,source_id);
+        pid_t grand=fork();
+        if (grand<0) _exit(127);
+        if (!grand) {
+            setsid();
+            nx_lut_deferred_sync_worker(staged,runtime,state_dir,script,source_root,source_id);
+            _exit(0);
+        }
         _exit(0);
     }
+    int wstatus=0;
+    while (waitpid(worker,&wstatus,0)<0 && errno==EINTR) {}
     return 0;
 }
 #endif

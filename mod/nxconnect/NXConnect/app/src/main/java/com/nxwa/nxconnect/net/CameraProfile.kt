@@ -32,6 +32,7 @@ data class CameraProfile(
     val recipeStyle: Boolean = false,
     val galleryWriteback: Boolean = false,
     val galleryOriginalBackup: Boolean = false,
+    val httpAuth: Boolean = false,
 ) {
     val screenOnly: Boolean get() = screenMirroring && !sensorLiveview
     val hasBodySettings: Boolean get() = isoControls || shutterLimit || dialLock || colorStyle || pictureWizard || looks || recipes || recipeStyle
@@ -63,7 +64,8 @@ data class CameraProfile(
                 cap("dial_lock", false), cap("color_style", false),
                 cap("picture_wizard", false), cap("looks", false), cap("lut_selection", false),
                 cap("gallery_preview", false), cap("recipes", false), cap("recipe_style", false),
-                cap("gallery_writeback", false), cap("gallery_original_backup", false))
+                cap("gallery_writeback", false), cap("gallery_original_backup", false),
+                MiniJson.bool(info, "http_auth") == true)
         }
     }
 }

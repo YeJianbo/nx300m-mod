@@ -321,9 +321,40 @@ fi
 # Repeated MFW entry must not allocate another full tmpfs tree just to discover
 # that the resident bytes already match. The small manifest snapshot also keeps
 # both comparisons on the same list if the source is changed while staging.
+#
+# Wake fast path (2026-11-28): every half-press wake previously ran
+# ram_asset_verify.arm over every listed file, re-reading tens of files from
+# the card. The RAM runtime is read-only (chmod 400/500, tmpfs) and survives a
+# RAM suspend with the same daemon process. When the source directory id and
+# every manifest file's stat tuple are unchanged, the daemon's recorded
+# (pid, starttime, boot id, executable inode) still match, and no
+# RESTART_SERVICE is pending, skip the byte pass entirely. A cold boot has no
+# snapshot, and any source/metadata change falls back to the full verify.
 same=0
-if [ -d "$ROOT" ]; then
-    core_list=$file_list
+manifest_now=$STATE/verify.snapshot.now
+core_list=$file_list
+if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
+    file_list=$stage/runtime-files.list
+fi
+set --
+while IFS= read -r relative; do
+    validate_relative "$relative" || fail 'invalid runtime file list entry'
+    set -- "$@" "$SOURCE/$relative"
+done < "$file_list"
+printf 'manifest source_id=%s\n' "$SOURCE_ID" > "$manifest_now" || fail 'cannot record manifest snapshot'
+if [ "$#" -gt 0 ]; then
+    stat -c '%n:%s:%Y:%i' "$@" >> "$manifest_now" || fail 'cannot stat manifest files'
+fi
+file_list=$core_list
+if [ -d "$ROOT" ] && [ -f "$STATE/verify.snapshot" ] && [ -r "$ROOT/common.sh" ] &&
+   [ ! -e "$SOURCE/RESTART_SERVICE" ] &&
+   cmp -s "$manifest_now" "$STATE/verify.snapshot" &&
+   ( NX300M_MOD_ROOT=$ROOT NX_STATE_DIR=$STATE . "$ROOT/common.sh" && record_alive ); then
+    same=1
+    printf 'RAM runtime bytes reused; manifest metadata and daemon identity unchanged\n'
+fi
+if [ "$same" -eq 0 ] && [ -d "$ROOT" ]; then
+    file_list=$core_list
     if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
         file_list=$stage/runtime-files.list
     fi
@@ -450,6 +481,10 @@ else
     # Only this invocation's mktemp directory, under verified tmpfs, is removed.
     case $stage in "$RAM"/stage.*) rm -rf "$stage" ;; *) fail 'unexpected staging directory' ;; esac
     stage=
+fi
+# The next wake reuses this snapshot only if every tuple still matches.
+if [ -f "$manifest_now" ]; then
+    cp "$manifest_now" "$STATE/verify.snapshot" 2>/dev/null || :
 fi
 export NX300M_AUTO_START=1
 if [ "$restart" -eq 1 ]; then

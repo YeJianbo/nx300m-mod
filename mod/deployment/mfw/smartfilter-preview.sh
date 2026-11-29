@@ -108,3 +108,8 @@ case $command in
     enable-s2-stock|stock) printf 'S2 仅原样通路；没有提交非零或持续 LUT。\n' ;;
     restore) printf 'S2 已请求软停；必要路由和恢复 tracer 不强拆，完全退出需正常关机重启。\n' ;;
 esac
+# Confirmed synchronous operations leave no detached collector behind, so the
+# private RAM job is released here. Failure and probe-once keep their job:
+# failures preserve the scene, and the probe job holds the detached
+# collector's files plus its printed result path.
+if [ -d "$job" ] && [ ! -L "$job" ]; then rm -rf "$job" || :; fi

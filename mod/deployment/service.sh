@@ -2,7 +2,14 @@
 . "${NX300M_MOD_ROOT:-${NX_MOD_ROOT:-/mnt/mmc/nx300m-mod}}/common.sh"
 exec 8>"$STATE/service.lock" || exit 1
 flock -n 8 || exit 1
-fn_note "supervisor begin root=$ROOT"
+stopping=0
+restarts=0
+ready_at=0
+if [ -r "$STATE/supervisor.restarts" ]; then
+    IFS= read -r restarts < "$STATE/supervisor.restarts" || restarts=0
+fi
+case $restarts in ''|*[!0-9]*) restarts=0 ;; esac
+fn_note "supervisor begin root=$ROOT restarts=$restarts"
 root_identity=$(stat -c '%d:%i' "$ROOT") || exit 1
 # Capture the precise file before fork, so a root rename during exec does not
 # prevent identifying the child that actually loaded this inode.
@@ -26,7 +33,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'exit 0' HUP INT TERM
+trap 'stopping=1' HUP INT TERM
 printf 'starting\n' > "$PHASE" || exit 1
 export DISPLAY=${DISPLAY:-:0}
 fn_note "supervisor: spawning daemon exe=$REMOTE display=${DISPLAY:-:0}"
@@ -38,6 +45,7 @@ fn_note "supervisor: daemon forked pid=$OWN_PID"
 identity_deadline=$(monotonic_cs) || exit 1
 identity_deadline=$((identity_deadline+START_TIMEOUT*100))
 while :; do
+    [ "$stopping" -eq 0 ] || break
     OWN_START=$(process_start "$OWN_PID") || break
     if identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; then
         printf '%s\n%s\n%s\n%s\n%s\n' "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID" > "$PIDFILE.tmp" || exit 1
@@ -48,6 +56,10 @@ while :; do
     [ "$identity_now" -lt "$identity_deadline" ] || break
     sleep 0.05
 done
+if [ "$stopping" -ne 0 ]; then
+    fn_note "supervisor: stop requested during startup pid=$OWN_PID"
+    exit 0
+fi
 if [ -z "$OWN_EXE_ID" ] || ! identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; then
     fn_note "supervisor: daemon died before identity record pid=$OWN_PID"
     printf 'failed\n' > "$PHASE"
@@ -57,10 +69,12 @@ ready_deadline=$(monotonic_cs) || exit 1
 ready_check=$ready_deadline
 ready_deadline=$((ready_deadline+START_TIMEOUT*100))
 while kill -0 "$OWN_PID" 2>/dev/null; do
+    [ "$stopping" -eq 0 ] || break
     phase=
     IFS= read -r phase < "$PHASE" || :
     if [ "$phase" = ready ]; then
         root_present && identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID" || break
+        ready_at=$(monotonic_cs) || ready_at=0
         fn_note "supervisor: daemon ready pid=$OWN_PID"
         break
     fi
@@ -78,7 +92,32 @@ while kill -0 "$OWN_PID" 2>/dev/null; do
     fi
     sleep 0.05
 done
-while identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; do
-    root_present || break
+while [ "$stopping" -eq 0 ] &&
+      identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; do
+    if ! root_present; then
+        fn_note "supervisor: runtime root changed; stopping daemon pid=$OWN_PID"
+        break
+    fi
     sleep 1
 done
+# The daemon is the only process that serves the panel and HTTP API. If it
+# exits without a stop request and the verified runtime root is still present,
+# re-enter the normal start path instead of leaving the camera without a
+# service until the next power cycle. start.sh reaps the stale PID record and
+# re-acquires the service lock after fd 8 is closed below.
+if [ "$stopping" -eq 0 ] && root_present && [ ! -e "$STOP_REQUEST" ] &&
+   ! identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; then
+    now=$(monotonic_cs) || now=0
+    if [ "$ready_at" -gt 0 ] && [ "$now" -gt $((ready_at+30000)) ]; then
+        restarts=0
+    fi
+    if [ "$restarts" -lt 5 ]; then
+        restarts=$((restarts+1))
+        printf '%s\n' "$restarts" > "$STATE/supervisor.restarts" 2>/dev/null || :
+        fn_note "supervisor: daemon exited unexpectedly pid=$OWN_PID; restart $restarts/5"
+        exec 8>&-
+        exec /bin/sh "$ROOT/start.sh"
+    fi
+    fn_note "supervisor: daemon exited; restart limit reached pid=$OWN_PID"
+fi
+fn_note "supervisor exit root_present=$(root_present && echo yes || echo no) stop_request=$([ -e "$STOP_REQUEST" ] && echo yes || echo no) stopping=$stopping pid=$OWN_PID restarts=$restarts"

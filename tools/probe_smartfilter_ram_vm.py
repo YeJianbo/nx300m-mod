@@ -26,7 +26,16 @@ BLOB=/mnt/mmc/smartfilter_ram.bin
 pid=
 finish() {
     code=$?; trap - EXIT; set +e
-    if [ -n "$pid" ] && [ -d /proc/$pid ]; then kill -TERM "$pid"; wait "$pid"; fi
+    if [ -n "$pid" ] && [ -d /proc/$pid ]; then
+        kill -TERM "$pid" 2>/dev/null || :
+        for t in 1 2 3 4 5 6 7 8 9 10; do [ -d /proc/$pid ] || break; /rescue/busybox usleep 100000; done
+        [ -d /proc/$pid ] && kill -KILL "$pid" 2>/dev/null || :
+        wait "$pid"; fixture_rc=$?
+    else
+        wait "$pid" 2>/dev/null; fixture_rc=unknown
+    fi
+    printf '%s
+' "fixture_rc=$fixture_rc" > fixture.exit
     cp /tmp/smartfilter-ram.stdout /tmp/smartfilter-ram.stderr .
     printf '%s\n' "$code" > probe.exit
     exit "$code"
@@ -69,7 +78,11 @@ set +e
 "$LOADER" stock --pid "$pid" --blob "$BLOB" > wrong-target.stdout 2> wrong-target.stderr
 wrong=$?
 set -e
-[ "$wrong" = 3 ]
+# Preview.12 semantics change: stock joined the liveview-admission wait list,
+# so against an uninstalled target it waits the full 12 s window and reports
+# rc 75 (previously it failed admission immediately with rc 3). The intent of
+# this scenario is unchanged: stock must not modify the camera in any way.
+[ "$wrong" = 75 ]
 operation identity apply --table /mnt/mmc/identity.d4lut --look identity --strength 100
 request replaced-mode 2
 request identity 1
@@ -108,10 +121,11 @@ echo SMARTFILTER_ARM_BOUNDARY_PASSED
 _prepare=boundary.prepare
 
 
-def call(action,command=''):
+def call(action,command='',vm_timeout=375):
     result=subprocess.run(['wsl.exe','-d','Debian','-u','root','-e','python3',
         arm_vm.wsl_path(__file__),'--linux',action,base64.b64encode(command.encode()).decode()],
-        capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=375)
+        capture_output=True,text=True,encoding='utf-8',errors='replace',
+        timeout=max(375,int(vm_timeout)+60))
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout)
     return json.loads(result.stdout)

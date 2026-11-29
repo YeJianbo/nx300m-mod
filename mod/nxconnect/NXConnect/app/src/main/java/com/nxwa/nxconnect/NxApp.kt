@@ -98,7 +98,9 @@ class NxApp : Application() {
             daemonPort = port
             cgiPort = cgi
             // Android 侧传入网络绑定实现；协议层本身是纯 JVM 的，测试时用 HttpBinder.None
-            camera = NxCamera(ip, port, cgi, AndroidHttpBinder(instance, network)).also { cam ->
+            val authKey = if (profile.httpAuth) instance.getSharedPreferences("camera_auth", MODE_PRIVATE)
+                .getString("$ip:$port", null) else null
+            camera = NxCamera(ip, port, cgi, AndroidHttpBinder(instance, network), authKey).also { cam ->
                 // 协议层不依赖 Android，日志通过钩子接回这里
                 cam.logger = { msg -> log(msg) }
                 cam.profile = profile

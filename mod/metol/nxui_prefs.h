@@ -10,11 +10,27 @@ static int nx_ui_pref_write(const char *name,const char *text) {
     if((mkdir(directory,0700)&&errno!=EEXIST)||__lxstat64(3,directory,&st)||!S_ISDIR(st.st_mode))return 0;
     if(snprintf(file,sizeof file,"%s/%s",directory,name)>=(int)sizeof file||
        snprintf(temporary,sizeof temporary,"%s/%s.ui-next",directory,name)>=(int)sizeof temporary)return 0;
+    size_t length=strlen(text);
+    {
+        int existing=open(file,O_RDONLY|O_NOFOLLOW);
+        if(existing>=0){
+            char current[256];struct stat64 cst;
+            if(!__fxstat64(3,existing,&cst)&&S_ISREG(cst.st_mode)&&(size_t)cst.st_size==length&&length<=sizeof current){
+                ssize_t got=read(existing,current,length);
+                if(got==(ssize_t)length&&memcmp(current,text,length)==0){close(existing);return 1;}
+            }
+            close(existing);
+        }
+    }
     int fd=open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);if(fd<0)return 0;
-    size_t length=strlen(text);int ok=write(fd,text,length)==(ssize_t)length;
+    int ok=write(fd,text,length)==(ssize_t)length;
     if(fsync(fd))ok=0;
     if(close(fd))ok=0;
-    if(!ok||rename(temporary,file)){unlink(temporary);return 0;}
+    if(!ok){unlink(temporary);return 0;}
+    /* Remove the prior entry before rename so exFAT does not retain a duplicate
+     * stale directory entry alongside the newly published value. */
+    if(unlink(file)&&errno!=ENOENT){unlink(temporary);return 0;}
+    if(rename(temporary,file)){unlink(temporary);return 0;}
     fd=open(directory,O_RDONLY|O_DIRECTORY);if(fd<0)return 0;
     ok=!fsync(fd);if(close(fd))ok=0;return ok;
 }
