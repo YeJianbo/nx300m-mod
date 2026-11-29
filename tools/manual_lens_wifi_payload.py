@@ -6,14 +6,18 @@ import re
 
 PREFIX = 'nx300m-lens-debug/'
 BINARY_SHA256 = '1147521d95b41214e859530174d6a970c9f38b2a263708ccf14907dcbe903d83'
-SCRIPT_SHA256 = 'b4304fcd45c8d894f23ceca289adda88169e0ae720597a6267f537d280167b35'
+SCRIPT_SHA256 = 'da994cdfe486587bf93af2b6de4a3fab4235059678992b9c4de63643b861226b'
+ACCEPTED_SCRIPT_SHA256 = {
+    SCRIPT_SHA256,
+    'b4304fcd45c8d894f23ceca289adda88169e0ae720597a6267f537d280167b35',
+}
 RUN_ID = b'wifi-20261107-restored\n'
 FILES = ('autoexec-wifi.sh', 'manual-lens-wifi-mem.arm', 'WIFI_MEM_RUN_ID', 'WIFI_MEM_PROFILE')
 
 
 def verify_wifi_payload(read, *, allow_stock=False):
     try:
-        if hashlib.sha256(read(PREFIX + FILES[0])).hexdigest() != SCRIPT_SHA256:
+        if hashlib.sha256(read(PREFIX + FILES[0])).hexdigest() not in ACCEPTED_SCRIPT_SHA256:
             raise ValueError('无镜头无线启动脚本版本不匹配。')
         if hashlib.sha256(read(PREFIX + FILES[1])).hexdigest() != BINARY_SHA256:
             raise ValueError('无镜头无线补丁版本不匹配。')
