@@ -1,17 +1,18 @@
 # 相机 Quick Share
 
-相机端分享使用 rquickshare 的协议核心，提供设备发现、PIN 确认、加密发送、进度和取消。相册集成可以将所选文件交给分享面板，RAW 与 JPEG 可选择发送格式。
+在相机端集成基于 [rquickshare](https://github.com/Martichou/rquickshare) 的快速分享协议，支持从相册入口直接把拍到的 JPEG 或 RAW 加密传给 Android 手机。
 
-## 网络
+---
 
-当前实现通过已有 IP 网络发现和连接设备。蓝牙发现与 Wi-Fi Direct 自动建链还需要实现；因此相机和接收端需要先具备可互通的网络。
+## 怎么用
 
-## 使用与验证
+1. 当前版本通过已有 IP 局域网发现对方设备（蓝牙广播与 Wi-Fi Direct 自动建链尚未实现，因此需先让相机与接收端手机连在同一 Wi-Fi 或相机热点下）。
+2. 在相册分享入口挑选要发送的 JPEG/RAW 文件并选择目标手机，核对两端显示的 4 位 PIN 码确认即可传图。
 
-在支持的相册分享入口选择照片和接收设备，确认双方显示的 PIN，再等待接收端确认。进度达到 100% 表示发送端已写出数据，完成状态还需要协议确认。
+---
 
-ARM/QEMU 的协议程序已向 Google Nearby 手机发送测试文件，相册入口、文件交接和返回在原厂程序模拟环境中测试过。实体 NX300M 从相册向手机发送照片的完整链路仍需验证。
+## 源码位置
 
-## 代码与构建
-
-协议代码位于 `mod/quickshare`，相册面板与构建脚本分别位于 `mod/metol` 和 `tools/build_gallery_share.py`。组件来源及许可见 [第三方组件](../THIRD_PARTY.md)；相机端服务接口见 [遥控与相册](REMOTE.md)。
+- 协议核心与相机端 CLI 位于 `mod/quickshare/`（GPL-3.0，来源声明见 [THIRD_PARTY.md](../THIRD_PARTY.md)）。
+- 相册入口适配代码与构建入口分别位于 `mod/metol/` 和 `tools/build_gallery_share.py`。
+- 目前 ARM 协议客户端在 QEMU 环境对 Android 手机传输测试通过；实体相机相册全链路实传仍待实机验证。

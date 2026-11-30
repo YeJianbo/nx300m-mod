@@ -33,6 +33,13 @@ PROCESS_DOC_PREFIXES = (
     'REVIEW_RESPONSE_', 'SETTINGS_DEPLOYMENT_',
     'SIMULATOR_OPTIMIZATION_TASK_', 'TASK_', 'ZCODE_TASK_', 'ZCODE_WORKLOG_',
 )
+PUBLIC_DOCS = {
+    'ARM_VM.md', 'DELIVERY.md', 'INSTALL.md', 'IPCS_SESSION.md', 'LOOKS.md',
+    'LUT_CALIBRATION.md', 'LUT_IN_CAMERA_BLEND.md', 'LUT_MOD.md',
+    'LUT_ON_CAMERA_TEST.md', 'LUT_PANEL.md', 'MANUAL_LENSES.md',
+    'MFW_SERVICES.md', 'NXCONNECT.md', 'QUICKSHARE.md', 'REMOTE.md',
+    'RISKS_AND_RIGHTS.md', 'USER_GUIDE.md', 'WINDOWS_INSTALLER_PUBLIC.md',
+}
 TEXT_EXTS = {'.py', '.c', '.h', '.inc', '.cc', '.cpp', '.cxx', '.hpp', '.cmake', '.ld', '.sh', '.ps1', '.md', '.txt', '.json',
              '.xml', '.kt', '.java', '.kts', '.properties', '.toml', '.lock',
              '.yaml', '.yml', '.html', '.css', '.js', '.ts', '.proto', '.in',
@@ -72,9 +79,8 @@ def allowed(p: Path) -> bool:
     if rel.parts[:2] == ('docs', 'releases'):
         return False
     if len(rel.parts) == 2 and rel.parts[0] == 'docs':
-        if p.name.startswith(PROCESS_DOC_PREFIXES):
-            return False
-    if rel.as_posix() in {'docs/DELIVERY.md', 'docs/NX300_UPSTREAM_LUT_REVIEW.md',
+        return p.name in PUBLIC_DOCS
+    if rel.as_posix() in {'docs/NX300_UPSTREAM_LUT_REVIEW.md',
                           'mod/nxconnect/tools/publish.ps1'}:
         return False
     if p.name in {'README.md', '.gitignore', '.gitattributes'}:
@@ -249,7 +255,6 @@ def main() -> int:
             'docs/repository/NXCONNECT.md': 'docs/NXCONNECT.md',
             'docs/repository/QUICKSHARE.md': 'docs/QUICKSHARE.md',
             'docs/repository/LOOKS.md': 'docs/LOOKS.md',
-            'docs/repository/MFW_EXPOSURE_TEST.md': 'docs/MFW_EXPOSURE_TEST.md',
         }.items():
             (target / destination).write_text(sanitize((ROOT/source).read_text('utf-8'), identifiers), encoding='utf-8', newline='\n')
         # Templates have been placed at their final paths; avoid duplicate copies.
