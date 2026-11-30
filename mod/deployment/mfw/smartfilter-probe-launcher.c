@@ -359,7 +359,8 @@ static void sync_asset(const char *runtime,const char *job,const char *source,
         if (run_copy(tool,runtime,job,mode,source,dest)) {errno=EIO;die("sync asset copy");}
         if (!same_bytes(source_path,dest_path,bits)) {errno=EIO;die("sync asset verification");}
     }
-    if (access(source_path,bits==0500?X_OK:R_OK)) die("sync source asset");
+    if (access(source_path,R_OK)) die("sync source asset");
+    if (access(dest_path,bits==0500?X_OK:R_OK)) die("sync staged asset");
 }
 static int sync_look(const char *look) {
     size_t n=look?strlen(look):0;

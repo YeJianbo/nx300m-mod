@@ -7,8 +7,8 @@ MARKERS = ('IPCS_OPEN_DIAGNOSTIC', 'IPCS_SESSION_PREVIEW')
 # Match the ABI7 Session build and its checked production wrapper, not ABI4.
 BACKEND_FILES = {
     'ipcs-diagnostic/lib/smartfilter_ram.bin': '10b2a8d89760f6c82a603c8e432cff90718a46a1410755e5c37dce1a25fabcd7',
-    'ipcs-diagnostic/bin/smartfilter_loader.arm': '9050d7ea6878d819e1ec0212b2843c83c879503cce84f8d3fc74f45b01e3c2a6',
-    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': '4da834fb892d8ee0f94f60ddffda6fa45c33905e992d88e8275a4d683e28ec8d',
+    'ipcs-diagnostic/bin/smartfilter_loader.arm': 'be162f0c82b21fb594bb354384ac10f78900650a0ca23fba34210e722cca6c37',
+    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'a52753121bde5baff5e678da690bb32b9566a45e95b5a16ca278a8419b76f5fe',
     'smartfilter-preview.sh': '2c9336dbbf560ddba838e8c4fbb05dc2b374e808147558e2ddb27e7a5c9c36a1',
 }
 BACKEND_PROFILES = {

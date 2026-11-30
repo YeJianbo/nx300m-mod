@@ -50,9 +50,16 @@ if [ "$boot_log_size" -ge 1048576 ]; then
         rm -f "$NX_FN_KEY_LOG.rotating" 2>/dev/null || :
     fi
 fi
+milestone_sync() {
+    [ "${NX_BOOT_MILESTONE_SYNC:-0}" = 1 ] ||
+        { [ -f "$service/BOOT_MILESTONE_SYNC" ] && [ ! -L "$service/BOOT_MILESTONE_SYNC" ]; } ||
+        return 0
+    sync 2>/dev/null || :
+}
 printf '%s autoexec start panel=%s menu=%s\n' \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${NX_REMOTE_PANEL_SHORTCUT:-0}" "${NX_REMOTE_MENU_KEY:-0}" \
     >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+milestone_sync
 wifi_exit=0
 if [ -r "$lens/autoexec-wifi.sh" ]; then
     /bin/sh "$lens/autoexec-wifi.sh" || wifi_exit=$?
@@ -74,4 +81,5 @@ wifi_service_rc=0
 printf '%s autoexec exit wifi=%s service=%s rc=%s\n' \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$wifi_exit" "$service_exit" "$wifi_service_rc" \
     >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+milestone_sync
 exit "$wifi_service_rc"

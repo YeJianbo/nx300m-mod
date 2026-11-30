@@ -20,6 +20,30 @@ done
 [ -n "$saved" ] || exit 0
 case $(stat -f -c '%T' "$HERE") in tmpfs|ramfs) ;; *) exit 1 ;; esac
 state=${NX_SERVICE_STATE_DIR:-${NX_STATE_DIR:-/tmp/nx300m-mfw/state}}
+boot_diag=${NX_BOOT_DIAG:-1}
+boot_serialize=${NX_BOOT_SERIALIZE:-1}
+boot_milestone_sync=${NX_BOOT_MILESTONE_SYNC:-0}
+
+# Revertible serialization helper (P0.2): background admission-prewarm yields
+# cleanly while foreground boot restore owns the boot lock so single-CPU startup
+# work is not starved. Set NX_BOOT_SERIALIZE=0 to revert to uncoordinated startup.
+prewarm_yield_if_booting() {
+    [ "$boot_serialize" != 0 ] || return 0
+    yield_try=0
+    while [ "$yield_try" -lt 150 ]; do
+        if [ -L "$state/boot-restore.active" ] || [ ! -f "$state/boot-restore.active" ]; then
+            return 0
+        fi
+        IFS= read -r boot_owner < "$state/boot-restore.active" 2>/dev/null || boot_owner=
+        case $boot_owner in ''|*[!0-9]*) return 0 ;; esac
+        if ! kill -0 "$boot_owner" 2>/dev/null; then
+            return 0
+        fi
+        yield_try=$((yield_try+1))
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
+
 # Admission-cache prewarm (2026-11-28): the smartfilter loader hashes the stock
 # executable and eight stock libraries on its first transaction per camera
 # process (1.7 s observed). When the saved preview preference is Off the boot
@@ -53,6 +77,7 @@ if [ "$fixture" = 0 ] && [ -x "$HERE/bin/lut_live_loader.arm" ] &&
                 break
             done
             if [ -n "$lut_camera" ]; then
+                prewarm_yield_if_booting
                 flock 8
                 lut_prewarm_rc=0
                 nice -n 19 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
@@ -77,6 +102,7 @@ if [ "$fixture" = 0 ] && [ -x "$HERE/smartfilter-preview.sh" ] &&
     fi
     if [ "$preview_pref" != 1 ]; then
         (
+            prewarm_yield_if_booting
             exec 8>"$state/admission-prewarm.lock"
             flock 8
             # Dedicated loader command: hashes the stock images and returns
@@ -106,6 +132,24 @@ if [ "$fixture" = 0 ] && [ -x "$HERE/bin/lut_engine.arm" ]; then
 fi
 exec 5>"$state/lut-boot.lock"
 flock -n 5 || exit 0
+boot_restore_clear() {
+    [ ! -L "$state/boot-restore.active" ] && [ -f "$state/boot-restore.active" ] || return 0
+    IFS= read -r active_owner < "$state/boot-restore.active" 2>/dev/null || active_owner=
+    if [ "$active_owner" = "$$" ]; then
+        rm -f "$state/boot-restore.active" 2>/dev/null || :
+    fi
+}
+if [ "$boot_serialize" != 0 ] && [ ! -L "$state/boot-restore.active" ]; then
+    printf '%s\n' "$$" > "$state/boot-restore.active.$$" 2>/dev/null &&
+        mv -f "$state/boot-restore.active.$$" "$state/boot-restore.active" 2>/dev/null ||
+        rm -f "$state/boot-restore.active.$$" 2>/dev/null || :
+fi
+boot_milestone_sync() {
+    [ "$boot_milestone_sync" = 1 ] ||
+        { [ -f "$source_root/BOOT_MILESTONE_SYNC" ] && [ ! -L "$source_root/BOOT_MILESTONE_SYNC" ]; } ||
+        return 0
+    sync 2>/dev/null || :
+}
 boot_status() {
     printf '%s\n' "$1" > "$state/lut-boot.status.$$"
     mv -f "$state/lut-boot.status.$$" "$state/lut-boot.status"
@@ -117,19 +161,59 @@ boot_note() {
     log=$source_root/logs/fn-key.log
     if [ -f "$log" ] && [ ! -L "$log" ]; then printf '%s\n' "$note" >> "$log" || :; fi
 }
+boot_diag_sample() {
+    [ "$boot_diag" != 0 ] || return 0
+    diag_tag=$1
+    diag_proc=${2:-}
+    diag_extra=${3:-}
+    diag_state=- diag_wchan=- diag_syscall=- diag_vsrc=0 diag_udd=0
+    if [ -n "$diag_proc" ] && [ -r "$diag_proc/stat" ]; then
+        IFS= read -r diag_stat < "$diag_proc/stat" 2>/dev/null || diag_stat=
+        diag_stat=${diag_stat##*)}
+        set -- $diag_stat
+        diag_state=${1:--}
+        diag_wchan=$(cat "$diag_proc/wchan" 2>/dev/null) || diag_wchan=-
+        [ -n "$diag_wchan" ] || diag_wchan=-
+        IFS= read -r diag_sc < "$diag_proc/syscall" 2>/dev/null || diag_sc=
+        set -- $diag_sc
+        diag_syscall=${1:--}
+        for tdir in "$diag_proc/task"/[0-9]*; do
+            IFS= read -r tcomm 2>/dev/null < "$tdir/comm" || continue
+            case $tcomm in
+                videosrc) diag_vsrc=$((diag_vsrc+1)) ;;
+                udd_intr_handle) diag_udd=$((diag_udd+1)) ;;
+            esac
+        done
+    fi
+    diag_line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') tag=$diag_tag pid=${diag_proc##*/} state=$diag_state wchan=$diag_wchan syscall=$diag_syscall videosrc=$diag_vsrc udd=$diag_udd${diag_extra:+ $diag_extra}"
+    diag_file=$state/lut-boot-diag.log
+    if [ ! -L "$diag_file" ]; then
+        diag_sz=$(stat -c %s "$diag_file" 2>/dev/null) || diag_sz=0
+        case $diag_sz in ''|*[!0-9]*) diag_sz=0 ;; esac
+        if [ "$diag_sz" -ge 32768 ]; then
+            tail -c 16384 "$diag_file" 2>/dev/null | sed '1d' > "$diag_file.tmp.$$" 2>/dev/null &&
+                mv -f "$diag_file.tmp.$$" "$diag_file" 2>/dev/null || rm -f "$diag_file.tmp.$$" 2>/dev/null || :
+        fi
+        printf '%s\n' "$diag_line" >> "$diag_file" 2>/dev/null || :
+    fi
+    boot_note "diag $diag_tag state=$diag_state wchan=$diag_wchan syscall=$diag_syscall v=$diag_vsrc u=$diag_udd${diag_extra:+ $diag_extra}"
+}
 boot_done=0
 boot_exit() {
     rc=$?
     trap - EXIT
+    boot_restore_clear || :
     if [ "$boot_done" != 1 ]; then
         boot_status failed || :
         boot_note "failed rc=$rc; preference retained" || :
+        boot_milestone_sync || :
     fi
     exit "$rc"
 }
 trap boot_exit EXIT
 boot_status restoring
 boot_note 'begin'
+boot_milestone_sync
 # Library presence is a readiness gate, not proof of image processing. Only
 # one admitted installation is attempted; unresolved loader errors are kept.
 attempt=0
@@ -161,8 +245,11 @@ while [ "$attempt" -lt 30 ]; do
     attempt=$((attempt+1)); sleep 1
 done
 [ "$attempt" -lt 30 ] || { printf 'LUT_BOOT camera readiness timeout\n' >&2; exit 1; }
+boot_diag_sample pre-boot "$camera"
 NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot
 boot_note 'Still restored'
+boot_milestone_sync
+boot_diag_sample post-boot "$camera"
 preview=0
 if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then
     IFS= read -r preview < "$source_root/.state/lut-preview" || preview=0
@@ -175,6 +262,7 @@ case $preview in
         # may appear in maps seconds before videosrc/udd are running liveview.
         if [ "$fixture" != 1 ] && [ ! -e /var/run/nx300m-preview-backend ] && [ -x "$HERE/bin/lut_engine.arm" ]; then
             lv_wait=0
+            lv_rc=0
             while [ "$lv_wait" -lt 240 ]; do
                 lv_rc=0
                 "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
@@ -184,6 +272,7 @@ case $preview in
                 lv_wait=$((lv_wait+1))
                 sleep 0.5 2>/dev/null || sleep 1
             done
+            boot_diag_sample post-lv "$camera" "lv_wait=$lv_wait lv_rc=$lv_rc"
         fi
         if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then
             IFS= read -r preview < "$source_root/.state/lut-preview" || preview=0
@@ -245,6 +334,8 @@ case $preview in
     0) : ;;
     *) printf 'LUT_BOOT invalid preview preference; Still retained\n' >&2; exit 1 ;;
 esac
+boot_restore_clear
 boot_status ready
 boot_done=1
 boot_note "restored preview=$restored_preview (control acknowledged; frames not measured)"
+boot_milestone_sync

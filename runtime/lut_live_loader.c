@@ -47,11 +47,9 @@ extern int old_fscanf(FILE *,const char *,...) __asm__("fscanf");
 #define sscanf old_sscanf
 #define fscanf old_fscanf
 
-#define NX_ADMISSION_CACHE_SLOTS 4U
 #define NX_ADMISSION_CACHE_BUILD NX_LUT_BLOB_BUILD
-#define NX_ADMISSION_CACHE_PREFIX "nx300m-lut-files"
-static int admission_file_hash(int,unsigned,const char *);
-#define NX_LOADER_FILE_HASH admission_file_hash
+static int admission_file_hash_path(int,unsigned,const char *,const char *);
+#define NX_LOADER_FILE_HASH_PATH admission_file_hash_path
 #include "live_loader_core.h"
 #include "smartfilter_admission_cache.h"
 
@@ -238,7 +236,7 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
      * the preview loader does; never hash NAND files in the stop window. */
     int appfd=open(path,O_RDONLY|O_CLOEXEC);
     int exact=appfd>=0&&!__fxstat64(3,appfd,&app_file)&&
-        (fixture||admission_file_hash(appfd,STOCK_APP_SIZE,STOCK_APP_SHA))&&
+        (fixture||admission_file_hash_path(appfd,STOCK_APP_SIZE,STOCK_APP_SHA,exe))&&
         !__fxstat64(3,appfd,&check_file)&&same_admitted_file(&app_file,&check_file);
     if(appfd>=0)close(appfd);
     if(!exact){fprintf(stderr,"Camera executable admission failed.\n");goto done;}
@@ -253,8 +251,9 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
        __fxstat64(3,iq.fd,&iq_file)||__fxstat64(3,udd.fd,&udd_file)||__fxstat64(3,libc.fd,&libc_file))goto done;
     admission_cache_save();
     iq_map=*iq.first;udd_map=*udd.first;libc_map=*libc.first;
-    fprintf(stderr,"Still control admission: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u; camera running\n",
-        admission_cache_hits?"cached_file_identity":"full_hash",now_ms()-admission_at,admission_cache_hits,admission_cache_misses);
+    fprintf(stderr,"Still control admission: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u skipped_bytes=%llu hashed_bytes=%llu; camera running\n",
+        admission_cache_hits?"cached_file_identity":"full_hash",now_ms()-admission_at,admission_cache_hits,admission_cache_misses,
+        admission_cache_skipped_bytes,admission_cache_hashed_bytes);
     if(abort_requested)goto done;
     stopped_at=now_ms();
     if(!attach_all(pid)){fprintf(stderr,"Thread admission/attach failed; no slot write.\n");goto done;}
@@ -548,7 +547,7 @@ static int admission_prewarm(unsigned pid,int fixture) {
     if(!iq_mapped||!udd_mapped){fprintf(stderr,"Prewarm: stock libraries not mapped yet.\n");rc=75;goto done;}
     appfd=open(path,O_RDONLY|O_CLOEXEC);
     int exact=appfd>=0&&!__fxstat64(3,appfd,&app_file)&&
-        (fixture||admission_file_hash(appfd,STOCK_APP_SIZE,STOCK_APP_SHA))&&
+        (fixture||admission_file_hash_path(appfd,STOCK_APP_SIZE,STOCK_APP_SHA,exe))&&
         !__fxstat64(3,appfd,&check_file)&&same_admitted_file(&app_file,&check_file);
     if(appfd>=0){close(appfd);appfd=-1;}
     if(!exact){fprintf(stderr,"Prewarm: camera executable admission failed.\n");goto done;}
@@ -562,8 +561,9 @@ static int admission_prewarm(unsigned pid,int fixture) {
         fprintf(stderr,"Prewarm: stock image admission failed.\n");goto done;
     }
     admission_cache_save();
-    fprintf(stderr,"Still control admission prewarm: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u; no attach\n",
-        admission_cache_hits?"cached_file_identity":"full_hash",now_ms()-at,admission_cache_hits,admission_cache_misses);
+    fprintf(stderr,"Still control admission prewarm: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u skipped_bytes=%llu hashed_bytes=%llu; no attach\n",
+        admission_cache_hits?"cached_file_identity":"full_hash",now_ms()-at,admission_cache_hits,admission_cache_misses,
+        admission_cache_skipped_bytes,admission_cache_hashed_bytes);
     rc=0;
 done:
     if(appfd>=0)close(appfd);

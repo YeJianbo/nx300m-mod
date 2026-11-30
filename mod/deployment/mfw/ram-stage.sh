@@ -218,6 +218,18 @@ if [ "$deferred" -eq 1 ]; then
     exec 7>"$STATE/media-io.lock"
     flock -s -n 7 || fail 'media access is paused'
     deferred_alive || fail 'deferred loading was stopped before media admission'
+    if [ "${NX_BOOT_SERIALIZE:-1}" != 0 ]; then
+        boot_yield=0
+        while [ "$boot_yield" -lt 60 ]; do
+            [ ! -L "$STATE/boot-restore.active" ] && [ -f "$STATE/boot-restore.active" ] || break
+            IFS= read -r boot_owner < "$STATE/boot-restore.active" 2>/dev/null || boot_owner=
+            case $boot_owner in ''|*[!0-9]*) break ;; esac
+            kill -0 "$boot_owner" 2>/dev/null || break
+            boot_yield=$((boot_yield+1))
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+        deferred_alive || fail 'deferred loading was stopped during boot yield'
+    fi
     stage=$(mktemp -d "$RAM/stage.XXXXXX") || fail 'cannot allocate deferred staging directory'
     finish_deferred() {
         worker_result=$?

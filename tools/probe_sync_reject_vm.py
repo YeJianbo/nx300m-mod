@@ -90,6 +90,18 @@ printf x >> "$job/loader.arm"
 sync_run b6-job-repair || :
 [ "$(cat b6-job-repair.exit)" = 0 ] || { echo "B6_JOB_REPAIR_RC"; exit 1; }
 cmp -s "$job/loader.arm" "$RUNTIME/bin/smartfilter_loader.arm" || { echo "B6_JOB_REPAIR_BYTES"; exit 1; }
+mkdir -p "$RUNTIME/ipcs-diagnostic/bin" "$RUNTIME/ipcs-diagnostic/lib"
+cp "$RUNTIME/bin/smartfilter_loader.arm" "$RUNTIME/ipcs-diagnostic/bin/smartfilter_loader.arm"
+cp "$RUNTIME/lib/smartfilter_ram.bin" "$RUNTIME/ipcs-diagnostic/lib/smartfilter_ram.bin"
+printf '1\n' > "$RUNTIME/IPCS_OPEN_DIAGNOSTIC"
+printf '1\n' > "$RUNTIME/IPCS_SESSION_PREVIEW"
+chmod 400 "$RUNTIME/ipcs-diagnostic/bin/smartfilter_loader.arm" "$RUNTIME/ipcs-diagnostic/lib/smartfilter_ram.bin" "$RUNTIME/IPCS_OPEN_DIAGNOSTIC" "$RUNTIME/IPCS_SESSION_PREVIEW"
+rm -f "$job/loader.arm" "$job/blob.bin"
+sync_run b6-diag-0400 || :
+[ "$(cat b6-diag-0400.exit)" = 0 ] || { echo "B6_DIAG_0400_RC"; exit 1; }
+[ "$(stat -c '%a' "$job/loader.arm")" = 500 ] || { echo "B6_DIAG_0400_MODE"; exit 1; }
+cmp -s "$job/loader.arm" "$RUNTIME/ipcs-diagnostic/bin/smartfilter_loader.arm" || { echo "B6_DIAG_0400_BYTES"; exit 1; }
+rm -rf "$RUNTIME/ipcs-diagnostic" "$RUNTIME/IPCS_OPEN_DIAGNOSTIC" "$RUNTIME/IPCS_SESSION_PREVIEW"
 printf '1\n' > b6.done
 '''
 
@@ -162,6 +174,7 @@ def main():
         checks['guard_bytes_unchanged'] = (guest / 'b6-guard.before').read_bytes() == \
                                           (guest / 'b6-guard.after').read_bytes()
         checks['job_loader_repaired'] = (guest / 'b6-job-repair.exit').read_text().strip() == '0'
+        checks['diag_0400_synced'] = (guest / 'b6-diag-0400.exit').read_text().strip() == '0'
         first_log = (guest / 'b6-first-log.fn-key').read_text(errors='replace')
         checks['first_failure_log_created'] = (
             (guest / 'b6-first-log.exit').read_text().strip() != '0' and

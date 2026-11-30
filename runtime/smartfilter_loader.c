@@ -32,8 +32,8 @@ extern int old_sscanf(const char *,const char *,...) __asm__("sscanf");
 #define strtoul old_strtoul
 #define strtol old_strtol
 #define sscanf old_sscanf
-static int admission_file_hash(int,unsigned,const char *);
-#define NX_LOADER_FILE_HASH admission_file_hash
+static int admission_file_hash_path(int,unsigned,const char *,const char *);
+#define NX_LOADER_FILE_HASH_PATH admission_file_hash_path
 #include "live_loader_core.h"
 #include "smartfilter_admission_cache.h"
 
@@ -196,7 +196,7 @@ static int target_open(unsigned pid,int fixture,struct target *t) {
     admission_cache_begin(pid,t->start,fixture);
     int fd=open(path,O_RDONLY|O_CLOEXEC);
     int ok=fd>=0&&!__fxstat64(3,fd,&t->app_file)&&
-        (fixture||admission_file_hash(fd,STOCK_APP_SIZE,STOCK_APP_SHA));
+        (fixture||admission_file_hash_path(fd,STOCK_APP_SIZE,STOCK_APP_SHA,exe));
     if(fd>=0) close(fd);
     if(!ok) { fprintf(stderr,"Original executable identity/hash failed: %s expected_bytes=%u\n",exe,STOCK_APP_SIZE); return 0; }
     for(unsigned i=0;i<STOCK_IMAGES;++i) {
@@ -706,9 +706,10 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     if(!(reused?target_refresh(pid,fixture,t):target_open(pid,fixture,t))) {
         fprintf(stderr,"Original ELF/code/slot admission failed.\n");free(blob);return 3;
     }
-    fprintf(stderr,"Control admission: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u\n",
+    fprintf(stderr,"Control admission: %s elapsed_ms=%llu cache_hits=%u hashed_files=%u skipped_bytes=%llu hashed_bytes=%llu\n",
             reused?"reused_authenticated_files":admission_cache_hits?"cached_file_identity":"full_hash",
-            now_ms()-admission_at,admission_cache_hits,admission_cache_misses);
+            now_ms()-admission_at,admission_cache_hits,admission_cache_misses,
+            admission_cache_skipped_bytes,admission_cache_hashed_bytes);
     int hot_done=0,stopped_threads=0;
     unsigned long long t_attach=0,t_checks=0,t_commit=0,t_detach=0;
 #ifdef NX_SFR_SESSION
