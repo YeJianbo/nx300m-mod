@@ -670,7 +670,7 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     int ok=generation&&generation!=c->generation&&mail_snap.checksum==mail_hash(&mail_snap)&&
         mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&mail_snap.strength<=100&&
         (mail_snap.fps_limit==0||mail_snap.fps_limit==30||mail_snap.fps_limit==45||mail_snap.fps_limit==60);
-    if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); put(&m->seq,0); return; }
+    if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); nx_sfr_mail_clear_if_same(&m->seq,generation); return; }
     /* Commit the validated snapshot, never a later live re-read: those bytes
      * were checked, and any publish after our stable check belongs to the
      * next boundary. */
@@ -689,7 +689,9 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     copy(s->timing.look_id,mail_snap.look_id,sizeof s->timing.look_id);
     __atomic_store_n(&c->generation,generation,__ATOMIC_RELEASE);
     __sync_fetch_and_add(&s->mail_consumed,1);
-    put(&m->seq,0);
+    /* Keep a generation published after our stable snapshot; the next frame
+     * boundary must consume it instead of losing the user's newest choice. */
+    nx_sfr_mail_clear_if_same(&m->seq,generation);
 }
 /* Queue at the completed IPCM callback, before any SmartFilter node exists.
  * The frame thread never calls a stop/restart routine or waits for a rebuild. */

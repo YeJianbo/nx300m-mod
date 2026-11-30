@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
@@ -39,8 +40,24 @@
 #define NX_LUT_PREVIEW_PENDING_LOG "/var/run/nx300m-lut-preview-pending.log"
 struct nx_lut_look { char id[64],label[192];int table_valid,composed_available; };
 static inline unsigned long long nx_lut_control_ms(void) {
-    struct timespec t={0,0};syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&t);
-    return (unsigned long long)t.tv_sec*1000+(unsigned long long)t.tv_nsec/1000000;
+    struct timespec t={0,0};
+    if(!syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&t)&&t.tv_sec>=0&&t.tv_nsec>=0&&t.tv_nsec<1000000000L)
+        return (unsigned long long)t.tv_sec*1000+(unsigned long long)t.tv_nsec/1000000;
+    struct timeval tv;
+    if(!gettimeofday(&tv,NULL)&&tv.tv_sec>=0) {
+        static unsigned long long last;
+        unsigned long long value=(unsigned long long)tv.tv_sec*1000+(unsigned)tv.tv_usec/1000;
+        if(value<last)value=last;
+        last=value;return value;
+    }
+    return 0;
+}
+/* Control waits start short so an already-finished helper is reaped without
+ * paying a full 20 ms quantum; slow chains fall back to the old cadence. */
+static inline __attribute__((unused)) void nx_lut_backoff(unsigned attempt) {
+    unsigned ms=attempt<10?2:attempt<20?5:20;
+    struct timespec pause={0,(long)ms*1000000};
+    while(nanosleep(&pause,&pause)&&errno==EINTR) {}
 }
 /* One persistent RAM line per user control event (apply, restore, disable,
  * boot, panel entry). The capture-path hook in lut_ram_blob never writes here,
@@ -190,17 +207,18 @@ static inline int nx_lut_selection_id(const char *selected,char id[64],struct nx
     if(!nx_lut_id_valid(id))return 0;
     memset(t,0,sizeof *t);
     if(!strncmp(id,"nx-blend-",9)) {
-        /* Blend cache output: the saved choice stores the generated
-         * directory. Restore maps it back to the primary source look so a
-         * blend can never strand boot/restore on a catalogue entry that
-         * does not exist; the blend itself stays a session-scoped
-         * selection. */
+        /* Blend cache output is a first-class generated look. Validate its
+         * recipe and generated table, then keep the blend id: the catalogue
+         * scan discovers the directory, so restart restores this table
+         * instead of silently falling back to source A. */
         char relative[128],file[256],base[64];
-        snprintf(relative,sizeof relative,"looks/%s/blend.txt",id);
+        snprintf(relative,sizeof relative,"looks/%.25s/blend.txt",id);
         if(!nx_lut_file(relative,file))return 0;
         if(!nx_blend_recipe_source(file,base,sizeof base))return 0;
         if(!nx_lut_id_valid(base)||!strncmp(base,"nx-blend-",9)||!strncmp(base,"nx-tune-",8))return 0;
-        strcpy(id,base);return 1;
+        snprintf(relative,sizeof relative,"looks/%s/table.d4lut",id);
+        if(!nx_lut_file(relative,file))return 0;
+        return 1;
     }
     if(strncmp(id,"nx-tune-",8))return 1;
     char relative[128],file[256],base[64];unsigned strength;
@@ -279,6 +297,78 @@ static inline int nx_lut_validate_look_memo(const char *id,char *path,int *compo
     } else nx_table_verdict_memo.memo_hits++;
     return verdict;
 }
+/* Blend outputs are generated below looks/ and therefore have no looks.txt
+ * row. Discover them as catalogue entries so a saved blend selection can be
+ * validated and restored after a restart. */
+#define NX_LUT_BLEND_SCAN_MAX 32
+static inline int nx_lut_blend_name(const char *name) {
+    if (strlen(name)!=25||strncmp(name,"nx-blend-",9)) return 0;
+    for (int i=9;i<25;i++) if (!((name[i]>='0'&&name[i]<='9')||(name[i]>='a'&&name[i]<='f'))) return 0;
+    return 1;
+}
+static inline void nx_lut_blend_label(const char *id,char *label,size_t size) {
+    char relative[128],file[256],a[64]="",b[64]="";unsigned percent=50;
+    snprintf(relative,sizeof relative,"looks/%.25s/blend.txt",id);
+    if (nx_lut_file(relative,file)) {
+        FILE *in=fopen(file,"r");
+        if (in) {
+            char line[256];
+            while (fgets(line,sizeof line,in)) {
+                line[strcspn(line,"\r\n")]=0;
+                if (!strncmp(line,"a=",2)&&nx_lut_id_valid(line+2)) snprintf(a,sizeof a,"%.63s",line+2);
+                else if (!strncmp(line,"b=",2)&&nx_lut_id_valid(line+2)) snprintf(b,sizeof b,"%.63s",line+2);
+                else if (!strncmp(line,"percent_b=",10)) {
+                    char *end;unsigned long value=strtoul(line+10,&end,10);
+                    if (end!=line+10&&!*end&&value<=100) percent=(unsigned)value;
+                }
+            }
+            fclose(in);
+        }
+    }
+    if (*a&&*b) snprintf(label,size,"混合 %.63s + %.63s %u%%",a,b,percent);
+    else snprintf(label,size,"混合 %.25s",id);
+    label[size-1]=0;
+}
+static inline int nx_lut_blend_catalog(struct nx_lut_look *looks,int *count,int verify_tables) {
+    const char *root=nx_lut_data_root();
+    if (!root||*count>=NX_LUT_MAX_LOOKS) return 0;
+    char directory[768];
+    if (snprintf(directory,sizeof directory,"%s/looks",root)>=(int)sizeof directory) return 0;
+    DIR *dir=opendir(directory);if (!dir) return 0;
+    char names[NX_LUT_BLEND_SCAN_MAX][32];int found=0;
+    struct dirent *entry;
+    while ((entry=readdir(dir))) {
+        if (nx_lut_blend_name(entry->d_name)&&found<NX_LUT_BLEND_SCAN_MAX) {
+            strcpy(names[found],entry->d_name);
+            found++;
+        }
+    }
+    closedir(dir);
+    /* readdir order is filesystem order; keep the catalog deterministic. */
+    for (int i=1;i<found;i++) {
+        char name[32];strcpy(name,names[i]);int j=i;
+        while (j>0&&strcmp(names[j-1],name)>0) {strcpy(names[j],names[j-1]);j--;}
+        strcpy(names[j],name);
+    }
+    for (int i=0;i<found&&*count<NX_LUT_MAX_LOOKS;i++) {
+        int duplicate=0;
+        for (int k=0;k<*count;k++) if (!strcmp(looks[k].id,names[i])) {duplicate=1;break;}
+        if (duplicate) continue;
+        char relative[128],path[256];
+        snprintf(relative,sizeof relative,"looks/%.25s/table.d4lut",names[i]);
+        if (!nx_lut_file(relative,path)) continue;
+        struct nx_lut_look *look=&looks[(*count)++];
+        snprintf(look->id,sizeof look->id,"%.25s",names[i]);
+        nx_lut_blend_label(names[i],look->label,sizeof look->label);
+        int composed=0;
+        snprintf(relative,sizeof relative,"looks/%.25s/table-stock3d.d4lut",names[i]);
+        if (nx_lut_file(relative,path)) composed=1;
+        look->composed_available=composed;
+        look->table_valid=verify_tables?nx_lut_validate_look_memo(names[i],path,&composed):0;
+        if (verify_tables) look->composed_available=composed;
+    }
+    return 0;
+}
 /* looks.txt uses the same 9-column format as NXUI. Refuse ambiguous IDs and
  * malformed metadata instead of letting CLI and HTTP select different rows. */
 static inline int nx_lut_catalog_read(struct nx_lut_look *looks,int *count,int verify_tables) {
@@ -307,6 +397,7 @@ static inline int nx_lut_catalog_read(struct nx_lut_look *looks,int *count,int v
     }
     if (ferror(in)) result=4;
     fclose(in);
+    if (!result) result=nx_lut_blend_catalog(looks,count,verify_tables);
     /* One bounded line per full validation pass (control/HTTP events only,
      * never per frame). data_reads is the card-read amplification the memo
      * removed: a warm pass must show data_reads=0. */
@@ -695,6 +786,38 @@ static inline int nx_lut_preview_pref_value(void) {
 static inline int nx_lut_lock(int nonblocking,int exclusive);
 static inline int nx_lut_deferred_sync_start(unsigned staged,const char *runtime,
     const char *state_dir,const char *script,const char *source_root,const char *source_id);
+/* The S1 native sync entry is safe to exec directly only from the verified
+ * /tmp RAM runtime and with the private copy verifier present. Every preflight
+ * check remains inside the launcher; this just removes the /bin/sh parser from
+ * the engine's own sync path. */
+static inline __attribute__((unused)) void nx_lut_sync_exec(
+    const char *runtime,const char *script,const char *source,const char *source_id,
+    const char *state) {
+    char launcher[PATH_MAX],verify[PATH_MAX],default_state[PATH_MAX];
+    struct stat info;
+    if (runtime && source && source_id && !strncmp(runtime,"/tmp/",5) &&
+        snprintf(launcher,sizeof launcher,"%s/bin/smartfilter_probe_launcher.arm",runtime)<(int)sizeof launcher &&
+        snprintf(verify,sizeof verify,"%s/bin/ram_asset_verify.arm",runtime)<(int)sizeof verify &&
+        !lstat(launcher,&info) && S_ISREG(info.st_mode) && info.st_uid==geteuid() &&
+        !access(launcher,X_OK) &&
+        !lstat(verify,&info) && S_ISREG(info.st_mode) && info.st_uid==geteuid() &&
+        !access(verify,X_OK)) {
+        if (!state||!*state) {
+            if (snprintf(default_state,sizeof default_state,"/tmp/nx300m-mfw/state")>=(int)sizeof default_state)
+                _exit(126);
+            state=default_state;
+        }
+        const char *fixture=getenv("NX_SF_PROBE_FIXTURE");
+        if (!fixture||!*fixture) fixture="0";
+        execl(launcher,launcher,"--sync",runtime,"/tmp/nx300m-sf-job.sync",
+              source,source_id,state,"/tmp/nx300m-smartfilter-preview.uncertain",
+              fixture,(char *)0);
+    }
+    char *const args[]={"sh",(char *)script,"sync",NULL};
+    extern char **environ;
+    execve("/bin/sh",args,environ);
+    _exit(127);
+}
 static inline int nx_lut_sync_preview_ex(int allow_defer) {
     const char *skip=getenv("NX300M_LUT_SKIP_PREVIEW_SYNC");
     if (skip && !strcmp(skip,"1")) return 0;
@@ -763,7 +886,6 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
         fputs("PREVIEW-RESTORE scheduled per saved preference; boot worker owns completion\n",stderr);
         return 0;
     }
-    const char *operation="sync";
     if (!root || stat(root,&source) || !S_ISDIR(source.st_mode) || !runtime || !strcmp(root,runtime) ||
             !realpath(runtime,canonical) || strcmp(runtime,canonical) ||
             statfs(runtime,&fs) || (unsigned long)fs.f_type!=0x01021994UL ||
@@ -809,6 +931,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             }
         } else if (have_selection) defer_generation=read_generation;
     }
+    const char *operation="sync";
     pid_t child=fork();
     if (!child) {
         /* Engine-owned sync: the chain passes an armed-but-unapplied mailbox
@@ -831,9 +954,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             }
             closedir(fds);
         }
-        char *const args[]={"sh",script,(char*)operation,NULL};
-        extern char **environ;
-        execve("/bin/sh",args,environ);_exit(127);
+        nx_lut_sync_exec(runtime,script,root,source_id,control_state);
     }
     int status=0;pid_t done=-1;
     if (child>0) {
@@ -851,6 +972,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
         { const char *override=getenv("NX_LUT_SYNC_BUDGET_MS");
           if(override&&*override){long v=atol(override);if(v>=100)budget=(unsigned long long)v;} }
         unsigned long long deadline=nx_lut_control_ms()+budget;
+        unsigned attempts=0;
         while(done<0) {
             done=waitpid(child,&status,WNOHANG);
             if(done==child)break;
@@ -858,7 +980,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             if(done==0) {
                 done=-1;
                 if(nx_lut_control_ms()>=deadline)break;
-                usleep(20000);
+                nx_lut_backoff(attempts++);
             }
         }
         if(done!=child) {
@@ -1140,9 +1262,7 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
                 (state_dir && setenv("NX_STATE_DIR",state_dir,1))) _exit(126);
         int logfd=open(NX_LUT_PREVIEW_PENDING_LOG,O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC,0600);
         if (logfd>=0) { dup2(logfd,1);dup2(logfd,2);if (logfd>2) close(logfd); }
-        char *const args[]={"sh",(char *)script,"sync",NULL};
-        extern char **environ;
-        execve("/bin/sh",args,environ);_exit(127);
+        nx_lut_sync_exec(runtime,script,source_root,source_id,state_dir);
     }
     int status=0;pid_t done=-1;int uncertain=child<0;
     if (child>0) {
@@ -1154,11 +1274,12 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         { const char *override=getenv("NX_LUT_CONTROL_BUDGET_MS");
           if (override && *override) { long v=atol(override);if (v>=100) budget=(unsigned long long)v; } }
         unsigned long long deadline=nx_lut_control_ms()+budget;
+        unsigned attempts=0;
         while (done<0) {
             done=waitpid(child,&status,WNOHANG);
             if (done==child) break;
             if (done<0 && errno!=EINTR) break;
-            if (done==0) { done=-1;if (nx_lut_control_ms()>=deadline) break;usleep(20000); }
+            if (done==0) { done=-1;if (nx_lut_control_ms()>=deadline) break;nx_lut_backoff(attempts++); }
         }
         if (done!=child) uncertain=1;
     }

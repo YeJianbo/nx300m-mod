@@ -60,6 +60,9 @@ timed install-frame 154
 timed install-converge 120
 operation install-status status
 timed install-state 153
+# CAS clear primitive shared with the resident mailbox consumer: a stale
+# consumer generation must not erase a newer publish.
+timed cas-clear 165
 # M1: the current behavior - full stop-based apply against one held frame:
 # the first attempt is deterministically busy, the pause is attributed and
 # the phases are timed. One frame source at a time: the stock node is not
@@ -304,6 +307,11 @@ def main():
                        rc_values))
         checks['all_expected_rcs'] = rcs == dict(install='0', m1='0', m1b='0', m2='0', h1='0', h2='0',
                                                  h3='76', h4='76', h5='0', h6='0', h7='0')
+        cas_rows = [row for row in rows if row['type'] == 'mailbox_cas']
+        checks['mailbox_cas_clear_preserves_newer'] = (
+            len(cas_rows) == 1 and cas_rows[0]['same'] and cas_rows[0]['newer_preserved'] and
+            cas_rows[0]['newer_cleared'] and (guest / 'cas-clear.response').read_text().split()[0] == '0')
+        report['mailbox_cas'] = cas_rows[0] if cas_rows else None
         install, m1, m1b, m2, m2b = pick(0), pick(1), pick(2), pick(3), pick(4)
         h1, h2, h2b, h3, h3b, h4, h4b, h5, h6 = pick(5), pick(6), pick(7), pick(8), pick(9), pick(10), pick(11), pick(12), pick(13)
         # M: the before-behavior baselines keep full control semantics.

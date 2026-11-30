@@ -30,7 +30,11 @@ def build(include_diagnostics=False):
         (ui, ('mod/metol/nxui.c', 'mod/metol/nxui_ximage.h', 'mod/metol/panel_input.h')),
         (live_loader, ('runtime/lut_live_loader.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/live_loader_core.h', 'tools/build_lut_live_loader.py')),
         (blob, ('runtime/lut_ram_blob.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/lut_ram_blob.ld', 'tools/build_lut_ram_blob.py')),
-        (remote, ('mod/metol/remote/remote.c', 'mod/metol/lut_engine_shared.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h')),
+        (remote, ('mod/metol/remote/remote.c', 'mod/metol/remote/nv12_jpeg.h',
+                  'mod/metol/remote/jpeg8/jpeglib.h', 'mod/metol/remote/jpeg8/jmorecfg.h',
+                  'mod/metol/remote/jpeg8/jconfig.h', 'mod/metol/remote/jpeg8/jerror.h',
+                  'mod/metol/remote/liveview.js',
+                  'mod/metol/lut_engine_shared.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h')),
     ):
         if any((PROJECT / source).stat().st_mtime_ns > binary.stat().st_mtime_ns for source in sources):
             raise ValueError(f'Rebuild current sources before packaging: {binary.relative_to(PROJECT)}')

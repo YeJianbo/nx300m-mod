@@ -14,6 +14,33 @@ case $command in
     enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, stock, status, stop, restore, diag-export or probe-once' ;;
 esac
+# Native sync fast path: one ARM process owns the source/backend/selection
+# checks, reusable RAM job, table copy, camera identity and loader watchdog.
+# It must run before the generic id/uname/stat/cat checks: those cost more than
+# the hot transaction itself on the camera. Native revalidates every security
+# property (root, tmpfs, owners, modes, marker contents, exact source pair);
+# if its binary is absent the complete shell path below remains authoritative.
+case $0 in
+    /*) sync_here=${0%/*}; [ -n "$sync_here" ] || sync_here=/ ;;
+    */*) sync_here=$PWD/${0%/*} ;;
+    *) sync_here=$PWD ;;
+esac
+if [ "$command" = sync ] &&
+   [ -f "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ ! -L "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ -x "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ -f "$sync_here/bin/ram_asset_verify.arm" ] &&
+   [ ! -L "$sync_here/bin/ram_asset_verify.arm" ] &&
+   [ -x "$sync_here/bin/ram_asset_verify.arm" ]; then
+    unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH ENV BASH_ENV
+    exec "$sync_here/bin/smartfilter_probe_launcher.arm" --sync \
+        "$sync_here" /tmp/nx300m-sf-job.sync \
+        "${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}" \
+        "${NX300M_MOD_SOURCE_ID:-}" \
+        "${NX_STATE_DIR:-/tmp/nx300m-mfw/state}" \
+        /tmp/nx300m-smartfilter-preview.uncertain \
+        "${NX_SF_PROBE_FIXTURE:-0}"
+fi
 uid=$(id -u)
 [ "$uid" = 0 ] || fail 'root required'
 [ "$(uname -m)" = armv7l ] || fail 'native ARMv7 required'
@@ -94,6 +121,8 @@ fi
 if [ "$command" = sync ]; then
     [ "$value" = smartfilter ] || fail 'continuous S2 is not enabled; sync does not enable it'
 fi
+expected_diag_log=$source_root/logs/fn-key.log
+[ "$fixture" != 1 ] || expected_diag_log=/perf/fn-key.log
 identity_launcher=$HERE/bin/smartfilter_probe_launcher.arm
 # The read-only scanner is independent of the session ABI. Diagnostic assets
 # are staged as 0400 and become executable only in the private job below.
@@ -249,9 +278,6 @@ if [ "$open_diagnostic" = 1 ]; then
 fi
 [ -z "$table" ] || set -- "$@" --table "$job/table.d4lut" --look "$look" --strength "$strength"
 [ "$fixture" != 1 ] || set -- "$@" --fixture
-expected_diag_log=$source_root/logs/fn-key.log
-# The isolated fixture mounts its log directory directly at /perf.
-[ "$fixture" != 1 ] || expected_diag_log=/perf/fn-key.log
 if [ "$command" = diag-export ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
     [ "$NX_FN_KEY_LOG" = "$expected_diag_log" ] || fail 'diagnostic log belongs to another source'
     set -- "$@" --diag-log "$NX_FN_KEY_LOG"

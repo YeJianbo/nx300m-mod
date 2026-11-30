@@ -105,6 +105,13 @@ struct nx_sfr_mailbox {
     char look_id[NX_SF_LOOK_ID_SIZE];
     unsigned short table[NX_SF_TABLE_WORDS];
 };
+/* Clear only the generation this consumer snapshotted. A newer publish that
+ * lands between the stable check and this call must stay armed for the next
+ * frame boundary instead of being swallowed. Shared with the VM fixture so
+ * the tested primitive is the one compiled into the resident module. */
+static inline int nx_sfr_mail_clear_if_same(volatile unsigned *p,unsigned generation) {
+    return __sync_bool_compare_and_swap(p,generation,0);
+}
 #endif
 struct nx_sfr_runtime {
     volatile unsigned inflight, initialized, backend_active, captures, control_pause;

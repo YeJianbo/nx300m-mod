@@ -553,6 +553,7 @@ static int panel_liveview_ready_before_show(void) {
     struct custom_key_context context;long long started=now_ms(),deadline=started+4000;
     int opened=custom_key_context_open(&context),sent=0,last_status=INT_MIN;
     uint32_t start_state=0,last_page=0,last_native=0;unsigned last_videosrc=0,last_udd=0;
+    unsigned wait_attempt=0;
     if(!opened){
         fprintf(stderr,"PANEL_LIVEVIEW context=unavailable stage=%d errno=%d address=%08x\n",
             context.failure,context.error,context.failed_address);
@@ -583,7 +584,9 @@ static int panel_liveview_ready_before_show(void) {
                 interrupted?"interrupted":"deadline");
             custom_key_context_close(&context);return 0;
         }
-        struct timespec pause={0,50000000};nanosleep(&pause,NULL);
+        struct timespec pause={0,(long)(wait_attempt<10?2:wait_attempt<20?5:20)*1000000};
+        while(nanosleep(&pause,&pause)&&errno==EINTR) {}
+        wait_attempt++;
     }
 }
 static void panel_check_visibility(void) {
@@ -712,6 +715,59 @@ static int load_menu(const char *source) {
     fprintf(stderr, "MENU file=%s items=%d\n", menu_path, item_count);
     resize_panel(); return 1;
 }
+static int blend_name_valid(const char *name) {
+    if (strlen(name) != 25 || strncmp(name, "nx-blend-", 9)) return 0;
+    for (int i=9;i<25;i++) if (!((name[i]>='0'&&name[i]<='9')||(name[i]>='a'&&name[i]<='f'))) return 0;
+    return 1;
+}
+static int blend_name_compare(const void *a,const void *b) {
+    return strcmp((const char *)a,(const char *)b);
+}
+static void blend_label(const char *key,char *label,size_t size) {
+    char path[NXUI_PATH],line[256],a[64]="",b[64]="";unsigned percent=50;
+    snprintf(path,sizeof path,"%s/looks/%.25s/blend.txt",root,key);
+    FILE *in=fopen(path,"r");
+    if (in) {
+        while (fgets(line,sizeof line,in)) {
+            line[strcspn(line,"\r\n")]=0;
+            if (!strncmp(line,"a=",2)) snprintf(a,sizeof a,"%.63s",line+2);
+            else if (!strncmp(line,"b=",2)) snprintf(b,sizeof b,"%.63s",line+2);
+            else if (!strncmp(line,"percent_b=",10)) {
+                char *end;unsigned long value=strtoul(line+10,&end,10);
+                if (end!=line+10&&!*end&&value<=100) percent=(unsigned)value;
+            }
+        }
+        fclose(in);
+    }
+    if (*a&&*b) snprintf(label,size,"混合 %.63s + %.63s %u%%",a,b,percent);
+    else snprintf(label,size,"混合 %.25s",key);
+    label[size-1]=0;
+}
+/* Blend outputs have generated directories rather than looks.txt rows. Append
+ * them after the deployed catalogue so a restored blend selection still maps
+ * to a visible panel entry. */
+static void load_blend_choices(void) {
+    char directory[NXUI_PATH],names[NXUI_MAX_RECIPES][32];int found=0;
+    if (snprintf(directory,sizeof directory,"%s/looks",root)>=(int)sizeof directory) return;
+    DIR *dir=opendir(directory);if (!dir) return;
+    struct dirent *entry;
+    while ((entry=readdir(dir))&&found<NXUI_MAX_RECIPES)
+        if (blend_name_valid(entry->d_name)) strcpy(names[found++],entry->d_name);
+    closedir(dir);
+    qsort(names,found,sizeof names[0],blend_name_compare);
+    for (int i=0;i<found&&count<NXUI_MAX_RECIPES;i++) {
+        int duplicate=0;
+        for (int k=0;k<count;k++) if (!strcmp(recipes[k].key,names[i])) {duplicate=1;break;}
+        if (duplicate) continue;
+        char table[NXUI_PATH];struct stat64 state;
+        if (snprintf(table,sizeof table,"%s/looks/%.25s/table.d4lut",root,names[i])>=(int)sizeof table||
+            __lxstat64(3,table,&state)||!S_ISREG(state.st_mode)||S_ISLNK(state.st_mode)) continue;
+        struct nx_recipe *recipe=&recipes[count++];
+        memset(recipe,0,sizeof *recipe);
+        snprintf(recipe->key,sizeof recipe->key,"%.25s",names[i]);
+        blend_label(names[i],recipe->label,sizeof recipe->label);
+    }
+}
 /* This only reads the catalogue and choice. Loading the adapter, restoring a
  * saved look and synchronizing preview belong to explicit control events. */
 static int load_lut_choices(const char *path) {
@@ -719,7 +775,9 @@ static int load_lut_choices(const char *path) {
     if (n < 0) return 0;
     memset(recipes, 0, sizeof *recipes);
     strcpy(recipes[0].key, "__off"); strcpy(recipes[0].label, "关");
-    count = n+1; selected = lut_draft = lut_edit = lut_category_focus = 0; lut_strength = 100;lut_toolbar_focus=-1;
+    count = n+1;
+    load_blend_choices();
+    selected = lut_draft = lut_edit = lut_category_focus = 0; lut_strength = 100;lut_toolbar_focus=-1;
     lut_preview_shown=-1;lut_preview_due=lut_preview_until=0;
     memset(&lut_tune,0,sizeof lut_tune);
     nx_queue_init(&queue);

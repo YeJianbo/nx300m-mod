@@ -6,12 +6,13 @@ PREFIX = 'nx300m-mod/'
 MARKERS = ('IPCS_OPEN_DIAGNOSTIC', 'IPCS_SESSION_PREVIEW')
 # Match the ABI7 Session build and its checked production wrapper, not ABI4.
 BACKEND_FILES = {
-    'ipcs-diagnostic/lib/smartfilter_ram.bin': '61e8fc1f8d8d9a25bdccb1e42e3a3d5297c1ee6c43be84e7c692eee64458254d',
-    'ipcs-diagnostic/bin/smartfilter_loader.arm': '6cce90e62c596d11ca3a2e0c532bd7f7bcb4045dbfec4d4dda136fac45fe57a9',
-    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': '19c9b2d8150baa29f4d2b287331b0450ff5d429364d5f2e2a973eb9fecb4e632',
-    'smartfilter-preview.sh': '6fc627df3ef2bd8579db9163c825ddfd9cb873f54914eb7914742447e37f9e2c',
+    'ipcs-diagnostic/lib/smartfilter_ram.bin': '10b2a8d89760f6c82a603c8e432cff90718a46a1410755e5c37dce1a25fabcd7',
+    'ipcs-diagnostic/bin/smartfilter_loader.arm': '9050d7ea6878d819e1ec0212b2843c83c879503cce84f8d3fc74f45b01e3c2a6',
+    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': '4da834fb892d8ee0f94f60ddffda6fa45c33905e992d88e8275a4d683e28ec8d',
+    'smartfilter-preview.sh': '2c9336dbbf560ddba838e8c4fbb05dc2b374e808147558e2ddb27e7a5c9c36a1',
 }
 BACKEND_PROFILES = {
+    'v0.1.0-preview.15': BACKEND_FILES,
     'v0.1.0-preview.14': {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': '87646888b5a93657bed7f4d7a53195f2ad5b2b4e6687aacf07889baea3f1bd4d',
         'ipcs-diagnostic/bin/smartfilter_loader.arm': '1d4b5f28b8593bf0e39467f95f6c0643d11f7bd14870c25fb61e0a79e6c95fd3',
@@ -48,7 +49,14 @@ BACKEND_PROFILES = {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': '5f669d9325b9d79f8ec2dba1459cda2376119051f6ea72d705098c37afbba991',
         'ipcs-diagnostic/bin/smartfilter_loader.arm': '409ed3970c5bc5c69b6eaff939849ac6cb774393c469953c41824fa03d0c7287',
     },
-    'abi7-live-preview': BACKEND_FILES,
+    # Earlier ABI7 live-preview profile; keep it distinct from preview.15 so
+    # resolve_backend_profile does not see two identical matches.
+    'abi7-live-preview': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': '61e8fc1f8d8d9a25bdccb1e42e3a3d5297c1ee6c43be84e7c692eee64458254d',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '6cce90e62c596d11ca3a2e0c532bd7f7bcb4045dbfec4d4dda136fac45fe57a9',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': '19c9b2d8150baa29f4d2b287331b0450ff5d429364d5f2e2a973eb9fecb4e632',
+        'smartfilter-preview.sh': '6fc627df3ef2bd8579db9163c825ddfd9cb873f54914eb7914742447e37f9e2c',
+    },
     'v0.1.0-preview.5': {
         **BACKEND_FILES,
         'smartfilter-preview.sh': '22848bb1f34c48d14111facaf0812049879c355491f0e8129dfdd7beb2042bf8',
@@ -63,6 +71,7 @@ BACKEND_PROFILES = {
     },
 }
 BACKEND_BUILDS = {name: 3392396409 for name in BACKEND_PROFILES}
+BACKEND_BUILDS['v0.1.0-preview.15'] = 3340460261
 BACKEND_BUILDS['v0.1.0-preview.14'] = 3764882799
 BACKEND_BUILDS['v0.1.0-preview.13'] = 3764882799
 BACKEND_BUILDS['v0.1.0-preview.12'] = 578882475

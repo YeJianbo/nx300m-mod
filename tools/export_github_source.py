@@ -24,6 +24,15 @@ SKIP_NAMES = {'local.properties', 'keystore.properties', 'project.local.json',
 SKIP_TOOLS = {'inspect_codex_sessions.py', 'parse_transcript.py',
               'filter_prompts.py', 'search_iso_keywords.py',
               'inspect_lr_favorites.py', 'render_botanical_garden_rain.py'}
+PROCESS_DOC_PREFIXES = (
+    'ACCEPTANCE_', 'AGENT_HANDOFF_', 'AGENT_WORKLOG_', 'BOOT_CALLER_ANALYSIS_',
+    'CARD_DEPLOY_', 'DEPLOY_READY_', 'DEVICE_FEEDBACK_', 'DEVICE_STATUS_',
+    'FINAL_SIMULATOR_OPTIMIZATION_CLOSURE_', 'FIXES_', 'IDLE_TASK_', 'ISSUES_',
+    'LUT_OFF_INVESTIGATION_', 'NIGHT_', 'NXCONNECT_CONNECTION_STATUS_',
+    'OPTIMIZATION_ROADMAP_', 'OVERNIGHT_', 'PI_TASK_', 'PI_WORKLOG_',
+    'REVIEW_RESPONSE_', 'SETTINGS_DEPLOYMENT_',
+    'SIMULATOR_OPTIMIZATION_TASK_', 'TASK_', 'ZCODE_TASK_', 'ZCODE_WORKLOG_',
+)
 TEXT_EXTS = {'.py', '.c', '.h', '.inc', '.cc', '.cpp', '.cxx', '.hpp', '.cmake', '.ld', '.sh', '.ps1', '.md', '.txt', '.json',
              '.xml', '.kt', '.java', '.kts', '.properties', '.toml', '.lock',
              '.yaml', '.yml', '.html', '.css', '.js', '.ts', '.proto', '.in',
@@ -60,6 +69,11 @@ def allowed(p: Path) -> bool:
         return True
     if rel.parts[0] == 'tools' and (p.suffix not in {'.py', '.c', '.sh', '.ps1'} or p.name in SKIP_TOOLS):
         return False
+    if rel.parts[:2] == ('docs', 'releases'):
+        return False
+    if len(rel.parts) == 2 and rel.parts[0] == 'docs':
+        if p.name.startswith(PROCESS_DOC_PREFIXES):
+            return False
     if rel.as_posix() in {'docs/DELIVERY.md', 'docs/NX300_UPSTREAM_LUT_REVIEW.md',
                           'mod/nxconnect/tools/publish.ps1'}:
         return False

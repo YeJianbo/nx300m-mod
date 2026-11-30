@@ -96,8 +96,30 @@ flock -n 8 || fail 'a native panel is already open'
 if [ -z "${NXUI_LOCK_TAG:-}" ]; then
     exec 9>"$ram_tmp/nx300m-panel-launch-flash.lock"
     if flock -n 9; then
-        find "$ram_tmp" -maxdepth 1 -type d -name 'nx300m-lut-panel.*' -mmin +10 \
-            -exec rm -rf '{}' \; 2>/dev/null || :
+        sweep_stamp=$ram_tmp/nx300m-panel-sweep.stamp
+        sweep_due=1
+        if [ -f "$sweep_stamp" ] && [ ! -L "$sweep_stamp" ]; then
+            sweep_last=
+            IFS= read -r sweep_last < "$sweep_stamp" || :
+            case $sweep_last in
+                ''|*[!0-9]*) sweep_last=0 ;;
+            esac
+            IFS=' ' read -r sweep_uptime _ < /proc/uptime || sweep_uptime=0
+            sweep_now=${sweep_uptime%.*}
+            case $sweep_now in
+                ''|*[!0-9]*) sweep_now=0 ;;
+            esac
+            if [ "$sweep_now" -ge "$sweep_last" ] &&
+               [ $((sweep_now-sweep_last)) -lt 600 ]; then
+                sweep_due=0
+            fi
+        fi
+        if [ "$sweep_due" = 1 ]; then
+            find "$ram_tmp" -maxdepth 1 -type d -name 'nx300m-lut-panel.*' -mmin +10 \
+                -exec rm -rf '{}' \; 2>/dev/null || :
+            IFS=' ' read -r sweep_uptime _ < /proc/uptime || sweep_uptime=0
+            printf '%s\n' "${sweep_uptime%.*}" > "$sweep_stamp" 2>/dev/null || :
+        fi
         flock -u 9 2>/dev/null || :
     else
         journal "panel sweep skipped: cycle-flash launcher alive"

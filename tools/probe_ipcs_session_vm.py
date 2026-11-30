@@ -582,6 +582,7 @@ def prepare():
     from build_smartfilter_preview import build
     import io
     from elftools.elf.elffile import ELFFile
+    OUT.mkdir(parents=True,exist_ok=True)
     report=build(session=True)
     boundary.prepare(initramfs=False)
     fixture=OUT/'smartfilter_fixture.arm'

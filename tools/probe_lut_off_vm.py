@@ -157,7 +157,8 @@ def run():
         print(call('start'), flush=True)
         deadline = time.monotonic()+120
         while time.monotonic() < deadline:
-            if 'PRIVATE_VM_READY' in (OUT/'serial.log').read_text(errors='replace'):
+            boot = (OUT/'serial.log').read_text(errors='replace')
+            if 'PRIVATE_VM_READY' in boot or 'MFW_PRIVATE_VM_SHELL_READY' in boot:
                 break
             time.sleep(.5)
         else:

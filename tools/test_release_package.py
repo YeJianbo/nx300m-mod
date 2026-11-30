@@ -21,6 +21,7 @@ UPGRADE_BASELINES = (
     ('preview.11', ROOT/'outputs/releases/v0.1.0-preview.11/NX300M-MOD-SD-v0.1.0-preview.11.zip'),
     ('preview.12', ROOT/'outputs/releases/v0.1.0-preview.12/NX300M-MOD-SD-v0.1.0-preview.12.zip'),
     ('preview.13', ROOT/'outputs/releases/v0.1.0-preview.13/NX300M-MOD-SD-v0.1.0-preview.13.zip'),
+    ('preview.14', ROOT/'outputs/releases/v0.1.0-preview.14/NX300M-MOD-SD-v0.1.0-preview.14.zip'),
 )
 
 

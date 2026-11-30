@@ -62,7 +62,11 @@ static volatile sig_atomic_t sig42_hits = 0;
 static volatile sig_atomic_t sig42_bad = 0;
 static volatile int main_tid = 0;
 static volatile int worker_tid = 0;
+#ifdef SIGWAIT_CONSUMER
+static sigset_t wait_set;
+#endif
 
+#ifndef SIGWAIT_CONSUMER
 static void on_sig42(int sig, siginfo_t *si, void *uctx) {
     (void)uctx;
     if (sig != SIGRTMIN + 10 || !si || si->si_signo != SIGRTMIN + 10) {
@@ -82,10 +86,14 @@ static void on_sig42(int sig, siginfo_t *si, void *uctx) {
 #endif
     sig42_hits++;
 }
+#endif
 
 #ifndef SINGLE_THREAD
 static void *clean_worker(void *unused) {
     (void)unused;
+#ifdef SIGWAIT_CONSUMER
+    pthread_sigmask(SIG_BLOCK, &wait_set, NULL);
+#endif
     worker_tid = (int)syscall(224);
     while (running) {
         usleep(20000);
@@ -133,12 +141,34 @@ static void eval_lut(void *node, unsigned *params, unsigned char *registers,
 int main(int argc, char **argv) {
     const char *ready_path = argc > 1 ? argv[1] : "/arm-vm/mfw-results/sig-ready";
     main_tid = (int)syscall(224);
+#ifdef SIGWAIT_CONSUMER
+    /* No user sigaction: SIGRTMIN+10 stays blocked in every thread and is
+     * consumed only through sigtimedwait. This is the zui6 camera shape where
+     * replaying a ptrace stop signal with SIG_DFL would kill the process. */
+    sigemptyset(&wait_set);
+    sigaddset(&wait_set, SIGRTMIN + 10);
+    if (pthread_sigmask(SIG_BLOCK, &wait_set, NULL)) return 21;
+    timer_t wait_timer = 0;
+    struct sigevent wait_sev;
+    memset(&wait_sev, 0, sizeof wait_sev);
+    wait_sev.sigev_notify = 0;
+    wait_sev.sigev_signo = SIGRTMIN + 10;
+    wait_sev.sigev_value.sival_int = 0x5a5a;
+    if (syscall(257 /* __NR_timer_create */, CLOCK_MONOTONIC, &wait_sev, &wait_timer) < 0) return 22;
+    struct itimerspec wait_its;
+    wait_its.it_interval.tv_sec = 0;
+    wait_its.it_interval.tv_nsec = 200000;
+    wait_its.it_value.tv_sec = 0;
+    wait_its.it_value.tv_nsec = 200000;
+    if (syscall(258 /* __NR_timer_settime */, (long)wait_timer, 0, &wait_its, NULL) < 0) return 23;
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_sig42;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGRTMIN + 10, &sa, NULL) < 0) return 21;
+#endif
 
     unsigned char *registers = calloc(1, 0xb000);
     unsigned node[9] = {0}, params[39] = {0};
@@ -178,6 +208,10 @@ int main(int argc, char **argv) {
     if (pthread_create(&w_th, NULL, clean_worker, NULL)) return 24;
     if (pthread_create(&b_th, NULL, bombardier, NULL)) return 25;
     while (sig42_hits < 5 || !worker_tid) {
+#ifdef SIGWAIT_CONSUMER
+        struct timespec wait_now = {0, 0};
+        if (sigtimedwait(&wait_set, NULL, &wait_now) == SIGRTMIN + 10) sig42_hits++;
+#endif
         struct timeval tv = {0, 2000};
         syscall(142 /* __NR__newselect */, 0, NULL, NULL, NULL, &tv);
     }
@@ -190,6 +224,10 @@ int main(int argc, char **argv) {
 
     unsigned last_seq = 0;
     while (running) {
+#ifdef SIGWAIT_CONSUMER
+        struct timespec wait_now = {0, 0};
+        if (sigtimedwait(&wait_set, NULL, &wait_now) == SIGRTMIN + 10) sig42_hits++;
+#endif
         struct timeval tv = {0, 20000};
         select(0, NULL, NULL, NULL, &tv);
         FILE *req = fopen("/var/run/sig-eval-req", "r");
@@ -290,6 +328,59 @@ int main(void) {
 }
 '''
 
+# Deterministic test of the detach policy itself. The 100-cycle fixture proves
+# survival; this proves the helper's exact classification, including the
+# distinction between a caught and an uncaught real-time/timer signal.
+GUARD_SELF_C = r'''
+#define _GNU_SOURCE
+#define _LARGEFILE64_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <elf.h>
+#include <errno.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <time.h>
+extern int __fxstat64(int, int, struct stat64 *);
+#include "live_loader_core.h"
+
+
+static int expect(const char *name, int got, int want) {
+    if (got == want) return 0;
+    fprintf(stderr, "guard_self FAIL %s got=%d want=%d\n", name, got, want);
+    return 1;
+}
+
+int main(void) {
+    before[0].tid = 100;
+    before[0].sigcgt = (1ULL << (SIGRTMIN + 10 - 1)) | (1ULL << (SIGALRM - 1));
+    before[1].tid = 101;
+    before[1].sigcgt = 0;
+    nstops = 2;
+    int fails = 0;
+    fails += expect("uncaught_rt", drop_uncaught_timer_signal(101, SIGRTMIN + 10), 1);
+    fails += expect("caught_rt", drop_uncaught_timer_signal(100, SIGRTMIN + 10), 0);
+    fails += expect("uncaught_alrm", drop_uncaught_timer_signal(101, SIGALRM), 1);
+    fails += expect("caught_alrm", drop_uncaught_timer_signal(100, SIGALRM), 0);
+    fails += expect("uncaught_prof", drop_uncaught_timer_signal(101, SIGPROF), 1);
+    fails += expect("uncaught_usr1", drop_uncaught_timer_signal(101, SIGUSR1), 0);
+    fails += expect("uncaught_trap", drop_uncaught_timer_signal(101, SIGTRAP), 0);
+    fails += expect("zero", drop_uncaught_timer_signal(101, 0), 0);
+    fails += expect("too_high", drop_uncaught_timer_signal(101, 65), 0);
+    if (!fails) puts("guard_self OK");
+    return fails ? 1 : 0;
+}
+'''
+
+
 PROBE = r'''#!/bin/sh
 set -eux
 ulimit -c 0
@@ -299,6 +390,10 @@ ROOT=/mnt/mmc/nx300m-mod
 export LD_LIBRARY_PATH=/mnt/mmc/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
 eval_req=0
+# Deterministic classification check of the detach policy compiled from the
+# same live_loader_core.h the loaders use. The 100-cycle case below proves the
+# process survives; this proves which signals may be forwarded.
+/mnt/mmc/bin/guard_self.arm > "$OUT/guard-self.txt" 2>&1 || { cat "$OUT/guard-self.txt"; exit 1; }
 eval_lut() {
     bin=$1
     eval_req=$((eval_req+1))
@@ -410,6 +505,43 @@ printf '2 0\n' > /tmp/smartfilter-ram.request.tmp
 mv /tmp/smartfilter-ram.request.tmp /tmp/smartfilter-ram.request
 wait "$sh_pid"
 
+# === Case 4: no-handler SIGRTMIN+10 consumer via sigtimedwait; 100 attach/detach ===
+mkdir -p /tmp/wait-bin
+cp /mnt/mmc/bin/lut_sig_wait.arm /tmp/wait-bin/lut_live_fixture.arm
+chmod 755 /tmp/wait-bin/lut_live_fixture.arm
+rm -f "$OUT/wait-ready.txt" "$OUT/wait-apply.log" /var/run/sig-eval-req /var/run/sig-eval-rsp
+/tmp/wait-bin/lut_live_fixture.arm "$OUT/wait-ready.txt" > "$OUT/wait-fixture.stdout" 2> "$OUT/wait-fixture.stderr" &
+wait_pid=$!
+t=0
+while [ ! -s "$OUT/wait-ready.txt" ]; do
+    t=$((t+1)); [ "$t" -lt 100 ] || { echo WAIT_FIXTURE_TIMEOUT; exit 1; }
+    /rescue/busybox usleep 50000
+done
+read wait_ready_pid wait_main_tid wait_worker_tid wait_hits0 < "$OUT/wait-ready.txt"
+[ "$wait_ready_pid" = "$wait_pid" ]
+[ "$wait_worker_tid" != 0 ]
+cat /proc/$wait_pid/status > "$OUT/wait-before.status"
+ls /proc/$wait_pid/task > "$OUT/wait-tasks.txt"
+cat /proc/$wait_pid/task/$wait_pid/stat > "$OUT/wait-main.stat"
+select_look
+cycle=0
+while [ "$cycle" -lt 100 ]; do
+    rc=0
+    "$LOADER" apply --pid "$wait_pid" --blob /mnt/mmc/lut_ram_blob.bin --root "$ROOT" --fixture \
+        >> "$OUT/wait-apply.log" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || { echo "WAIT_APPLY_FAILED cycle=$cycle rc=$rc"; exit 1; }
+    if ! kill -0 "$wait_pid" 2>/dev/null; then
+        echo "WAIT_TARGET_DIED cycle=$cycle"
+        exit 1
+    fi
+    cycle=$((cycle+1))
+done
+cat /proc/$wait_pid/status > "$OUT/wait-after.status"
+"$LOADER" restore --pid "$wait_pid" --fixture > "$OUT/wait-restore.json" 2> "$OUT/wait-restore.stderr"
+cat /proc/$wait_pid/status > "$OUT/wait-restored.status"
+stop_lut
+wait "$wait_pid"
+
 echo LOADER_SIGNAL_RESILIENCE_ARM_PASSED
 '''
 
@@ -427,6 +559,10 @@ def compile_c_variants():
     mt_src.write_text(LUT_SIG_C, encoding='utf-8', newline='\n')
     st_src = OUT / 'lut_sig_st.c'
     st_src.write_text('#define SINGLE_THREAD 1\n' + LUT_SIG_C, encoding='utf-8', newline='\n')
+    wait_src = OUT / 'lut_sig_wait.c'
+    wait_src.write_text('#define SIGWAIT_CONSUMER 1\n' + LUT_SIG_C, encoding='utf-8', newline='\n')
+    guard_src = OUT / 'guard_self.c'
+    guard_src.write_text(GUARD_SELF_C, encoding='utf-8', newline='\n')
     sf_src = OUT / 'smartfilter_sig_mt.c'
     ram_fix = (PROJECT / 'runtime/smartfilter_ram_fixture.c').read_text(encoding='utf-8')
     ram_fix = ram_fix.replace('#define _GNU_SOURCE\n', '', 1)
@@ -437,6 +573,8 @@ def compile_c_variants():
 
     mt_bin = OUT / 'lut_sig_mt.arm'
     st_bin = OUT / 'lut_sig_st.arm'
+    wait_bin = OUT / 'lut_sig_wait.arm'
+    guard_bin = OUT / 'guard_self.arm'
     sf_bin = OUT / 'smartfilter_sig_mt.arm'
     crt0 = arm_vm.wsl_path(PROJECT / 'work/reference/metol/test_server/filmlab/src/crt0_arm.S')
     script = f'''set -eu
@@ -462,6 +600,24 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
  "$rf/usr/lib/libudd.so.3.1" "$rf/lib/libc-2.13.so" "$rf/lib/libdl.so.2" -lgcc \
  -o {shlex.quote(arm_vm.wsl_path(st_bin))}
 "$tc/bin/arm-linux-gnueabi-gcc" -B"$tc/lib/gcc-cross/arm-linux-gnueabi/14/" \
+ -std=gnu99 -O1 -Wall -Wextra -Werror -D_TIME_BITS=32 -D_FILE_OFFSET_BITS=64 \
+ -march=armv7-a -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
+ -nostdlib -nostartfiles -Wl,-e,_start -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
+ -Wl,--allow-shlib-undefined -Wl,-rpath-link,"$rf/usr/lib" -Wl,-rpath-link,"$rf/lib" -L"$rf/usr/lib" \
+ {shlex.quote(arm_vm.wsl_path(wait_src))} {crt0} \
+ -Wl,--no-as-needed -Wl,-l:libiq-fw-slpcam.so -Wl,-l:libdiosal.so -Wl,-l:libproduction-mode.so \
+ "$rf/usr/lib/libudd.so.3.1" "$rf/lib/libpthread.so.0" "$rf/lib/libc-2.13.so" "$rf/lib/libdl.so.2" -lgcc \
+ -o {shlex.quote(arm_vm.wsl_path(wait_bin))}
+"$tc/bin/arm-linux-gnueabi-gcc" -B"$tc/lib/gcc-cross/arm-linux-gnueabi/14/" \
+ -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable \
+ -Wno-unused-but-set-variable -D_TIME_BITS=32 -D_FILE_OFFSET_BITS=64 \
+ -march=armv7-a -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
+ -nostdlib -nostartfiles -Wl,-e,_start -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
+ -Wl,--allow-shlib-undefined -Wl,-rpath-link,"$rf/usr/lib" -Wl,-rpath-link,"$rf/lib" \
+ -I{shlex.quote(arm_vm.wsl_path(PROJECT / 'runtime'))} \
+ {shlex.quote(arm_vm.wsl_path(guard_src))} {crt0} \
+ "$rf/lib/libc-2.13.so" -lgcc -o {shlex.quote(arm_vm.wsl_path(guard_bin))}
+"$tc/bin/arm-linux-gnueabi-gcc" -B"$tc/lib/gcc-cross/arm-linux-gnueabi/14/" \
  -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-const-variable \
  -D_TIME_BITS=32 -D_FILE_OFFSET_BITS=64 -march=armv7-a -mfloat-abi=soft \
  -fno-pic -no-pie -fno-stack-protector -nostdlib -nostartfiles -Wl,-e,_start \
@@ -478,7 +634,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
     (OUT / 'fixture-build.stderr.log').write_bytes(res.stderr)
     if res.returncode:
         raise RuntimeError(f'Signal resilience fixture build exit {res.returncode}: {res.stderr.decode(errors="replace")}')
-    return mt_bin, st_bin, sf_bin
+    return mt_bin, st_bin, wait_bin, guard_bin, sf_bin
 
 
 def prepare():
@@ -486,10 +642,12 @@ def prepare():
         raise ValueError('Cached full-stock ARM initramfs is required')
     if not (SF_VM_SRC / 'lib/libmisc.so').is_file():
         raise ValueError('Run probe_smartfilter_ram_vm.py first to populate libmisc.so / libnx-smartfilter-lut.so')
-    mt_bin, st_bin, sf_bin = compile_c_variants()
+    mt_bin, st_bin, wait_bin, guard_bin, sf_bin = compile_c_variants()
     inputs = {
         'bin/lut_sig_mt.arm': mt_bin,
         'bin/lut_sig_st.arm': st_bin,
+        'bin/lut_sig_wait.arm': wait_bin,
+        'bin/guard_self.arm': guard_bin,
         'bin/smartfilter_fixture.arm': sf_bin,
         'bin/lut_live_loader.arm': LUT_BUILD / 'lut_live_loader.arm',
         'lut_ram_blob.bin': LUT_BUILD / 'lut_ram_blob.bin',
@@ -592,6 +750,26 @@ def verify(guest):
     assert 'Invalid RAM blob/header' in (sh_out + sh_err)
     assert 'skipping compat restore-known' in sh_journal
 
+    # Case 4: no-handler sigtimedwait consumer must survive 100 attach/detach.
+    # The target blocks SIGRTMIN+10 and consumes it through sigtimedwait, so a
+    # blocked signal is never dequeued into a ptrace stop in this shape; the
+    # deterministic guard_self check above covers the detach classification.
+    guard_out = (guest / 'guard-self.txt').read_text(errors='replace')
+    assert 'guard_self OK' in guard_out, f'Detach guard self-test failed:\n{guard_out}'
+    wait_ready = list(map(int, (guest / 'wait-ready.txt').read_text().split()))
+    assert len(wait_ready) == 4 and wait_ready[0] == wait_ready[1]
+    assert wait_ready[2] != 0 and wait_ready[3] > 0
+    wait_log = (guest / 'wait-apply.log').read_text(errors='replace')
+    assert 'WAIT_TARGET_DIED' not in wait_log
+    applies = re.findall(r'\{"command":"apply".*?"mapping_reused":(true|false),'
+                         r'"already_installed":(true|false).*?\}', wait_log)
+    assert len(applies) == 100, f'Expected 100 successful apply records, got {len(applies)}'
+    assert applies[0] == ('false', 'false'), 'First apply must install the blob mapping'
+    assert all(reused == 'true' and installed == 'true' for reused, installed in applies[1:])
+    assert re.search(r'^TracerPid:\s+0$', (guest / 'wait-after.status').read_text(), re.M)
+    assert re.search(r'^TracerPid:\s+0$', (guest / 'wait-restored.status').read_text(), re.M)
+    drops = len(re.findall(r'Dropped uncaught signal replay: tid=\d+ sig=44 ', wait_log))
+
     return {
         'passed': True,
         'native_arm_kernel': True,
@@ -608,6 +786,12 @@ def verify(guest):
             'pid': int(m_st[1]), 'selected_tid': int(m_st[2]), 'threads': int(m_st[3]),
             'deferred_events': [{'nr': int(a), 'count': int(b), 'tid': int(c)} for a, b, c in deferred_matches],
             'sig42_hits_after': st_sigs[2][1], 'sig42_bad': 0,
+        },
+        'no_handler_sigwait_100_cycles': {
+            'pid': wait_ready[0], 'worker_tid': wait_ready[2],
+            'cycles': len(applies), 'drops': drops,
+            'target_alive': True, 'tracer_detached': True,
+            'guard_self': True,
         },
         'lut_load_rc3_skip_compat': True,
     }

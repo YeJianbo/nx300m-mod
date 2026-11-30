@@ -979,6 +979,20 @@ int main(void) {
                        cfg->look_id,cfg->strength,cfg->enabled);
                 REQUIRE(!fflush(stdout));
             }
+            else if(command==165) {
+                /* Compile-time/runtime check of the exact CAS clear shared
+                 * with the resident mailbox consumer: a stale consumer must
+                 * not erase a newer generation, while the matching one clears. */
+                volatile unsigned cas_seq=0x1111;
+                int same=nx_sfr_mail_clear_if_same(&cas_seq,0x1111)&&!cas_seq;
+                cas_seq=0x2222;
+                int preserved=!nx_sfr_mail_clear_if_same(&cas_seq,0x1111)&&cas_seq==0x2222;
+                int newer=nx_sfr_mail_clear_if_same(&cas_seq,0x2222)&&!cas_seq;
+                result=(same&&preserved&&newer)?0:1;
+                printf("{\"type\":\"mailbox_cas\",\"same\":%d,\"newer_preserved\":%d,\"newer_cleared\":%d}\n",
+                       same,preserved,newer);
+                REQUIRE(!fflush(stdout));
+            }
             else if(command==154) {
                 /* One real frame boundary: IPCM frame callback first (the
                  * hot-swap mailbox consumption point), then the preview frame

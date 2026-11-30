@@ -17,6 +17,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -58,8 +59,17 @@ static void close_inherited_fds(void) {
     closedir(fds);
 }
 static long long now_ms(void) {
-    struct timespec value; clock_gettime(CLOCK_MONOTONIC, &value);
-    return (long long)value.tv_sec*1000+value.tv_nsec/1000000;
+    struct timespec value;
+    if (!clock_gettime(CLOCK_MONOTONIC,&value)&&value.tv_sec>=0&&value.tv_nsec>=0&&
+        value.tv_nsec<1000000000L) return (long long)value.tv_sec*1000+value.tv_nsec/1000000;
+    struct timeval tv;
+    if (!gettimeofday(&tv,NULL)&&tv.tv_sec>=0) {
+        static long long last;
+        long long now=(long long)tv.tv_sec*1000+tv.tv_usec/1000;
+        if(now<last)now=last;
+        last=now;return now;
+    }
+    return 0;
 }
 static int publish_ready(void) {
     const char *path=getenv("NX_REMOTE_READY_FILE");
@@ -191,6 +201,7 @@ static uint32_t frame_hashes[BLOCKS];
 static long long frame_time;
 static int frame_ready;
 #include "screen.h"
+#include "nv12_jpeg.h"
 static int capture(void) {
     int width=DisplayWidth(display,DefaultScreen(display)), height=DisplayHeight(display,DefaultScreen(display));
     if (!((width==480 && height==800) || (width==800 && height==480))) return 0;
@@ -225,6 +236,145 @@ static void osd_reply(struct mg_connection *c,const uint32_t previous[BLOCKS]) {
     mg_send(c,header,sizeof header);
     for (int i=0;i<BLOCKS;i++) if (previous[i]!=frame_hashes[i]) mg_send(c,&blocks[i],sizeof blocks[i]);
     mg_send(c,&end,sizeof end);
+}
+#define MJPEG_BOUNDARY "nx300mframe"
+#define MJPEG_SEND_LIMIT (512U*1024U)
+struct mjpeg_stream {
+    unsigned char *frame;
+    size_t capacity;
+    unsigned width,height;
+    int downsample;
+    int have_frame;
+    unsigned long long frame_sec;
+    long frame_nsec;
+    unsigned long frames;
+    int reported;
+};
+static int mjpeg_read_all(int fd,void *buffer,size_t bytes) {
+    unsigned char *p=buffer;
+    while (bytes) {
+        ssize_t got=read(fd,p,bytes);
+        if (got<0&&errno==EINTR) continue;
+        if (got<=0) return 0;
+        p+=got;bytes-=(size_t)got;
+    }
+    return 1;
+}
+/* 0 unavailable/no state, 1 new frame, 2 unchanged frame. */
+static int mjpeg_read_nv12(struct mjpeg_stream *stream) {
+    struct lcd_state state;
+    if (lcd_state_read(&state)!=1) {
+        if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG state unavailable\n");
+        return 0;
+    }
+    const struct lcd_window *window=&state.windows[0];
+    if (!window->visible||!window->completed||window->video.format!=0||window->video.bit) {
+        if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG window unavailable visible=%u completed=%u format=%u bit=%u\n",
+                                        window->visible,window->completed,window->video.format,window->video.bit);
+        return 0;
+    }
+    const char *path="/var/run/nx300m-lcd-video-0.yuv";
+    struct stat before;
+    if (stat(path,&before)) {
+        if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG frame stat errno=%d\n",errno);
+        return 0;
+    }
+    if (stream->have_frame&&(unsigned long long)before.st_mtim.tv_sec==stream->frame_sec&&
+        before.st_mtim.tv_nsec==stream->frame_nsec) return 2;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return 0;
+    struct stat after;
+    if (fstat(fd,&after)||!S_ISREG(after.st_mode)) {close(fd);return 0;}
+    struct lcd_video info;
+    if (mjpeg_read_all(fd,&info,sizeof info)!=1) {close(fd);return 0;}
+    if (info.window!=0||info.format!=0||info.bit||!info.width||!info.height||
+        (info.width&1U)||(info.height&1U)||info.width>4096||info.height>4096||
+        info.display_width!=info.width||info.display_height!=info.height||
+        info.width!=window->video.width||info.height!=window->video.height) {
+        if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG header window=%u format=%u bit=%u %ux%u state=%ux%u display=%ux%u\n",
+            info.window,info.format,info.bit,info.width,info.height,
+            window->video.width,window->video.height,info.display_width,info.display_height);
+        close(fd);return 0;
+    }
+    size_t luma=(size_t)info.width*info.height;
+    size_t chroma=(size_t)info.width*(info.height/2);
+    size_t bytes=luma+chroma;
+    if (after.st_size<(off_t)(sizeof info+bytes)) {close(fd);return 0;}
+    if (bytes>stream->capacity) {
+        unsigned char *grown=realloc(stream->frame,bytes);
+        if (!grown) {close(fd);return 0;}
+        stream->frame=grown;stream->capacity=bytes;
+    }
+    if (mjpeg_read_all(fd,stream->frame,bytes)!=1) {close(fd);return 0;}
+    char extra;
+    if (read(fd,&extra,1)!=0) {close(fd);return 0;}
+    close(fd);
+    stream->width=info.width;stream->height=info.height;
+    stream->frame_sec=(unsigned long long)after.st_mtim.tv_sec;
+    stream->frame_nsec=after.st_mtim.tv_nsec;
+    return 1;
+}
+static void mjpeg_tick(struct mg_connection *c) {
+    struct mjpeg_stream *stream=c->user_data;
+    if (!stream) return;
+    if (c->send_mbuf.len>MJPEG_SEND_LIMIT) return;
+    int read=mjpeg_read_nv12(stream);
+    if (read==2) return;
+    if (read!=1) {
+        if (!stream->reported) {
+            fprintf(stderr,"NX_REMOTE_MJPEG source unavailable\n");
+            stream->reported=1;
+        }
+        return;
+    }
+    unsigned char *jpeg=NULL;unsigned long jpeg_size=0;
+    const char *quality_text=getenv("NX_REMOTE_MJPEG_QUALITY");
+    int quality=quality_text&&*quality_text?atoi(quality_text):70;
+    if (!nv12_jpeg_encode(stream->frame,stream->width,stream->height,quality,
+                          stream->downsample,&jpeg,&jpeg_size)) {
+        if (!stream->reported) {
+            fprintf(stderr,"NX_REMOTE_MJPEG encode failed\n");
+            stream->reported=1;
+        }
+        return;
+    }
+    char header[256];
+    int header_size=snprintf(header,sizeof header,
+        "--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n",
+        MJPEG_BOUNDARY,jpeg_size);
+    if (header_size<=0||header_size>=(int)sizeof header||jpeg_size>(size_t)-1-(size_t)header_size-2) {
+        free(jpeg);return;
+    }
+    size_t total=(size_t)header_size+jpeg_size+2;
+    unsigned char *part=malloc(total);
+    if (!part) {free(jpeg);return;}
+    memcpy(part,header,(size_t)header_size);
+    memcpy(part+header_size,jpeg,jpeg_size);
+    memcpy(part+header_size+jpeg_size,"\r\n",2);
+    mg_send_http_chunk(c,(const char *)part,total);
+    free(part);free(jpeg);
+    stream->have_frame=1;stream->frames++;stream->reported=0;
+}
+static void mjpeg_release(struct mg_connection *c) {
+    struct mjpeg_stream *stream=c->user_data;
+    if (!stream) return;
+    free(stream->frame);free(stream);c->user_data=NULL;
+}
+static void mjpeg_request(struct mg_connection *c,struct http_message *h) {
+    if (mg_vcmp(&h->method,"GET")) {reply(c,405,"{\"error\":\"GET required\"}");return;}
+    if (c->user_data) {reply(c,409,"{\"error\":\"stream already active\"}");return;}
+    struct mjpeg_stream *stream=calloc(1,sizeof *stream);
+    if (!stream) {reply(c,503,"{\"error\":\"stream memory unavailable\"}");return;}
+    char value[8];
+    if (mg_get_http_var(&h->query_string,"downsample",value,sizeof value)>=0)
+        stream->downsample=!strcmp(value,"1")||!strcasecmp(value,"true");
+    c->user_data=stream;
+    c->flags&=~MG_F_USER_1; /* a streaming response must outlive the request */
+    mg_send_head(c,200,-1,
+        "Content-Type: multipart/x-mixed-replace; boundary=" MJPEG_BOUNDARY "\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Accel-Buffering: no\r\n");
+    mg_set_timer(c,mg_time());
 }
 #include "x11_worker.h"
 
@@ -954,7 +1104,14 @@ static void handler(struct mg_connection *c,int event,void *data) {
                 event,(int)c->sock,(unsigned long)c->recv_mbuf.len,(unsigned long)c->send_mbuf.len);
         trace_http_events++;
     }
-    if (event==MG_EV_CLOSE) { ex_closed(c);rp_closed(c);xw_closed(c);upload_closed(c);return; }
+    if (event==MG_EV_CLOSE) { mjpeg_release(c);ex_closed(c);rp_closed(c);xw_closed(c);upload_closed(c);return; }
+    if (event==MG_EV_TIMER) {
+        if (c->user_data) {
+            mjpeg_tick(c);
+            if (!(c->flags&MG_F_CLOSE_IMMEDIATELY)) mg_set_timer(c,mg_time()+0.033);
+        }
+        return;
+    }
     /* Early receive decision from the request header, before any body byte
      * of an oversized or chunked upload is buffered. */
     if (event==MG_EV_RECV) upload_gate(c);
@@ -992,6 +1149,7 @@ static void handler(struct mg_connection *c,int event,void *data) {
         (mg_vcmp(&h->proto,"HTTP/1.1") && !connection_token(connection,"keep-alive"))) c->flags|=MG_F_USER_1;
     char uri[2048];
     if (h->uri.len>=sizeof uri || mg_url_decode(h->uri.p,h->uri.len,uri,sizeof uri,0)<0) { reply(c,400,"{\"error\":\"invalid URI\"}");return; }
+    if (!strcmp(uri,"/liveview.mjpg")) { mjpeg_request(c,h);return; }
     usb_storage_poll(1);media_io_poll(c->mgr);
     if (!strncmp(uri,"/api/v1/media/",14)) { media_io_request(c,h,uri);return; }
     if (!strcmp(uri,"/api/v1/storage/status")) { usb_storage_request(c,h);return; }
@@ -1021,7 +1179,7 @@ static void handler(struct mg_connection *c,int event,void *data) {
         if (nx_discovery.mac[0]) snprintf(mac_json,sizeof mac_json,"\"%s\"",nx_discovery.mac);
         if (nx_discovery.instance[0]) snprintf(instance_json,sizeof instance_json,"\"%s\"",nx_discovery.instance);
         char custom_json[768],menu_json[384];custom_key_status(custom_json,sizeof custom_json);menu_key_status(menu_json,sizeof menu_json);
-        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
+        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
     } else if (!strcmp(uri,"/api/v1/mods/status")) mm_request(c,h,0);
     else if (!strcmp(uri,"/api/v1/panel/entry")) {
         if (mg_vcmp(&h->method,"GET")) reply(c,405,"{\"error\":\"GET required\"}");

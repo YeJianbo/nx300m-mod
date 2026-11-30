@@ -41,6 +41,7 @@ cp /mnt/mmc/smartfilter-probe-collector.sh "$RUNTIME/"
 cp /mnt/mmc/bin/smartfilter_loader.arm "$RUNTIME/ipcs-diagnostic/bin/"
 cp /mnt/mmc/bin/smartfilter_probe_launcher.arm "$RUNTIME/ipcs-diagnostic/bin/"
 cp /mnt/mmc/bin/smartfilter_probe_launcher.arm "$RUNTIME/bin/"
+cp /mnt/mmc/bin/real_lut_engine.arm "$RUNTIME/bin/real_lut_engine.arm"
 cp /mnt/mmc/bin/ram_asset_verify.arm "$RUNTIME/bin/"
 cp /mnt/mmc/bin/lut_engine_switch_fixture.arm "$RUNTIME/bin/lut_engine.arm"
 cp /mnt/mmc/bin/lut_live_loader.arm "$RUNTIME/bin/"
@@ -134,6 +135,90 @@ done
 [ ! -e /var/run/nx300m-preview-backend ]
 [ "$(cat /perf/.state/lut-preview)" = 0 ]
 
+
+# --- Saved blend: restart restores the generated blend table, not source A.
+REAL_ENGINE=$RUNTIME/bin/real_lut_engine.arm
+BLEND=nx-blend-0000000000000050
+mkdir -p /perf/looks/current-other /perf/looks/$BLEND
+cp /perf/looks/current-mono/table.d4lut /perf/looks/current-other/table.d4lut
+cp /perf/looks/current-mono/table.d4lut /perf/looks/$BLEND/table.d4lut
+printf '\001\000' | /rescue/busybox dd of=/perf/looks/$BLEND/table.d4lut bs=1 count=2 conv=notrunc 2>/dev/null
+printf 'algorithm=camera-direct-blend-v1\na=current-mono\nb=current-other\npercent_b=50\n' > /perf/looks/$BLEND/blend.txt
+rm -f /perf/.state/lut-choice.0 /perf/.state/lut-choice.1 /perf/.state/lut-choice
+printf '1 /perf/looks/%s/table.d4lut 100\n' "$BLEND" > /perf/.state/lut-selection
+rm -f /var/run/nx300m-lut-selection /var/run/nx300m-lut-selection-session
+NX300M_MOD_ROOT=/perf NX_LUT_SKIP_PREVIEW_SYNC=1 "$REAL_ENGINE" restore-selection > blend-restore.json 2> blend-restore.stderr
+grep -q "/perf/looks/$BLEND/table.d4lut" /var/run/nx300m-lut-selection
+! grep -q 'current-mono/table.d4lut' /var/run/nx300m-lut-selection
+
+# --- Panel startup sweep: only a due run scans, and only stale runtime dirs.
+unset NX300M_MOD_SOURCE_ROOT NX300M_MOD_SOURCE_ID
+PANEL=/tmp/nx300m-panel-fixture
+PANEL_ROOT=/perf/panel-root
+rm -rf "$PANEL" "$PANEL_ROOT"
+mkdir -p "$PANEL/bin" "$PANEL_ROOT"
+cp /mnt/mmc/lut-panel.sh "$PANEL/lut-panel.sh"
+cat > "$PANEL/bin/nxui.arm" <<'PANEL_STUB'
+#!/bin/sh
+printf '%s\n' "$@" > /perf/panel-stub.args
+exit 0
+PANEL_STUB
+cp "$PANEL/bin/nxui.arm" "$PANEL/bin/lut_engine.arm"
+chmod 755 "$PANEL/lut-panel.sh" "$PANEL/bin/"*
+printf 'current-mono|Mono|0|0|0|0|0|0|0\n' > "$PANEL_ROOT/looks.txt"
+PANEL_ID=$(stat -c '%d:%i' "$PANEL_ROOT")
+mkdir /tmp/nx300m-lut-panel.old1 /tmp/nx300m-lut-panel.fresh
+touch -t 202001010000 /tmp/nx300m-lut-panel.old1
+NX300M_MOD_SOURCE_ROOT="$PANEL_ROOT" NX300M_MOD_SOURCE_ID="$PANEL_ID" /bin/sh "$PANEL/lut-panel.sh" --dry-run > panel-sweep-1.json 2> panel-sweep-1.stderr
+[ ! -e /tmp/nx300m-lut-panel.old1 ]
+[ -d /tmp/nx300m-lut-panel.fresh ]
+mkdir /tmp/nx300m-lut-panel.old2
+touch -t 202001010000 /tmp/nx300m-lut-panel.old2
+NX300M_MOD_SOURCE_ROOT="$PANEL_ROOT" NX300M_MOD_SOURCE_ID="$PANEL_ID" /bin/sh "$PANEL/lut-panel.sh" --dry-run > panel-sweep-2.json 2> panel-sweep-2.stderr
+[ -d /tmp/nx300m-lut-panel.old2 ]
+[ -d /tmp/nx300m-lut-panel.fresh ]
+rm -f /tmp/nx300m-panel-sweep.stamp
+NX300M_MOD_SOURCE_ROOT="$PANEL_ROOT" NX300M_MOD_SOURCE_ID="$PANEL_ID" /bin/sh "$PANEL/lut-panel.sh" --dry-run > panel-sweep-3.json 2> panel-sweep-3.stderr
+ls -ld /tmp/nx300m-lut-panel.* > panel-dirs-after-3.txt 2>&1 || :
+[ ! -e /tmp/nx300m-lut-panel.old2 ]
+[ -d /tmp/nx300m-lut-panel.fresh ]
+printf 'seen\n' > /arm-vm/mfw-results/panel-sweep-passed.txt
+
+# --- Engine sync-preview: verified /tmp RAM launcher is exec'd directly.
+DIRECT=/tmp/nx300m-direct
+mkdir -p "$DIRECT/runtime/bin" "$DIRECT/state" "$DIRECT/root/.state"
+printf '1\n' > "$DIRECT/root/.state/lut-preview"
+cat > "$DIRECT/runtime/bin/smartfilter_probe_launcher.arm" <<'LAUNCHER'
+#!/bin/sh
+printf '%s\n' "$@" > /arm-vm/mfw-results/direct-launcher.args
+exit 0
+LAUNCHER
+cat > "$DIRECT/runtime/bin/ram_asset_verify.arm" <<'VERIFY'
+#!/bin/sh
+exit 0
+VERIFY
+cat > "$DIRECT/runtime/smartfilter-preview.sh" <<'SCRIPT'
+#!/bin/sh
+printf 'shell path used\n' > /arm-vm/mfw-results/direct-script-executed
+exit 99
+SCRIPT
+chmod 755 "$DIRECT/runtime/bin/"* "$DIRECT/runtime/smartfilter-preview.sh"
+printf 'smartfilter\n' > /var/run/nx300m-preview-backend
+DIRECT_ID=$(stat -c '%d:%i' "$DIRECT/root")
+DIRECT_SYNC=0
+NX300M_MFW_RAM_BASE="$DIRECT" NX300M_MOD_ROOT="$DIRECT/runtime" \
+NX300M_MOD_SOURCE_ROOT="$DIRECT/root" NX300M_MOD_SOURCE_ID="$DIRECT_ID" \
+NX_STATE_DIR="$DIRECT/state" NX_SF_PROBE_FIXTURE=1 \
+    "$REAL_ENGINE" sync-preview > direct-sync.json 2> direct-sync.stderr || DIRECT_SYNC=$?
+[ "$DIRECT_SYNC" = 0 ]
+[ -f /arm-vm/mfw-results/direct-launcher.args ]
+[ ! -e /arm-vm/mfw-results/direct-script-executed ]
+grep -q '^--sync$' /arm-vm/mfw-results/direct-launcher.args
+grep -q "^$DIRECT/runtime$" /arm-vm/mfw-results/direct-launcher.args
+grep -q '^/tmp/nx300m-sf-job.sync$' /arm-vm/mfw-results/direct-launcher.args
+grep -q "^$DIRECT/root$" /arm-vm/mfw-results/direct-launcher.args
+grep -q "^$DIRECT_ID$" /arm-vm/mfw-results/direct-launcher.args
+grep -q "^$DIRECT/state$" /arm-vm/mfw-results/direct-launcher.args
 echo LUT_LIFECYCLE_ARM_PASSED
 '''
 
@@ -173,6 +258,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
     updates = {'arm-vm/mfw-probe.sh': PROBE.encode(),
                'arm-vm/mfw-source/lut-load.sh': (ROOT/'mod/deployment/mfw/lut-load.sh').read_bytes(),
                'arm-vm/mfw-source/lut-boot.sh': (ROOT/'mod/deployment/mfw/lut-boot.sh').read_bytes(),
+               'arm-vm/mfw-source/lut-panel.sh': (ROOT/'mod/deployment/mfw/lut-panel.sh').read_bytes(),
                'arm-vm/mfw-source/bin/ram_asset_verify.arm': (ROOT/'outputs/controls/ram-asset-verify/ram_asset_verify.arm').read_bytes(),
                'arm-vm/mfw-source/smartfilter-live-preview.sh': (ROOT/'mod/deployment/mfw/smartfilter-live-preview.sh').read_bytes(),
                'arm-vm/mfw-source/bin/lut_engine_switch_fixture.arm': (OUT/'lut_engine_switch_fixture.arm').read_bytes(),
@@ -180,6 +266,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
                'arm-vm/mfw-source/lut_ram_blob.bin': (ROOT/'outputs/deployment/lut-live-loader/lut_ram_blob.bin').read_bytes(),
                'arm-vm/mfw-source/bin/smartfilter_loader.arm': (ROOT/'outputs/deployment/smartfilter-session/smartfilter_loader.arm').read_bytes(),
                'arm-vm/mfw-source/bin/smartfilter_probe_launcher.arm': (ROOT/'outputs/deployment/smartfilter-session/smartfilter_probe_launcher.arm').read_bytes(),
+               'arm-vm/mfw-source/bin/real_lut_engine.arm': (ROOT/'outputs/metol/lut_engine.arm').read_bytes(),
                'arm-vm/mfw-source/smartfilter_ram.bin': (ROOT/'outputs/deployment/smartfilter-session/smartfilter_ram.bin').read_bytes()}
     for inode, (name, data) in enumerate(updates.items(), 9000):
         arm_vm.cpio_add(overlay, name, 0o100755, data, inode)
@@ -205,7 +292,8 @@ def run():
         print(call('start'), flush=True)
         deadline = time.monotonic()+120
         while time.monotonic() < deadline:
-            if 'PRIVATE_VM_READY' in (OUT/'serial.log').read_text(errors='replace'):
+            boot = (OUT/'serial.log').read_text(errors='replace')
+            if 'PRIVATE_VM_READY' in boot or 'MFW_PRIVATE_VM_SHELL_READY' in boot:
                 break
             time.sleep(.5)
         else:
@@ -229,7 +317,10 @@ def run():
                       reapply_restores_preview_per_preference=True,
                       preference_off_applies_without_hardware=True,
                       native_still_slots_restored=True,
-                      target_responsive_after_final_off=True)
+                      target_responsive_after_final_off=True,
+                      blend_restore_catalog_and_table=True,
+                      direct_exec_native_launcher=True,
+                      panel_sweep_throttled=True)
     except Exception as exc:
         report['error'] = str(exc)
         raise

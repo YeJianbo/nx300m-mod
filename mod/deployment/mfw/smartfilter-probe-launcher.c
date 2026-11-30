@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -83,7 +84,8 @@ static unsigned long long starttime(pid_t pid) {
     }
     return 0;
 }
-static int camera_identity(int fixture) {
+static int camera_lookup(int fixture,pid_t *camera_out,unsigned long long *started_out,
+                         unsigned *scanned_out) {
     /* One native scan replaces one shell/readlink process per /proc entry.
      * Keep exact executable paths and uniqueness, not a comm/pidof match.
      * The loader independently authenticates this process before any change. */
@@ -107,7 +109,14 @@ static int camera_identity(int fixture) {
     }
     closedir(directory);
     fprintf(stderr,"Control process scan: processes=%u elapsed_ms=%lld\n",scanned,now_ms()-began);
-    if(matches!=1||!started||starttime(camera)!=started){
+    if(matches!=1||!started||starttime(camera)!=started) return 0;
+    *camera_out=camera;*started_out=started;
+    if(scanned_out)*scanned_out=scanned;
+    return 1;
+}
+static int camera_identity(int fixture) {
+    pid_t camera;unsigned long long started;
+    if(!camera_lookup(fixture,&camera,&started,NULL)) {
         errno=ESRCH;die("expected one live original camera process");
     }
     printf("%ld %llu\n",(long)camera,started);return 0;
@@ -276,15 +285,531 @@ static int run(int argc,char **argv) {
     return 124;
 }
 static void prepare_quote(FILE *out,const char *text) {
-    unsigned i; fputc('"',out);
+    unsigned i;fputc('"',out);
     for(i=0;i<191&&text[i];++i) {
         unsigned char v=(unsigned char)text[i];
-        if(v=='"'||v=='\\') { fputc('\\',out); fputc(v,out); }
+        if(v=='"'||v=='\\') {fputc('\\',out);fputc(v,out);}
         else if(v<32||v>=127) fprintf(out,"\\u%04x",(unsigned)v);
         else fputc(v,out);
     }
     fputc('"',out);
 }
+static int sync_prefix(const char *path) {
+    return path && !strncmp(path,"/tmp/nx300m-sf-job.",19) && path[19] && !strchr(path+19,'/');
+}
+static void sync_job(const char *job) {
+    struct stat s;
+    if (lstat(job,&s)) {
+        if (errno!=ENOENT) die("sync job stat");
+        if (mkdir(job,0700)) die("sync job mkdir");
+    }
+    job_ok(job);
+}
+static ssize_t read_block(int fd,unsigned char *bytes,size_t size) {
+    size_t used=0;
+    while (used<size) {
+        ssize_t n=read(fd,bytes+used,size-used);
+        if (n<0) { if (errno==EINTR) continue; return -1; }
+        if (!n) break;
+        used+=(size_t)n;
+    }
+    return (ssize_t)used;
+}
+static int same_bytes(const char *source,const char *staged,mode_t mode) {
+    static unsigned char a_bytes[32768],b_bytes[32768];
+    int a=open(source,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    int b=open(staged,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    struct stat sa,sb;
+    int ok=a>=0&&b>=0&&!fstat(a,&sa)&&!fstat(b,&sb)&&
+        S_ISREG(sa.st_mode)&&S_ISREG(sb.st_mode)&&sa.st_uid==geteuid()&&
+        sa.st_size==sb.st_size&&sb.st_uid==geteuid()&&sb.st_nlink==1&&
+        (sb.st_mode&07777)==mode;
+    while (ok) {
+        ssize_t an=read_block(a,a_bytes,sizeof a_bytes),bn=read_block(b,b_bytes,sizeof b_bytes);
+        if (an<0||bn<0||an!=bn||(an&&memcmp(a_bytes,b_bytes,(size_t)an))) {ok=0;break;}
+        if (!an) break;
+    }
+    if (a>=0) close(a);
+    if (b>=0) close(b);
+    return ok;
+}
+static int run_copy(const char *tool,const char *runtime,const char *job,
+                    const char *mode,const char *source,const char *dest) {
+    pid_t child=fork();int status,waited;
+    if (child<0) die("copy fork");
+    if (!child) {
+        char *args[]={(char*)tool,"--copy",(char*)runtime,(char*)job,(char*)mode,"any",
+                      (char*)source,(char*)dest,NULL};
+        detach_signals();execv(tool,args);die("copy exec");
+    }
+    do { waited=waitpid(child,&status,0); } while (waited<0&&errno==EINTR);
+    if (waited<0) die("copy wait");
+    return WIFEXITED(status)?WEXITSTATUS(status):1;
+}
+static void sync_asset(const char *runtime,const char *job,const char *source,
+                       const char *dest,const char *mode,const char *tool) {
+    char source_path[1200],dest_path[1200];
+    mode_t bits=!strcmp(mode,"500")?0500:0400;
+    if (snprintf(source_path,sizeof source_path,"%s/%s",runtime,source)>=(int)sizeof source_path||
+        snprintf(dest_path,sizeof dest_path,"%s/%s",job,dest)>=(int)sizeof dest_path) {
+        errno=ENAMETOOLONG;die("sync asset path");
+    }
+    if (!same_bytes(source_path,dest_path,bits)) {
+        if (unlink(dest_path)&&errno!=ENOENT) die("sync asset unlink");
+        if (run_copy(tool,runtime,job,mode,source,dest)) {errno=EIO;die("sync asset copy");}
+        if (!same_bytes(source_path,dest_path,bits)) {errno=EIO;die("sync asset verification");}
+    }
+    if (access(source_path,bits==0500?X_OK:R_OK)) die("sync source asset");
+}
+static int sync_look(const char *look) {
+    size_t n=look?strlen(look):0;
+    if (!n||n>63) return 0;
+    for (size_t i=0;i<n;++i)
+        if (!((look[i]>='a'&&look[i]<='z')||(look[i]>='0'&&look[i]<='9')||
+              look[i]=='_'||look[i]=='-')) return 0;
+    return 1;
+}
+static void sync_table(const char *source,const char *source_id,const char *look,
+                       const char *table,const char *job) {
+    struct stat root_before,root_after,table_before,table_after,final;
+    unsigned long long dev=0,ino=0;char tail;
+    const unsigned size=4380;
+    unsigned char *bytes=NULL,*check=NULL;
+    char expected[1200],temp[1200],final_path[1200];
+    int fd=-1,temp_fd=-1;
+    if (sscanf(source_id,"%llu:%llu%c",&dev,&ino,&tail)!=2) {
+        errno=EINVAL;die("sync source identity");
+    }
+    if (lstat(source,&root_before)||!S_ISDIR(root_before.st_mode)||
+        root_before.st_dev!=(dev_t)dev||root_before.st_ino!=(ino_t)ino) {
+        errno=EINVAL;die("sync source changed");
+    }
+    if (snprintf(expected,sizeof expected,"%s/looks/%s/table.d4lut",source,look)>=(int)sizeof expected||
+        strcmp(table,expected)) {errno=EINVAL;die("sync table path");}
+    {
+        char parent[1200];
+        struct stat p;
+        if (snprintf(parent,sizeof parent,"%s/looks",source)>=(int)sizeof parent) {
+            errno=ENAMETOOLONG;die("sync look path");
+        }
+        if (lstat(parent,&p)) {
+            if (errno==ENOENT) {errno=ENOENT;die("compiled LUT table is missing or linked; preview was not updated");}
+            die("sync look path");
+        }
+        if (!S_ISDIR(p.st_mode)) {errno=EINVAL;die("compiled LUT table is missing or linked; preview was not updated");}
+        if (snprintf(parent,sizeof parent,"%s/looks/%s",source,look)>=(int)sizeof parent) {
+            errno=ENAMETOOLONG;die("sync look path");
+        }
+        if (lstat(parent,&p)) {
+            if (errno==ENOENT) {errno=ENOENT;die("compiled LUT table is missing or linked; preview was not updated");}
+            die("sync look path");
+        }
+        if (!S_ISDIR(p.st_mode)) {errno=EINVAL;die("compiled LUT table is missing or linked; preview was not updated");}
+    }
+    if (lstat(table,&table_before)) {
+        if (errno==ENOENT) {errno=ENOENT;die("compiled LUT table is missing or linked; preview was not updated");}
+        die("sync table stat");
+    }
+    if (!S_ISREG(table_before.st_mode)||S_ISLNK(table_before.st_mode)) {
+        errno=EINVAL;die("compiled LUT table is missing or linked; preview was not updated");
+    }
+    if (table_before.st_size<0||(unsigned long long)table_before.st_size!=size) {
+        errno=EINVAL;die("compiled LUT table size is invalid");
+    }
+    fd=open(table,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0||fstat(fd,&table_after)||!S_ISREG(table_after.st_mode)||
+        table_after.st_dev!=table_before.st_dev||table_after.st_ino!=table_before.st_ino||
+        table_after.st_size<0||(unsigned long long)table_after.st_size!=size) {
+        errno=EINVAL;die("sync table open");
+    }
+    bytes=malloc(size);check=malloc(size);
+    if (!bytes||!check||read_block(fd,bytes,size)!=(ssize_t)size) {errno=EIO;die("sync table read");}
+    {
+        unsigned char extra;
+        if (read(fd,&extra,1)>0) {errno=EINVAL;die("sync table length");}
+    }
+    close(fd);fd=-1;
+    if (lstat(table,&table_after)||table_after.st_dev!=table_before.st_dev||
+        table_after.st_ino!=table_before.st_ino||table_after.st_size!=table_before.st_size||
+        table_after.st_mtime!=table_before.st_mtime) {errno=EAGAIN;die("sync table changed");}
+    if (snprintf(temp,sizeof temp,"%s/table.%ld.tmp",job,(long)getpid())>=(int)sizeof temp||
+        snprintf(final_path,sizeof final_path,"%s/table.d4lut",job)>=(int)sizeof final_path) {
+        errno=ENAMETOOLONG;die("sync table path");
+    }
+    unlink(temp);
+    temp_fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (temp_fd<0) die("sync table create");
+    {
+        size_t used=0;
+        while (used<size) {
+            ssize_t n=write(temp_fd,bytes+used,size-used);
+            if (n<0&&errno==EINTR) continue;
+            if (n<=0) {errno=EIO;die("sync table write");}
+            used+=(size_t)n;
+        }
+    }
+    if (fchmod(temp_fd,0400)||close(temp_fd)) {temp_fd=-1;die("sync table mode");}
+    temp_fd=-1;
+    temp_fd=open(temp,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (temp_fd<0||read_block(temp_fd,check,size)!=(ssize_t)size||memcmp(bytes,check,size)) {
+        errno=EIO;die("sync table verification");
+    }
+    close(temp_fd);temp_fd=-1;
+    if (rename(temp,final_path)) die("sync table publish");
+    if (lstat(final_path,&final)||!S_ISREG(final.st_mode)||final.st_uid!=geteuid()||
+        final.st_nlink!=1||final.st_size<0||(unsigned long long)final.st_size!=size||
+        (final.st_mode&07777)!=0400) {
+        errno=EIO;die("sync table final");
+    }
+    if (lstat(source,&root_after)||root_after.st_dev!=root_before.st_dev||
+        root_after.st_ino!=root_before.st_ino) {errno=EAGAIN;die("sync source changed during table copy");}
+    free(bytes);free(check);
+}
+static void sync_tick(unsigned attempt) {
+    unsigned ms=attempt<10?2:attempt<20?5:20;
+    struct timespec t={0,(long)ms*1000000};
+    while (nanosleep(&t,&t)&&errno==EINTR) {}
+}
+static int sync_run(const char *program,char **args,const char *outjson,const char *outerr,
+                    const char *guard) {
+    pid_t child=fork();int status;unsigned attempt=0;
+    if (child<0) die("sync run fork");
+    if (!child) {
+        detach_signals();redirect(outjson,outerr,0);
+        execv(program,args);die("sync run exec");
+    }
+    long long until=now_ms()+30000;
+    for (;;) {
+        pid_t p=waitpid(child,&status,WNOHANG);
+        if (p==child) return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
+        if (p<0&&errno!=EINTR) die("sync run wait");
+        if (now_ms()>=until) break;
+        sync_tick(attempt++);
+    }
+    {
+        char text[256];int fd;
+        snprintf(text,sizeof text,"timeout child=%ld start=%llu; no process killed; reboot before another preview operation\n",
+                 (long)child,starttime(child));
+        fd=open(guard,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+        if (fd>=0) {ssize_t ignored=write(fd,text,strlen(text));(void)ignored;close(fd);}
+        else if (errno!=EEXIST) fprintf(stderr,"sf-probe-launcher: cannot publish uncertainty guard\n");
+        fputs(text,stderr);
+    }
+    return 124;
+}
+static int sync_lock(const char *path,int operation) {
+    int fd=open(path,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat s;
+    if (fd<0||fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()||
+        flock(fd,operation|LOCK_NB)) {
+        if (fd>=0) close(fd);
+        die("sync lock");
+    }
+    return fd;
+}
+static unsigned sync_fps(const char *source) {
+    char path[1200],value[4]={0};
+    struct stat s;int fd;ssize_t n;
+    if (snprintf(path,sizeof path,"%s/.state/lut-fps",source)>=(int)sizeof path) {
+        errno=ENAMETOOLONG;die("sync fps path");
+    }
+    if (lstat(path,&s)) {
+        if (errno==ENOENT) return 30;
+        die("sync fps stat");
+    }
+    if (!S_ISREG(s.st_mode)) {
+        if (S_ISLNK(s.st_mode)) {errno=EINVAL;die("LUT fps preference is a symbolic link");}
+        errno=EINVAL;die("invalid LUT fps preference");
+    }
+    fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) die("sync fps open");
+    n=read(fd,value,4);close(fd);
+    if (n==3&&value[2]=='\n') {
+        if (value[0]=='3'&&value[1]=='0') return 30;
+        if (value[0]=='4'&&value[1]=='5') return 45;
+        if (value[0]=='6'&&value[1]=='0') return 60;
+    }
+    return 30;
+}
+static void sync_backend(void) {
+    char value[64];int fd=open("/var/run/nx300m-preview-backend",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat s;
+    if (fd<0||fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()) {
+        if (fd>=0) close(fd);
+        errno=ENOENT;die("continuous S2 is not enabled");
+    }
+    ssize_t n=read(fd,value,sizeof value-1);close(fd);
+    if (n<=0) {errno=EINVAL;die("backend marker");}
+    value[n]=0;
+    if (strcmp(value,"smartfilter\n")) {errno=ENOENT;die("continuous S2 was stopped before sync");}
+}
+static int sync_marker(const char *runtime,const char *name) {
+    char path[1200],value[4];struct stat s;int fd;
+    if (snprintf(path,sizeof path,"%s/%s",runtime,name)>=(int)sizeof path) {
+        errno=ENAMETOOLONG;die("sync marker path");
+    }
+    if (lstat(path,&s)) {
+        if (errno==ENOENT) return 0;
+        die("sync marker stat");
+    }
+    if (!S_ISREG(s.st_mode)||S_ISLNK(s.st_mode)||s.st_uid!=geteuid()) {
+        errno=EINVAL;die("invalid IPCS marker");
+    }
+    fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) die("sync marker open");
+    ssize_t n=read(fd,value,3);close(fd);
+    if (n!=2||value[0]!='1'||value[1]!='\n') {errno=EINVAL;die("invalid IPCS marker value");}
+    return 1;
+}
+static void sync_ram_dir(const char *path) {
+    struct stat s;struct statfs fs;
+    if (lstat(path,&s)||!S_ISDIR(s.st_mode)||S_ISLNK(s.st_mode)||s.st_uid!=geteuid()||
+        (s.st_mode&022)||statfs(path,&fs)||
+        ((unsigned long)fs.f_type!=0x01021994UL&&(unsigned long)fs.f_type!=0x858458f6UL)) {
+        errno=EINVAL;die("unsafe RAM directory");
+    }
+}
+static void sync_echo(const char *path,int to_stdout) {
+    FILE *file=fopen(path,"r");char line[2048];
+    if (!file) return;
+    while (fgets(line,sizeof line,file)) {
+        if (to_stdout) fputs(line,stdout);
+        else if (!strncmp(line,"Control admission:",18)||!strncmp(line,"Target stop window:",19)||
+                 !strncmp(line,"Pause attempt:",14)||!strncmp(line,"Control attempts:",17)||
+                 !strncmp(line,"Hot transaction:",16)) fputs(line,stderr);
+    }
+    fclose(file);
+}
+static void sync_dump(FILE *out,const char *path) {
+    FILE *file=fopen(path,"r");char line[2048];
+    if (!file) return;
+    while (fgets(line,sizeof line,file)) fputs(line,out);
+    fclose(file);
+}
+static int sync_log_open(const char *path) {
+    char parent[1200];const char *slash=strrchr(path,'/');
+    struct stat s;size_t length;
+    if (!slash||slash==path||(length=(size_t)(slash-path))>=sizeof parent) return -1;
+    memcpy(parent,path,length);parent[length]=0;
+    if (lstat(parent,&s)||!S_ISDIR(s.st_mode)||S_ISLNK(s.st_mode)||
+        s.st_uid!=geteuid()||(s.st_mode&022)) return -1;
+    if (!lstat(path,&s)) {
+        if (!S_ISREG(s.st_mode)||S_ISLNK(s.st_mode)||s.st_uid!=geteuid()) return -1;
+    } else if (errno!=ENOENT) {
+        return -1;
+    }
+    int fd=open(path,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (fd<0) return -1;
+    if (fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()) {
+        close(fd);return -1;
+    }
+    return fd;
+}
+static int sync_result(int rc,const char *job,pid_t camera,unsigned long long started,
+                       const char *source,int fixture) {
+    char json[1200],error[1200];
+    if (snprintf(json,sizeof json,"%s/control.json",job)>=(int)sizeof json||
+        snprintf(error,sizeof error,"%s/control.stderr",job)>=(int)sizeof error) {
+        errno=ENAMETOOLONG;die("sync output path");
+    }
+    if (rc==76) {
+        sync_echo(error,0);sync_echo(json,1);
+        char generation[32]="0",line[2048];FILE *file=fopen(json,"r");
+        if (file) {
+            while (fgets(line,sizeof line,file)) {
+                char *found=strstr(line,"\"generation\":");
+                if (found) {strncpy(generation,found+13,sizeof generation-1);generation[sizeof generation-1]=0;
+                    for (char *p=generation;*p;++p) if (*p<'0'||*p>'9') {*p=0;break;}
+                    break;}
+            }
+            fclose(file);
+        }
+        printf("LUT_PREVIEW_BUSY_PENDING generation=%s\n",generation);
+        printf("LUT 已保存；拍摄或场景切换结束后自动生效（generation=%s）。\n",generation);
+        const char *engine=getenv("NX300M_SF_ENGINE_SYNC");
+        return engine&&!strcmp(engine,"1")?76:0;
+    }
+    if (rc) {
+        char failure[1200],log_path[1200];int fd=-1;FILE *block=NULL;
+        if (snprintf(failure,sizeof failure,"%s/failure.log",job)<(int)sizeof failure) {
+            fd=open(failure,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+            if (fd>=0) block=fdopen(fd,"w");
+            if (fd>=0&&!block) close(fd);
+        }
+        FILE *out=block?block:stderr;
+        fprintf(out,"NX_PREVIEW_FAILURE command=sync rc=%d pid=%ld start=%llu ram=%s\n",
+                rc,(long)camera,started,job);
+        sync_dump(out,error);sync_dump(out,json);
+        fputs("NX_PREVIEW_FAILURE_END\n",out);
+        if (block) {
+            if (fclose(block)) block=NULL;
+            sync_dump(stderr,failure);
+        }
+        if (snprintf(log_path,sizeof log_path,fixture?"/perf/fn-key.log":"%s/logs/fn-key.log",source)<(int)sizeof log_path) {
+            const char *target=getenv("NX_FN_KEY_LOG");
+            if (target&&!strcmp(target,log_path)) {
+                int log_fd=sync_log_open(log_path);
+                FILE *log=log_fd>=0?fdopen(log_fd,"a"):NULL;
+                if (log_fd>=0&&!log) close(log_fd);
+                int appended=0;
+                if (log) {
+                    if (block) sync_dump(log,failure);
+                    else {
+                        fprintf(log,"NX_PREVIEW_FAILURE command=sync rc=%d pid=%ld start=%llu ram=%s\n",
+                                rc,(long)camera,started,job);
+                        sync_dump(log,error);sync_dump(log,json);
+                        fputs("NX_PREVIEW_FAILURE_END\n",log);
+                    }
+                    appended=fclose(log)==0;
+                }
+                if (appended) fputs("完整失败原因已保存到相机卡 logs/fn-key.log。\n",stderr);
+                else fputs("失败原因仅保留 RAM failure.log。\n",stderr);
+            }
+        }
+        fprintf(stderr,"SmartFilter preview: operation failed rc=%d; no automatic retry, RAM=%s\n",rc,job);
+        return rc;
+    }
+    sync_echo(error,0);sync_echo(json,1);
+    return 0;
+}
+static void sync_selection(const char *source,char *table,size_t table_size,
+                           char *look,size_t look_size,unsigned *strength_out,
+                           unsigned *generation_out) {
+    char text[256],selected[512];
+    unsigned generation,strength;int used=0;
+    if (read_line("/var/run/nx300m-lut-selection",text,sizeof text)!=1) {
+        errno=EINVAL;die("invalid current selection");
+    }
+    if (sscanf(text,"%u %511s %u %n",&generation,selected,&strength,&used)!=3) {
+        errno=EINVAL;die("invalid current selection");
+    }
+    for (char *p=text+used;*p;++p)
+        if (*p!=' '&&*p!='\t'&&*p!='\r'&&*p!='\n') {errno=EINVAL;die("invalid current selection");}
+    if (strength>100) {errno=EINVAL;die("strength must be 0..100");}
+    size_t prefix=strlen(source);
+    size_t selected_length=strlen(selected);
+    if (selected_length<=prefix||strncmp(selected,source,prefix)||
+        strncmp(selected+prefix,"/looks/",7)) {
+        errno=EINVAL;die("selection belongs to another source");
+    }
+    const char *name=selected+prefix+7;
+    size_t length=strlen(name);
+    if (length<=12||strcmp(name+length-12,"/table.d4lut")) {
+        errno=EINVAL;die("selection has no table");
+    }
+    length-=12;
+    if (!length||length>=look_size) {errno=EINVAL;die("invalid look ID");}
+    memcpy(look,name,length);look[length]=0;
+    if (!sync_look(look)) {errno=EINVAL;die("invalid look ID");}
+    if (strlen(selected)>=table_size) {errno=ENAMETOOLONG;die("sync table path");}
+    strcpy(table,selected);
+    *strength_out=strength;*generation_out=generation;
+}
+static int sync_mode(int argc,char **argv) {
+    const char *runtime,*job,*source,*source_id,*state,*guard,*fixture_text;
+    char table[512],look[64],strength_text[8],fps_text[8];
+    char tool[1200],loader[1200],blob[1200],table_path[1200],json_path[1200],error_path[1200];
+    char identity[1200],identity_text[128],ipcm[160],media_lock[1200],pid_text[32];
+    unsigned strength=0,generation=0,fps;int fixture,diag,session;pid_t camera;
+    unsigned long long started;struct stat root,info;
+    char *args[40];unsigned n=0;
+    if (argc!=9) {errno=EINVAL;die("invalid sync arguments");}
+    if (geteuid()) {errno=EPERM;die("root required");}
+    runtime=argv[2];job=argv[3];source=argv[4];source_id=argv[5];state=argv[6];
+    guard=argv[7];fixture_text=argv[8];
+    if (runtime[0]!='/'||source[0]!='/'||state[0]!='/'||guard[0]!='/') {
+        errno=EINVAL;die("sync absolute path");
+    }
+    if (!sync_prefix(job)||(strcmp(fixture_text,"0")&&strcmp(fixture_text,"1"))) {
+        errno=EINVAL;die("sync arguments");
+    }
+    fixture=fixture_text[0]-'0';
+    if (fixture?strcmp(source,"/perf"):strcmp(source,"/mnt/mmc/nx300m-mod")) {
+        errno=EINVAL;die("sync source path");
+    }
+    unsetenv("LD_PRELOAD");unsetenv("LD_AUDIT");unsetenv("LD_LIBRARY_PATH");
+    unsetenv("ENV");unsetenv("BASH_ENV");
+    sync_ram_dir(runtime);sync_ram_dir(state);
+    diag=sync_marker(runtime,"IPCS_OPEN_DIAGNOSTIC");
+    session=sync_marker(runtime,"IPCS_SESSION_PREVIEW");
+    if (session&&!diag) {errno=EINVAL;die("invalid Session preview marker");}
+    if (lstat(source,&root)||!S_ISDIR(root.st_mode)||S_ISLNK(root.st_mode)) {
+        errno=EINVAL;die("sync source changed");
+    }
+    {
+        unsigned long long dev=0,ino=0;char tail;
+        if (sscanf(source_id,"%llu:%llu%c",&dev,&ino,&tail)!=2||
+            root.st_dev!=(dev_t)dev||root.st_ino!=(ino_t)ino) {
+            errno=EINVAL;die("source identity changed");
+        }
+    }
+    if (!lstat(guard,&info)||errno!=ENOENT) {
+        errno=EBUSY;die("上次操作未解决；保留 RAM 现场，禁止重武装");
+    }
+    sync_backend();
+    if (snprintf(media_lock,sizeof media_lock,"%s/media-io.lock",state)>=(int)sizeof media_lock) {
+        errno=ENAMETOOLONG;die("sync media lock path");
+    }
+    (void)sync_lock(media_lock,LOCK_SH);
+    if (!lstat(state,&info)) {
+        char paused[1200];
+        if (snprintf(paused,sizeof paused,"%s/media-paused",state)<(int)sizeof paused&&!lstat(paused,&info)) {
+            errno=EBUSY;die("media access is paused");
+        }
+    }
+    (void)sync_lock("/tmp/nx300m-smartfilter-preview.lock",LOCK_EX);
+    if (!lstat(guard,&info)||errno!=ENOENT) {
+        errno=EBUSY;die("上次操作未解决；保留 RAM 现场，禁止重武装");
+    }
+    sync_backend();
+    sync_selection(source,table,sizeof table,look,sizeof look,&strength,&generation);
+    fps=sync_fps(source);
+    snprintf(strength_text,sizeof strength_text,"%u",strength);
+    snprintf(fps_text,sizeof fps_text,"%u",fps);
+    sync_job(job);
+    if (snprintf(tool,sizeof tool,"%s/bin/ram_asset_verify.arm",runtime)>=(int)sizeof tool) {
+        errno=ENAMETOOLONG;die("sync tool path");
+    }
+    if (diag) {
+        sync_asset(runtime,job,"ipcs-diagnostic/bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(runtime,job,"ipcs-diagnostic/lib/smartfilter_ram.bin","blob.bin","400",tool);
+    } else {
+        sync_asset(runtime,job,"bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(runtime,job,"lib/smartfilter_ram.bin","blob.bin","400",tool);
+    }
+    sync_table(source,source_id,look,table,job);
+    if (!camera_lookup(fixture,&camera,&started,NULL)) {
+        errno=ESRCH;die("expected one live original camera process");
+    }
+    if (snprintf(ipcm,sizeof ipcm,"/var/run/nx300m-ipcm-preview-%ld.state",(long)camera)<(int)sizeof ipcm&&
+        !access(ipcm,F_OK)) {errno=EBUSY;die("restore IPCM and restart camera before sync");}
+    if (snprintf(loader,sizeof loader,"%s/loader.arm",job)>=(int)sizeof loader||
+        snprintf(blob,sizeof blob,"%s/blob.bin",job)>=(int)sizeof blob||
+        snprintf(table_path,sizeof table_path,"%s/table.d4lut",job)>=(int)sizeof table_path||
+        snprintf(json_path,sizeof json_path,"%s/control.json",job)>=(int)sizeof json_path||
+        snprintf(error_path,sizeof error_path,"%s/control.stderr",job)>=(int)sizeof error_path||
+        snprintf(identity,sizeof identity,"%s/identity",job)>=(int)sizeof identity) {
+        errno=ENAMETOOLONG;die("sync job path");
+    }
+    snprintf(identity_text,sizeof identity_text,"%ld %llu\n",(long)camera,started);
+    publish(identity,identity_text);
+    if (unlink(json_path)&&errno!=ENOENT) die("sync output unlink");
+    if (unlink(error_path)&&errno!=ENOENT) die("sync error unlink");
+    snprintf(pid_text,sizeof pid_text,"%ld",(long)camera);
+    args[n++]=loader;args[n++]="hot-apply";args[n++]="--pid";args[n++]=pid_text;
+    args[n++]="--blob";args[n++]=blob;args[n++]="--table";args[n++]=table_path;
+    args[n++]="--look";args[n++]=look;args[n++]="--strength";args[n++]=strength_text;
+    args[n++]="--s2";args[n++]="--fps-limit";args[n++]=fps_text;
+    args[n++]="--timing";args[n++]="0";
+    if (diag) {args[n++]="--session";args[n++]=session?"1":"0";args[n++]="--calltrace";args[n++]="0";}
+    if (fixture) args[n++]="--fixture";
+    args[n]=NULL;
+    {
+        int rc=sync_run(loader,args,json_path,error_path,guard);
+        return sync_result(rc,job,camera,started,source,fixture);
+    }
+}
+
 static int prepare(const char *source,const char *id,const char *nonce) {
     struct nx_sfm_context media; struct nx_sfm_identity expected;
     char actual[100],name[100],tail; int fd=-1,changed=0;
@@ -326,6 +851,7 @@ int main(int argc,char **argv) {
     if (argc==9 && !strcmp(argv[1],"--launch")) return launch(argc,argv);
     if (argc==4 && !strcmp(argv[1],"--ready")) return ready(argv[2],argv[3]);
     if (argc>=7 && !strcmp(argv[1],"--run")) return run(argc,argv);
+    if (argc==9 && !strcmp(argv[1],"--sync")) return sync_mode(argc,argv);
     if (argc==5 && !strcmp(argv[1],"--prepare")) return prepare(argv[2],argv[3],argv[4]);
     errno=EINVAL; die("invalid launcher arguments"); return 64;
 }

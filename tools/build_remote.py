@@ -50,24 +50,28 @@ def client():
     change(path, "return this.nxModelName == 'NX300';", "return this.nxModelName == 'NX300' || this.nxModelName == 'NX300M';")
     change(path, 'self.settings = new Settings(self.macAddress);', 'self.settings = new Settings(self.macAddress);\n            self.settings.capabilities = self.capabilities;')
     change(path, "    // Tab 页被浏览器挂起/已销毁时不发请求\n    if (self.destroyed) {", "    // Tab 页被浏览器挂起/已销毁时不发请求\n    if (self.destroyed || self.viewFinder == null) {")
+    change(path, 'self.mouseInput = new MouseInput(self);', 'self.mouseInput = new MouseInput(self);\n            self.restartScreen();')
     change(path, '            if (self.isNx1()) {', '''            if ((self.isNx1() && !(status.battery_percent >= 0)) ||
                 (!self.isNx1() && !(status.battery_level >= 0))) {
                 html += '<span class="badge-chip">电量未知</span>';
             } else if (self.isNx1()) {''')
     change(path, 'self.viewFinder = new ViewFinder(self);', '''self.viewFinder = new ViewFinder(self);
-            [['LiveView','sensor_liveview'],['LCD','lcd']].forEach(function(item) {
+            [['LiveView', self.capabilities.liveview_mjpg === true ? 'liveview_mjpg' : 'sensor_liveview'],['LCD','lcd']].forEach(function(item) {
                 if (self.capabilities[item[1]] === false) {
                     var group = self.viewFinder.screenSelect.find('optgroup[label="'+item[0]+'"]');
                     group.attr('label', item[0]+'（未接通）').find('option').prop('disabled', true).prop('selected', false);
                 }
             });
             self.viewFinder.screenSelect.selectpicker('refresh');''')
-    change(web/'js/settings.js', 'Settings.prototype.getLiveView = function () {', 'Settings.prototype.getLiveView = function () {\n    if (this.capabilities && this.capabilities.sensor_liveview === false) return "hide";')
-    change(web/'js/liveview.js', 'LiveView.prototype.start = function (low) {', 'LiveView.prototype.start = function (low) {\n    if (this.controller.capabilities.sensor_liveview === false) { this.target.hide(); return; }')
+    change(web/'js/settings.js', 'Settings.prototype.getLiveView = function () {', 'Settings.prototype.getLiveView = function () {\n    if (this.capabilities && this.capabilities.liveview_mjpg !== true && this.capabilities.sensor_liveview === false) return "hide";')
     font_root = PROJECT/'work/reference/bootstrap-3.3.7/fonts'
     shutil.copyfile(font_root/'glyphicons-halflings-regular.woff2', web/'fonts/glyphicons-halflings-regular.woff2')
     (web/'css/nx300m.css').write_text('@font-face{font-family:FontAwesome;src:url(../fonts/FontAwesome.otf) format("opentype");font-weight:normal;font-style:normal}\n@font-face{font-family:"Glyphicons Halflings";src:url(../fonts/glyphicons-halflings-regular.woff2) format("woff2")}\n', encoding='utf-8')
     change(web/'index.html', '</head>', '  <link rel="stylesheet" href="css/nx300m.css">\n</head>')
+    change(web/'index.html', 'css/style.css?v=20260906', 'css/style.css?v=20261129')
+    change(web/'index.html', 'js/liveview.js?v=20260906', 'js/liveview.js?v=20261129')
+    change(web/'css/style.css', '.liveview {\n  width: 100%;', '.liveview {\n  position: relative;\n  z-index: 1;\n  width: 100%;')
+    change(web/'css/style.css', '.osd {\n  position: absolute;', '.osd {\n  position: absolute;\n  z-index: 2;')
     shutil.copyfile(PROJECT/'mod/metol/remote/gallery.js', web/'js/nx-gallery.js')
     shutil.copyfile(PROJECT/'mod/metol/remote/gallery.css', web/'css/nx-gallery.css')
     shutil.copyfile(PROJECT/'mod/metol/remote/exposure.js', web/'js/exposure.js')
@@ -76,6 +80,7 @@ def client():
     shutil.copyfile(PROJECT/'mod/metol/remote/looks.css', web/'css/looks.css')
     shutil.copyfile(PROJECT/'mod/metol/remote/recipe.js', web/'js/recipe.js')
     shutil.copyfile(PROJECT/'mod/metol/remote/recipe.css', web/'css/recipe.css')
+    shutil.copyfile(PROJECT/'mod/metol/remote/liveview.js', web/'js/liveview.js')
     change(web/'index.html', '</head>', '  <link rel="stylesheet" href="css/nx-gallery.css">\n  <script src="js/nx-gallery.js"></script>\n</head>')
     change(web/'index.html', '</head>', '  <link rel="stylesheet" href="css/exposure.css">\n  <script src="js/exposure.js"></script>\n</head>')
     change(web/'index.html', '</head>', '  <link rel="stylesheet" href="css/looks.css">\n  <script src="js/looks.js"></script>\n</head>')
@@ -113,7 +118,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
  mod/metol/remote/remote.c mod/metol/remote/compat.c "$src/nx_model.c" "$src/status.c" "$src/util.c" "$src/command.c" "$mg/mongoose.c" \
  work/reference/metol/test_server/nxui/nxui_model.c \
  work/reference/metol/test_server/filmlab/src/crt0_arm.S \
- "$rf/usr/lib/libX11.so.6" "$rf/usr/lib/libXtst.so.6" \
+ "$rf/usr/lib/libX11.so.6" "$rf/usr/lib/libXtst.so.6" "$rf/usr/lib/libjpeg.so.8" \
  "$rf/lib/libpthread.so.0" "$rf/lib/librt.so.1" "$rf/lib/libc-2.13.so" -lgcc \
  -o outputs/metol/remote/nx-remote-controller.arm
 "$tc/bin/arm-linux-gnueabi-readelf" -V outputs/metol/remote/nx-remote-controller.arm > outputs/metol/remote/versions.txt

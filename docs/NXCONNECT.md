@@ -8,7 +8,7 @@ NXConnect 连接 NX300M 的服务，提供相册、遥控、相机设置和 LUT 
 
 [下载 NXConnect 0.20.35 APK](https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.3/NXConnect-NX300M-v0.20.35.apk)。可覆盖安装旧版。release 构建、签名及 9 项软件服务识别检查通过，真实手机关联仍待验证。相机需先进入原厂遥控取景器。
 
-用户报告的“直接连接失败、相机相关界面卡住且无法关机”仍未关闭。当前相机 MOD 的手机页只显示网络信息，没有开启独立热点的功能；普通拍摄界面下持续联网传图尚未接通。现有链路仍依赖原厂 Remote Viewfinder。实现、历史测试和缺失证据见 [连接核查](NXCONNECT_CONNECTION_STATUS_2026-11-06.md)。
+用户报告的直连异常与相机独立热点、普通拍摄页持续联网等连接现状见 [当前进展与结论](DELIVERY.md)。当前仍需先进入原厂 Remote Viewfinder 或在相机端开启无线后连接。
 
 ## 相册与信息
 

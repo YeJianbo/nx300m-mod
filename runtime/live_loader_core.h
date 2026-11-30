@@ -1,12 +1,13 @@
 /* Shared original-ELF admission and ARM ptrace pure-syscall backend. */
 #ifndef NX_LIVE_LOADER_CORE_H
 #define NX_LIVE_LOADER_CORE_H
+#include <sys/time.h>
 enum { MAX_MAPS=2048, MAX_THREADS=1024 };
 struct mapping { uint32_t lo, hi, offset; unsigned devmajor, devminor;
     unsigned long long inode; char perm[5], path[512]; };
 static struct mapping maps[MAX_MAPS];
 static unsigned nmaps;
-struct thread { unsigned tid; unsigned long long start, sigpnd; char state; int tracer; };
+struct thread { unsigned tid; unsigned long long start, sigpnd, sigcgt; char state; int tracer; };
 static struct thread before[MAX_THREADS], after[MAX_THREADS];
 
 /* SHA-256 authenticates the actual mapped file against the build's original
@@ -56,33 +57,73 @@ static int decimal(const char *s,unsigned *out) {
 static int read_exact(int fd,void *buf,unsigned n,uint32_t pos) {
     return pread64(fd,buf,n,(off64_t)pos)==(ssize_t)n;
 }
-static int task_identity(unsigned pid,unsigned tid,struct thread *t) {
-    char path[96],line[4096];snprintf(path,sizeof path,"/proc/%u/task/%u/stat",pid,tid);
-    FILE *f=fopen(path,"r");if(!f)return 0;
+static int task_identity_at(int dirfd,unsigned pid,unsigned tid,struct thread *t) {
+    char rel[64],line[4096];
+    snprintf(rel,sizeof rel,"%u/stat",tid);
+    int fd=openat(dirfd,rel,O_RDONLY|O_CLOEXEC);
+    FILE *f=fd>=0?fdopen(fd,"r"):NULL;
+    if(fd>=0&&!f)close(fd);
+    if(!f)return 0;
     int ok=fgets(line,sizeof line,f)!=NULL;fclose(f);if(!ok)return 0;
     char *p=strrchr(line,')');if(!p||p[1]!=' ')return 0;p+=2;t->state=*p;
     /* stat fields after comm start at field 3; field 22 is starttime. */
     for(unsigned field=3;field<22;field++){p=strchr(p,' ');if(!p)return 0;p++;}
     char *end;t->start=strtoull(p,&end,10);if(end==p||!t->start)return 0;
-    snprintf(path,sizeof path,"/proc/%u/task/%u/status",pid,tid);f=fopen(path,"r");if(!f)return 0;
-    unsigned tgid=0;t->tracer=-1;t->sigpnd=0;
+    snprintf(rel,sizeof rel,"%u/status",tid);fd=openat(dirfd,rel,O_RDONLY|O_CLOEXEC);
+    f=fd>=0?fdopen(fd,"r"):NULL;
+    if(fd>=0&&!f)close(fd);
+    if(!f)return 0;
+    unsigned tgid=0;t->tracer=-1;t->sigpnd=0;t->sigcgt=0;
     while(fgets(line,sizeof line,f)){if(!strncmp(line,"Tgid:",5))tgid=(unsigned)strtoul(line+5,NULL,10);
         if(!strncmp(line,"TracerPid:",10))t->tracer=(int)strtol(line+10,NULL,10);
-        if(!strncmp(line,"SigPnd:",7))t->sigpnd=strtoull(line+7,NULL,16);}
+        if(!strncmp(line,"SigPnd:",7))t->sigpnd=strtoull(line+7,NULL,16);
+        if(!strncmp(line,"SigCgt:",7))t->sigcgt=strtoull(line+7,NULL,16);}
     ok=!ferror(f);fclose(f);t->tid=tid;return ok && tgid==pid && t->tracer>=0;
 }
+static inline int task_identity(unsigned pid,unsigned tid,struct thread *t) {
+    char path[64];snprintf(path,sizeof path,"/proc/%u/task",pid);
+    int dirfd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);if(dirfd<0)return 0;
+    int ok=task_identity_at(dirfd,pid,tid,t);close(dirfd);return ok;
+}
 static int thread_cmp(const void *a,const void *b) {unsigned x=((const struct thread*)a)->tid,y=((const struct thread*)b)->tid;return (x>y)-(x<y);}
-static int threads(unsigned pid,struct thread *out,unsigned *count) {
-    char path[64];snprintf(path,sizeof path,"/proc/%u/task",pid);DIR *d=opendir(path);if(!d)return 0;
+static int threads_once(unsigned pid,struct thread *out,unsigned *count) {
+    char path[64];snprintf(path,sizeof path,"/proc/%u/task",pid);
+    int dfd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);if(dfd<0)return 0;
+    DIR *d=fdopendir(dfd);if(!d){close(dfd);return 0;}
     struct dirent *e;unsigned n=0;int ok=1;errno=0;
     while((e=readdir(d))){unsigned tid;if(!decimal(e->d_name,&tid))continue;
-        if(n==MAX_THREADS || !task_identity(pid,tid,&out[n])){ok=0;break;}n++;errno=0;}
+        if(n==MAX_THREADS || !task_identity_at(dfd,pid,tid,&out[n])){ok=0;break;}n++;errno=0;}
     if(errno)ok=0;
     closedir(d);if(!n)return 0;qsort(out,n,sizeof *out,thread_cmp);*count=n;return ok;
 }
+static int threads(unsigned pid,struct thread *out,unsigned *count) {
+    /* A TID can exit between readdir and openat. Retry the snapshot instead
+     * of treating normal thread churn as an admission failure. */
+    for(unsigned attempt=0;attempt<4;attempt++) {
+        if(threads_once(pid,out,count)) return 1;
+        if(errno!=ENOENT&&errno!=ESRCH) return 0;
+        struct timespec pause={0,1000000};nanosleep(&pause,NULL);
+    }
+    return 0;
+}
+/* The raw ARM clock_gettime syscall is the normal path. If a sandbox blocks
+ * it, gettimeofday keeps admission deadlines bounded and is clamped against
+ * wall-clock steps so a backwards jump cannot revive an expired wait. */
+static unsigned long long nx_monotonic_ms(void) {
+    struct timespec ts;
+    if(!syscall(263,CLOCK_MONOTONIC,&ts)&&ts.tv_sec>=0&&ts.tv_nsec>=0&&ts.tv_nsec<1000000000L)
+        return (unsigned long long)ts.tv_sec*1000+(unsigned)ts.tv_nsec/1000000;
+    struct timeval tv;
+    if(!gettimeofday(&tv,NULL)&&tv.tv_sec>=0) {
+        static unsigned long long last;
+        unsigned long long value=(unsigned long long)tv.tv_sec*1000+(unsigned)tv.tv_usec/1000;
+        if(value<last)value=last;
+        last=value;return value;
+    }
+    return 0;
+}
 static unsigned long long core_now_ms(void) {
-    struct timespec ts;if(syscall(263,CLOCK_MONOTONIC,&ts))return 0;
-    return (unsigned long long)ts.tv_sec*1000+(unsigned)ts.tv_nsec/1000000;
+    return nx_monotonic_ms();
 }
 static int liveview_comm_count(unsigned pid,const char *wanted,unsigned *count) {
     char path[64],line[128];snprintf(path,sizeof path,"/proc/%u/task",pid);
@@ -212,8 +253,7 @@ static int transaction_poisoned;
 static volatile sig_atomic_t abort_requested;
 static void request_abort(int sig) {(void)sig;abort_requested=1;}
 static unsigned long long now_ms(void) {
-    struct timespec ts;if(syscall(263,CLOCK_MONOTONIC,&ts))return 0;
-    return (unsigned long long)ts.tv_sec*1000+(unsigned)ts.tv_nsec/1000000;
+    return nx_monotonic_ms();
 }
 static int wait_stop(struct stopped *s,unsigned timeout) {
     unsigned long long deadline=now_ms()+timeout;
@@ -224,12 +264,30 @@ static int wait_stop(struct stopped *s,unsigned timeout) {
         long ns=spin<8?50000:spin<24?200000:1000000;
         struct timespec pause={0,ns};nanosleep(&pause,NULL);}
 }
+static unsigned long long stopped_sigcgt(unsigned tid) {
+    unsigned long long cgt=0;
+    for(unsigned i=0;i<nstops;i++)if(before[i].tid==tid)cgt|=before[i].sigcgt;
+    return cgt;
+}
+static int drop_uncaught_timer_signal(unsigned tid,int sig) {
+    if(sig<=0||sig>64)return 0;
+    unsigned long long cgt=stopped_sigcgt(tid);
+    if(cgt&(1ULL<<(sig-1)))return 0;
+    return (sig>=SIGRTMIN&&sig<=SIGRTMAX)||
+        sig==SIGALRM||sig==SIGVTALRM||sig==SIGPROF||sig==SIGIO;
+}
 static int detach_all(void) {
     int ok=1;
     for(unsigned i=0;i<nstops;i++)if(stops[i].attached){
         if(!stops[i].stopped){ok=0;continue;}
         int sig=stops[i].signal;
         if(stops[i].event==PTRACE_EVENT_STOP||sig==(SIGTRAP|0x80))sig=0;
+        else if(drop_uncaught_timer_signal(stops[i].tid,sig)){
+            unsigned long long cgt=stopped_sigcgt(stops[i].tid);
+            fprintf(stderr,"Dropped uncaught signal replay: tid=%u sig=%d sigcgt=%08x%08x\n",
+                stops[i].tid,sig,(unsigned)(cgt>>32),(unsigned)cgt);
+            sig=0;
+        }
         if(ptrace(PTRACE_DETACH,stops[i].tid,NULL,(void*)(long)sig)<0)ok=0;
         else stops[i].attached=0;
     }

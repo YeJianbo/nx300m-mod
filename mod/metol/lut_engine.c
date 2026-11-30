@@ -9,8 +9,7 @@
 #include "lut_blend_cache.h"
 
 static unsigned long long control_ms(void) {
-    struct timespec t={0,0};syscall(SYS_clock_gettime,CLOCK_MONOTONIC,&t);
-    return (unsigned long long)t.tv_sec*1000+(unsigned long long)t.tv_nsec/1000000;
+    return nx_lut_control_ms();
 }
 
 /* Runs only on a user control event. The engine lock stays in this process;
@@ -49,7 +48,11 @@ static int service_control(const char *name,const char *operation,int optional) 
             if(*entry->d_name&&!*end&&fd>2&&fd!=own) close((int)fd);
         }
         closedir(fds);
-        execl("/bin/sh","sh",script,operation,(char *)0);_exit(127);
+        if (!strcmp(operation,"sync"))
+            nx_lut_sync_exec(runtime,script,data,identity,(base&&*base)?state_dir:getenv("NX_STATE_DIR"));
+        char *const args[]={"sh",script,(char *)operation,NULL};
+        extern char **environ;
+        execve("/bin/sh",args,environ);_exit(127);
     }
     int status=0;pid_t done=-1;
     if(child>0) {
@@ -66,6 +69,7 @@ static int service_control(const char *name,const char *operation,int optional) 
         { const char *override=getenv("NX_LUT_CONTROL_BUDGET_MS");
           if(override&&*override){long v=atol(override);if(v>=100)budget=(unsigned long long)v;} }
         unsigned long long deadline=control_ms()+budget;
+        unsigned attempts=0;
         while(done<0) {
             done=waitpid(child,&status,WNOHANG);
             if(done==child)break;
@@ -73,7 +77,7 @@ static int service_control(const char *name,const char *operation,int optional) 
             if(done==0) {
                 done=-1;
                 if(control_ms()>=deadline)break;
-                usleep(20000);
+                nx_lut_backoff(attempts++);
             }
         }
         if(done!=child) {

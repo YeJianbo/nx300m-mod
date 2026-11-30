@@ -1,11 +1,13 @@
 """Validate preview-observer RAM loading/restore against genuine stock ARM code."""
 import argparse
 import base64
+import gzip
 import io
 import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import time
@@ -179,15 +181,30 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
 
 
 def collect():
-    result = call('exec', '/rescue/busybox tar -czf /tmp/preview-evidence.tar.gz -C /arm-vm mfw-results; '
-                         '/rescue/busybox base64 /tmp/preview-evidence.tar.gz')
+    result = call('exec', 'set -e; /rescue/busybox dmesg -n 1; '
+                         '/rescue/busybox tar -czf /tmp/preview-evidence.tar.gz -C /arm-vm mfw-results; '
+                         "printf 'PREVIEW_EVIDENCE_BEGIN\n'; "
+                         '/rescue/busybox base64 /tmp/preview-evidence.tar.gz; '
+                         "printf 'PREVIEW_EVIDENCE_END\n'")
     if result['exit_code']:
         raise RuntimeError('Evidence collection failed')
-    raw = base64.b64decode(''.join(line.strip() for line in result['output'].splitlines()
-                                  if re.fullmatch('[A-Za-z0-9+/=]+', line.strip())), validate=True)
+    lines = result['output'].splitlines()
+    begin = next((i for i, line in enumerate(lines) if line.strip() == 'PREVIEW_EVIDENCE_BEGIN'), None)
+    end = next((i for i, line in enumerate(lines) if line.strip() == 'PREVIEW_EVIDENCE_END'), None)
+    if begin is None or end is None or end <= begin:
+        raise ValueError('Missing complete preview evidence framing')
+    encoded = [line.strip() for line in lines[begin+1:end] if line.strip()]
+    if any(not re.fullmatch('[A-Za-z0-9+/=]+', line) for line in encoded):
+        raise ValueError('Non-base64 output interrupted preview evidence')
+    raw = base64.b64decode(''.join(encoded), validate=True)
+    if raw[:2] != bytes((0x1f, 0x8b)):
+        raise ValueError('Preview evidence is not a gzip stream')
     (OUT / 'guest-evidence.tar.gz').write_bytes(raw)
+    guest = OUT / 'guest'
+    if guest.exists():
+        shutil.rmtree(guest)
     with tarfile.open(fileobj=io.BytesIO(raw)) as package:
-        package.extractall(OUT / 'guest', filter='data')
+        package.extractall(guest, filter='data')
     return OUT / 'guest/mfw-results'
 
 
