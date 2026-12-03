@@ -128,6 +128,63 @@ void AndroidLibRaw::buildColorCurve() {
     }
 }
 
+/**
+ * Output geometry after the flip handling of copy_mem_image()/copyImage():
+ * S.width/S.height are swapped for flipped (portrait) frames while S.iwidth/S.iheight keep
+ * the internal storage size. readLinearRgb16() and getBitmap() must agree on these values.
+ */
+int AndroidLibRaw::getOutputWidth() {
+    return (S.flip & 4) ? (int)S.height : (int)S.width;
+}
+
+int AndroidLibRaw::getOutputHeight() {
+    return (S.flip & 4) ? (int)S.width : (int)S.height;
+}
+
+/**
+ * Copies one row band of the processed image as 16-bit linear RGB (3 samples per pixel,
+ * row-major). Values are the pre-curve imgdata.image samples in the selected output colour
+ * space; the display transfer is applied later by RawRenderPipeline through the same curve
+ * table that copy8/copy16 use. Sample addressing mirrors copy_mem_image().
+ */
+int AndroidLibRaw::readLinearRgb16(jshort* dst, const jsize length, int topRow, int rows) {
+    if (imgdata.idata.colors != COLORS || imgdata.image == nullptr) {
+        __android_log_write(ANDROID_LOG_ERROR, "libraw", "No 3-channel image data to read");
+        return -1;
+    }
+    int savedIHeight = S.iheight, savedIWidth = S.iwidth;
+    int savedWidth = S.width, savedHeight = S.height;
+    S.iheight = S.height;
+    S.iwidth = S.width;
+    if (S.flip & 4) {
+        int swap = S.width;
+        S.width = S.height;
+        S.height = swap;
+    }
+    int width = (int)S.width, height = (int)S.height;
+    int rc = 0;
+    if (topRow < 0 || rows <= 0 || topRow > height - rows ||
+        (int64_t)length < (int64_t)width * (int64_t)rows * COLORS) {
+        rc = -2;
+    } else {
+        int cstep = flip_index(0, 1) - flip_index(0, 0);
+        jshort* ptr = dst;
+        for (int row = topRow; row < topRow + rows; row++) {
+            int soff = flip_index(row, 0);
+            for (int col = 0; col < width; col++, soff += cstep) {
+                for (int c = 0; c < COLORS; c++) {
+                    *ptr++ = (jshort)imgdata.image[soff][c];
+                }
+            }
+        }
+    }
+    S.iheight = savedIHeight;
+    S.iwidth = savedIWidth;
+    S.width = savedWidth;
+    S.height = savedHeight;
+    return rc;
+}
+
 jobject AndroidLibRaw::getColorCurve(JNIEnv* env) {
     auto size = sizeof imgdata.color.curve;
     auto byteBufferClass = env->FindClass("java/nio/ByteBuffer");

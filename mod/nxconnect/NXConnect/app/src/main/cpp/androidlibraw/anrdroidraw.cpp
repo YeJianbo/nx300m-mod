@@ -286,6 +286,23 @@ extern "C" JNIEXPORT jobject JNICALL Java_com_homesoft_photo_libraw_LibRaw_getCo
     auto libRaw = getLibRaw(env, jLibRaw);
     return libRaw->getColorCurve(env);
 }
+extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_getOutputWidth(JNIEnv* env, jobject jLibRaw) {
+    return getLibRaw(env, jLibRaw)->getOutputWidth();
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_getOutputHeight(JNIEnv* env, jobject jLibRaw) {
+    return getLibRaw(env, jLibRaw)->getOutputHeight();
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_readLinearRgb16(JNIEnv* env, jobject jLibRaw, jshortArray destination, jint topRow, jint rows) {
+    auto libRaw = getLibRaw(env, jLibRaw);
+    jsize length = env->GetArrayLength(destination);
+    auto dst = env->GetShortArrayElements(destination, nullptr);
+    if (dst == nullptr) {
+        return -3;
+    }
+    int rc = libRaw->readLinearRgb16(dst, length, topRow, rows);
+    env->ReleaseShortArrayElements(destination, dst, 0);
+    return rc;
+}
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_homesoft_photo_libraw_LibRaw_drawHardwareBuffer(JNIEnv* env, jobject jLibRaw, jobject jHardwareBuffer) {
     if (__builtin_available(android 26, *)) {

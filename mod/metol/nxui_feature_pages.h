@@ -16,6 +16,9 @@ extern int __fxstat64(int,int,struct stat64 *);
  * saved card preference; the running cap only changes through the control
  * chain (enable/sync), never from this page alone. */
 static int feature_saved_fps=30,feature_fps_state;
+/* 0 = classic 800x480 panel, 1 = experimental floating HUD. Sampled on page
+ * entry from the same strict reader the LUT panel uses. */
+static int feature_saved_layout;
 static int feature_saved_mode_lock,feature_saved_animation,feature_saved_iso_lock;
 static char feature_values[NXUI_MAX_ITEMS][128];
 static unsigned char feature_disabled[NXUI_MAX_ITEMS];
@@ -146,6 +149,7 @@ static void feature_snapshot(void) {
      * re-validated by the preview script and the loader. */
     snprintf(path,sizeof path,"%s/.state/lut-fps",nx_ui_data_root());
     feature_read_lut_fps(path);
+    feature_saved_layout=nx_ui_pref_read_layout();
     snprintf(path,sizeof path,"%s/lenses.txt",nx_ui_data_root());in=fopen(path,"r");
     if(in){while(feature_lens_count<64&&fgets(line,sizeof line,in)){
         struct nx_ui_lens *lens=&feature_lenses[feature_lens_count];
@@ -210,6 +214,8 @@ static void feature_page(int page_id) {
          snprintf(fps_value,sizeof fps_value,"%d fps%s%s",
              feature_saved_fps,fps_note,feature_preview_enabled?" · 实时预览中":" · 启用预览后生效");
          feature_add("LUT 取景帧率","lut-fps-menu",fps_value,1);}
+        feature_add("LUT 界面布局","lut-hud-layout",
+            feature_saved_layout?"悬浮横向卡片（实验）":"经典全屏",1);
         char flag[NXUI_PATH];snprintf(flag,sizeof flag,"%s/DISABLED",nx_ui_data_root());
         feature_add("MOD 开机自动启动",access(flag,F_OK)?"disable-autostart":"enable-autostart",access(flag,F_OK)?"开":"关",1);
         feature_add("模块状态","modules","查看",1);feature_add("调试与日志","debug","进入",1);
@@ -283,6 +289,13 @@ static void feature_page(int page_id) {
         feature_add("连接鉴权",auth_action,auth_value,1);
         if(auth_saved_on&&!auth_bad&&!auth_runtime_failed)
             feature_add("显示连接密钥","remote-auth-key","",1);
+        /* Boot-time hotspot opt-in. Kept last so the existing toggle/password
+         * row positions stay stable for the panel tests. The service reads the
+         * same preference after its HTTP listener is ready; the hotspot script
+         * still refuses to take a radio already owned by the stock RVF. */
+        {int autostart=feature_saved_value("hotspot-autostart",0);
+         feature_add("开机自动开启热点","hotspot-autostart",
+             autostart?"开 · 开机后自动启动":"关 · 仅手动开启",1);}
     }else if(page_id==8){
         feature_add("刷新状态","status","读取一次",1);
     }else if(page_id==9){
@@ -326,6 +339,17 @@ static int feature_action(const char *action) {
         message(feature_preview_enabled?"已保存 · 当前预览无已选 LUT，下次同步生效":"已保存 · 启用预览后生效");
         return 1;
     }
+    if(!strcmp(action,"lut-hud-layout")){
+        /* Layout is a panel-only preference: no engine or preview control is
+         * involved, and the next LUT panel open reads the saved value. */
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        int next=feature_saved_layout?0:1;
+        char text[4];snprintf(text,sizeof text,"%d\n",next);
+        if(!nx_ui_pref_write("lut-hud-layout",text)){message("保存失败 · 请重试");return 1;}
+        feature_page(5);
+        message(next?"已保存 · 下次打开 LUT 面板使用悬浮横向卡片":"已保存 · 下次打开 LUT 面板使用经典全屏");
+        return 1;
+    }
     if(!strcmp(action,"lens-select")){feature_page(6);return 1;}
     if(!strcmp(action,"lens-info")){feature_page(9);return 1;}
     if(!strcmp(action,"connection")){
@@ -336,6 +360,15 @@ static int feature_action(const char *action) {
          * keeps reporting on from a stale state file. The completion handler
          * rebuilds the page from the refreshed files. */
         start_mfw_action("hotspot-status");
+        return 1;
+    }
+    if(!strcmp(action,"hotspot-autostart")){
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        int next=feature_saved_value("hotspot-autostart",0)?0:1;
+        char text[8];snprintf(text,sizeof text,"%d\n",next);
+        if(!nx_ui_pref_write("hotspot-autostart",text)){message("保存失败 · 请重试");return 1;}
+        feature_page(7);
+        message(next?"已保存 · 下次开机自动开启热点":"已保存 · 开机不再自动开启热点");
         return 1;
     }
     if(!strcmp(action,"modules")){feature_page(8);start_mfw_action("status");return 1;}

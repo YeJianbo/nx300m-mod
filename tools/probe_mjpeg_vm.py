@@ -39,7 +39,7 @@ for i in range(4000):
 
 OSD = r'''import json, struct, sys, time, urllib.request
 url=sys.argv[1]; wanted=int(sys.argv[2]); out=sys.argv[3]
-sizes=[]; blocks=[]; times=[]; header=None
+alpha_seen=set(); sizes=[]; blocks=[]; times=[]; header=None
 for index in range(wanted):
     started=time.monotonic()
     request=urllib.request.Request(url,data=b'',method='POST')
@@ -53,11 +53,16 @@ for index in range(wanted):
     stride=8+current[2]*current[3]*4
     count=(len(body)-12)//stride
     if len(body)!=12+count*stride or body[-4:]!=b'\xff'*4: raise SystemExit(5)
+    for at in range(8,len(body)-4,stride):
+        pixels=at+8
+        for pixel in range(0,current[2]*current[3]*4,4):
+            alpha_seen.add(body[pixels+pixel+3])
     sizes.append(len(body));blocks.append(count)
     time.sleep(.21)
 json.dump({'frames':len(sizes),'width':header[0],'height':header[1],
            'block_width':header[2],'block_height':header[3],
            'blocks_per_frame':min(blocks) if blocks else 0,
+           'alpha_values':sorted(alpha_seen),
            'min_bytes':min(sizes) if sizes else 0,'max_bytes':max(sizes) if sizes else 0,
            'bytes':sum(sizes),'request_s':round(sum(times),3),
            'request_ms_per_frame':round(1000*sum(times)/len(times),3) if times else 0},
@@ -160,6 +165,7 @@ python3 "$out/osd.py" 'http://127.0.0.1:8781/api/v1/osd/get' 5 "$out/osd-warmup.
 cpu3=$(read_cpu "$service")
 python3 "$out/osd.py" 'http://127.0.0.1:8781/api/v1/osd/get' 200 "$out/osd.json"
 cpu4=$(read_cpu "$service")
+python3 "$out/osd.py" 'http://127.0.0.1:8781/api/v1/osd/get?overlay=1' 5 "$out/osd-overlay.json"
 sleep 2
 fd2=$(fd_count "$service")
 zombies=$(ps -o stat= --ppid "$service" 2>/dev/null | grep -c '^Z' || true)
@@ -183,6 +189,7 @@ wait "$service" || :
     full = json.loads((OUT / 'full.json').read_text())
     down = json.loads((OUT / 'downsample.json').read_text())
     legacy = json.loads((OUT / 'osd.json').read_text())
+    overlay = json.loads((OUT / 'osd-overlay.json').read_text())
     for item, first, last in ((full, int(cpu[0]), int(cpu[1])),
                               (down, int(cpu[1]), int(cpu[2])),
                               (legacy, int(cpu[3]), int(cpu[4]))):
@@ -198,6 +205,7 @@ wait "$service" || :
         'full': full,
         'downsample': down,
         'legacy_osd': legacy,
+        'overlay_osd': overlay,
         'clk_tck': clk,
         'comparison': {
             'legacy_bytes_per_frame': legacy['bytes_per_frame'],
@@ -217,6 +225,8 @@ wait "$service" || :
     report['passed'] = (
         full['frames'] == 200 and down['frames'] == 200 and
         legacy['frames'] == 200 and legacy['blocks_per_frame'] == 120 and
+        legacy['alpha_values'] == [255] and
+        overlay['frames'] == 5 and overlay['blocks_per_frame'] == 120 and
         full['width'] == 800 and full['height'] == 480 and
         down['width'] == 400 and down['height'] == 240 and
         full['jpeg_bytes'] > 0 and down['jpeg_bytes'] > 0 and

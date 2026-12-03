@@ -1,0 +1,7 @@
+source=SAM_5398.SRW
+width=128
+height=96
+crop_x=1920
+crop_y=512
+decoder=LibRaw AHD, camera WB, camera matrix, sRGB primaries, 16-bit linear
+display_curve=LibRaw gamm (0.45, 4.5), imax 65536, 65536 entries

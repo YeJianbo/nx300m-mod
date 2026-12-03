@@ -108,7 +108,9 @@ class NxApp : Application() {
                 cam.restoreCacheDirectory = instance.cacheDir
             }
             lastDisconnectReason = null
-            stockRvf.attach(camera!!)
+            // MOD 服务是主路径：连接相机不再自动向机身申请原厂遥控会话。
+            // 原厂 RVF 只在用户从遥控页/菜单显式选择时配对。
+            stockRvf.attach(camera!!, autoRequest = false)
             connectedCamera.value = camera
             instance.connectionMonitor.watch(camera!!, network)
             log("已连接相机 $ip（daemon:$port cgi:$cgi）")

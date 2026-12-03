@@ -14,6 +14,8 @@ data class CameraProfile(
     val geometry: OsdGeometry = OsdGeometry.NX500,
     val screenMirroring: Boolean = true,
     val sensorLiveview: Boolean = true,
+    val liveviewMjpeg: Boolean = false,
+    val osdOverlay: Boolean = false,
     val lcdControl: Boolean = true,
     val silentShutter: Boolean = true,
     val keyInput: Boolean = true,
@@ -34,10 +36,13 @@ data class CameraProfile(
     val galleryOriginalBackup: Boolean = false,
     val httpAuth: Boolean = false,
 ) {
-    val screenOnly: Boolean get() = screenMirroring && !sensorLiveview
+    val screenOnly: Boolean get() = screenMirroring && !sensorLiveview && !liveviewMjpeg
     val hasBodySettings: Boolean get() = isoControls || shutterLimit || dialLock || colorStyle || pictureWizard || looks || recipes || recipeStyle
     val hasStockMenu: Boolean get() = keyInput && screenMirroring
     val hasCameraSettings: Boolean get() = hasBodySettings || hasStockMenu
+
+    /** The backend's own JPEG stream, independent of the stock RVF session. */
+    val hasModLiveview: Boolean get() = liveviewMjpeg
 
     companion object {
         fun fromInfo(raw: String): CameraProfile {
@@ -57,6 +62,7 @@ data class CameraProfile(
             fun cap(name: String, fallback: Boolean) = MiniJson.bool(caps, name) ?: fallback
             return CameraProfile(geometry,
                 cap("screen_mirroring", true), cap("sensor_liveview", !nx300),
+                cap("liveview_mjpg", false), cap("osd_overlay", false),
                 cap("lcd_control", !nx300), cap("silent_shutter", !nx300),
                 cap("key_input", true), cap("keep_alive", true),
                 cap("time_sync", !nx300), cap("shell", !nx300),

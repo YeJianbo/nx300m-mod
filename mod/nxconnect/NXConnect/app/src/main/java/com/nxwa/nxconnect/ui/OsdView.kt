@@ -66,7 +66,7 @@ class OsdView @JvmOverloads constructor(
         /** 在 Dispatchers.Default 调用；只处理本次变化块，绝不计算或改写协议哈希。 */
         @Throws(NxOsd.OsdParseException::class)
         fun prepareFrame(frame: NxOsd.Frame, geometry: OsdGeometry = OsdGeometry.NX500,
-            blackKey: Boolean = true): PreparedFrame {
+            blackKey: Boolean = true, serverAlpha: Boolean = false): PreparedFrame {
             NxOsdValidator.validateFrame(frame, geometry)
             val keyed = LinkedHashMap<Int, ByteArray>(frame.blocks.size)
             val counts = LinkedHashMap<Int, Int>(frame.blocks.size)
@@ -75,13 +75,19 @@ class OsdView @JvmOverloads constructor(
                 var opaque = 0
                 var p = 0
                 while (p < pixels.size) {
-                    // 阈值严格为 0。RGB=(1,0,0) 等近黑 UI 仍完全保留。
-                    val black = blackKey && pixels[p] == 0.toByte() &&
-                        pixels[p + 1] == 0.toByte() && pixels[p + 2] == 0.toByte()
-                    // 按 RGB 黑键控生成显示 Alpha；原 Alpha 的语义未约定，原值另行保留。
-                    // Alpha=0 时 RGB 也为 0，Alpha=255 时保留原 RGB，符合预乘格式。
-                    pixels[p + 3] = if (black) 0.toByte() else 0xFF.toByte()
-                    if (!black) opaque++
+                    if (serverAlpha) {
+                        // 纯叠层模式：服务端返回预乘 alpha；copyPixelsFromBuffer
+                        // 直接写入 ARGB_8888 的预乘存储，保持原字节即可。
+                        if (pixels[p + 3].toInt() != 0) opaque++
+                    } else {
+                        // 阈值严格为 0。RGB=(1,0,0) 等近黑 UI 仍完全保留。
+                        val black = blackKey && pixels[p] == 0.toByte() &&
+                            pixels[p + 1] == 0.toByte() && pixels[p + 2] == 0.toByte()
+                        // 按 RGB 黑键控生成显示 Alpha；原 Alpha 的语义未约定，原值另行保留。
+                        // Alpha=0 时 RGB 也为 0，Alpha=255 时保留原 RGB，符合预乘格式。
+                        pixels[p + 3] = if (black) 0.toByte() else 0xFF.toByte()
+                        if (!black) opaque++
+                    }
                     p += 4
                 }
                 keyed[index] = pixels

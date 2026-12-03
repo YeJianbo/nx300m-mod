@@ -169,6 +169,165 @@ static int stage_state(void) {
         pid,regs,control,(control>>IPCS_LUT_ENABLE_BIT)&1?"true":"false");
     return 0;
 }
+/* HUD live preview: compose the look table with the current tune into RAM and
+ * publish it through the existing mailbox hot path. Nothing is written to the
+ * card: no nx-tune-* cache directory, no .state/lut-choice. The card copy and
+ * the persisted choice stay untouched until the user presses OK. */
+#define NX_HUD_RAM_TABLE "/var/run/nx300m-lut-preview-table.d4lut"
+#define NX_HUD_RAM_LOOK "/var/run/nx300m-lut-preview-look"
+static int preview_hot(const char *look,unsigned int strength,const struct nx_lut_tune *tune) {
+    char path[256];int composed=0;
+    unsigned char source[4380],tuned[4380];
+    if(!nx_lut_id_valid(look)||strength>100) return 2;
+    if(!nx_lut_validate_look_memo(look,path,&composed)) {
+        fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
+    }
+    if(nx_table_cache_load(path,(uint16_t *)source,sizeof source)!=0) {
+        fputs("PREVIEW-HOT look table unreadable\n",stderr);return 4;
+    }
+    nx_tune_table((const uint16_t *)source,(uint16_t *)tuned,tune);
+    int fd=open(NX_HUD_RAM_TABLE,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0) {fputs("PREVIEW-HOT RAM table unavailable\n",stderr);return 4;}
+    size_t used=0;int ok=1;
+    while(used<sizeof tuned) {
+        ssize_t n=write(fd,tuned+used,sizeof tuned-used);
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) {ok=0;break;}
+        used+=(size_t)n;
+    }
+    if(fsync(fd)) ok=0;
+    if(close(fd)) ok=0;
+    if(!ok) {unlink(NX_HUD_RAM_TABLE);fputs("PREVIEW-HOT RAM table write failed\n",stderr);return 4;}
+    fd=open(NX_HUD_RAM_LOOK,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0) {unlink(NX_HUD_RAM_TABLE);return 4;}
+    size_t length=strlen(look);
+    ok=write(fd,look,length)==(ssize_t)length&&!fsync(fd);
+    if(close(fd)) ok=0;
+    if(!ok) {unlink(NX_HUD_RAM_TABLE);unlink(NX_HUD_RAM_LOOK);return 4;}
+    unsigned int generation=0,old_strength=100;char old[256];
+    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
+    FILE *in=fopen(NX_LUT_COUNTER,"r");
+    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
+    if(++generation==0) generation=1;
+    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
+    if(!out) return 4;
+    ok=fprintf(out,"%u\n",generation)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
+    out=fopen(NX_LUT_SELECTION ".tmp","w");
+    if(!out) return 4;
+    ok=fprintf(out,"%u %s %u\n",generation,NX_HUD_RAM_TABLE,strength)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
+    int result=service_control("smartfilter-preview.sh","sync-ram",0);
+    printf("LUT_PREVIEW_HOT look=%s strength=%u generation=%u rc=%d\n",look,strength,generation,result);
+    nx_lut_journal(result?"preview-hot-failed":"preview-hot",look);
+    return result;
+}
+/* ------------------------------------------------------------------ */
+/* HUD escape hatch: publish a stock passthrough at the RAM layer.
+ *
+ * Card 0 ("原厂关") and a discard from a stock start both need the S2 path to
+ * stop applying a table without touching the user's saved choice. The
+ * camera-side LUT nodes bypass their table whenever the published strength is
+ * 0 (runtime/lut_port.c and runtime/lut_ram_blob.c both pass the stock source
+ * straight through), so this writes a validated identity table plus a
+ * strength-0 selection and asks the wrapper for the same RAM hot path.
+ *
+ * Nothing below writes .state/: the card records are untouched, which is the
+ * whole point of this command. */
+static int preview_hot_off(void) {
+    /* d4lut: three channels of 730 16-bit words each (729 samples in a 9x9x9
+     * grid plus one zero pad), 10-bit values. Validation rejects anything
+     * else, so the table is built with the same layout the panel reads. */
+    uint16_t identity[2190];
+    memset(identity,0,sizeof identity);
+    for(unsigned channel=0;channel<3;channel++){
+        uint16_t *grid=identity+channel*730;
+        for(unsigned a=0;a<9;a++)for(unsigned b=0;b<9;b++)for(unsigned c=0;c<9;c++){
+            unsigned sample=channel==0?a:channel==1?b:c;
+            grid[a*81u+b*9u+c]=(uint16_t)(sample*1023u/8u);
+        }
+    }
+    int fd=open(NX_HUD_RAM_TABLE,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0) {fputs("PREVIEW-HOT-OFF RAM table unavailable\n",stderr);return 4;}
+    size_t used=0;int ok=1;
+    while(used<sizeof identity){
+        ssize_t n=write(fd,(const char *)identity+used,sizeof identity-used);
+        if(n<0&&errno==EINTR) continue;
+        if(n<=0) {ok=0;break;}
+        used+=(size_t)n;
+    }
+    if(fsync(fd)) ok=0;
+    if(close(fd)) ok=0;
+    if(!ok) {unlink(NX_HUD_RAM_TABLE);fputs("PREVIEW-HOT-OFF RAM table write failed\n",stderr);return 4;}
+    static const char look[]="off";
+    fd=open(NX_HUD_RAM_LOOK,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0) {unlink(NX_HUD_RAM_TABLE);return 4;}
+    ok=write(fd,look,sizeof look-1)==(ssize_t)(sizeof look-1)&&!fsync(fd);
+    if(close(fd)) ok=0;
+    if(!ok) {unlink(NX_HUD_RAM_TABLE);unlink(NX_HUD_RAM_LOOK);return 4;}
+    unsigned int generation=0,old_strength=100;char old[256];
+    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
+    FILE *in=fopen(NX_LUT_COUNTER,"r");
+    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
+    if(++generation==0) generation=1;
+    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
+    if(!out) return 4;
+    ok=fprintf(out,"%u\n",generation)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
+    out=fopen(NX_LUT_SELECTION ".tmp","w");
+    if(!out) return 4;
+    ok=fprintf(out,"%u %s %u\n",generation,NX_HUD_RAM_TABLE,0)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
+    int result=service_control("smartfilter-preview.sh","sync-ram",0);
+    printf("LUT_PREVIEW_HOT_OFF generation=%u rc=%d\n",generation,result);
+    nx_lut_journal(result?"preview-hot-off-failed":"preview-hot-off","stock");
+    return result;
+}
+/* Undo a transient HUD preview: re-point the RAM selection at the card table
+ * the panel started from. No card write, so a discard leaves the persisted
+ * choice exactly as it was. */
+static int preview_hot_restore(const char *path,unsigned int strength) {
+    const char *data=nx_lut_data_root();
+    char prefix[PATH_MAX];
+    if(!data||strength>100||!nx_lut_selection_path(path)) return 2;
+    if(snprintf(prefix,sizeof prefix,"%s/looks/",data)>=(int)sizeof prefix) return 2;
+    size_t length=strlen(prefix);
+    if(strncmp(path,prefix,length)||strlen(path)<=length+11||
+       strcmp(path+strlen(path)-11,"/table.d4lut")) return 2;
+    /* Only a plain directory component may follow looks/: a composed
+     * nx-tune-* cache or a look id, never a traversal or an empty segment.
+     * The wrapper re-checks regular-file, ownership and look grammar. */
+    {
+        const char *component=path+length;
+        const char *slash=strchr(component,'/');
+        if(!slash||slash==component||strcmp(slash,"/table.d4lut")) return 2;
+        if(slash-component>63) return 2;
+        for(const char *p=component;p<slash;p++)
+            if(!((*p>='a'&&*p<='z')||(*p>='0'&&*p<='9')||*p=='-'||*p=='_')) return 2;
+    }
+    unsigned int generation=0,old_strength=100;char old[256];
+    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
+    FILE *in=fopen(NX_LUT_COUNTER,"r");
+    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
+    if(++generation==0) generation=1;
+    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
+    if(!out) return 4;
+    int ok=fprintf(out,"%u\n",generation)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
+    out=fopen(NX_LUT_SELECTION ".tmp","w");
+    if(!out) return 4;
+    ok=fprintf(out,"%u %s %u\n",generation,path,strength)>=0;
+    if(fclose(out)) ok=0;
+    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
+    int result=service_control("smartfilter-preview.sh","sync",0);
+    printf("LUT_PREVIEW_HOT_RESTORE path=%s strength=%u rc=%d\n",path,strength,result);
+    return result;
+}
 static int action(int argc,char **argv) {
     if (argc<2) return 2;
     if(!strcmp(argv[1],"boot")) {
@@ -330,6 +489,24 @@ static int action(int argc,char **argv) {
         return result;
     }
     unsigned int strength=100;
+    if(!strcmp(argv[1],"preview-hot")) {
+        struct nx_lut_tune tune={{0}};
+        if(argc!=11||!nx_lut_id_valid(argv[2])||!nx_lut_strength(argv[3],&strength)) return 2;
+        for(int i=0;i<NX_TUNE_FIELDS;i++) {
+            char *end;errno=0;long v=strtol(argv[4+i],&end,10);
+            if(errno||!argv[4+i][0]||*end||v<-10||v>10) return 2;
+            tune.value[i]=(int)v;
+        }
+        return preview_hot(argv[2],strength,&tune);
+    }
+    if(!strcmp(argv[1],"preview-hot-off")) {
+        if(argc!=2) return 2;
+        return preview_hot_off();
+    }
+    if(!strcmp(argv[1],"preview-hot-restore")) {
+        if(argc!=4||!nx_lut_strength(argv[3],&strength)) return 2;
+        return preview_hot_restore(argv[2],strength);
+    }
     if (strcmp(argv[1],"apply") || (argc!=3 && argc!=4 && argc!=11) || !nx_lut_id_valid(argv[2]) ||
         (argc>=4 && !nx_lut_strength(argv[3],&strength))) return 2;
     struct nx_lut_tune tune={{0}};

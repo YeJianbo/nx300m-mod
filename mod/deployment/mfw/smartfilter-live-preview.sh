@@ -11,7 +11,7 @@ command=${1:-status}
 case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
     probe-once|test-identity) command=probe-once ;;
-    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
+    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, stock, status, stop, restore, diag-export or probe-once' ;;
 esac
 # Native sync fast path: one ARM process owns the source/backend/selection
@@ -118,7 +118,7 @@ if [ "$command" = pause ] && [ -z "$value" ] &&
     flock -u 9 || :
     exec 9>&-
 fi
-if [ "$command" = sync ]; then
+if [ "$command" = sync ] || [ "$command" = sync-ram ]; then
     [ "$value" = smartfilter ] || fail 'continuous S2 is not enabled; sync does not enable it'
 fi
 expected_diag_log=$source_root/logs/fn-key.log
@@ -250,12 +250,41 @@ case $command in
             # inside the loader, so first install and recovery stay guarded.
             [ "$command" != sync ] || operation=hot-apply
         fi ;;
+    sync-ram)
+        # HUD live preview: the engine composed this table in RAM. It must not
+        # exist on the card, and the look ID is published separately because a
+        # /var/run table path carries no <source>/looks/<look> shape.
+        ram_table=/var/run/nx300m-lut-preview-table.d4lut
+        ram_look=/var/run/nx300m-lut-preview-look
+        for ram_asset in "$ram_table" "$ram_look"; do
+            [ -f "$ram_asset" ] && [ ! -L "$ram_asset" ] || fail 'HUD preview asset missing or linked'
+            [ "$(stat -c '%u' "$ram_asset")" = "$uid" ] || fail 'HUD preview asset has a foreign owner'
+        done
+        [ "$(stat -c '%s' "$ram_table")" = 4380 ] || fail 'HUD preview table size is invalid'
+        IFS= read -r look < "$ram_look" || fail 'invalid HUD preview look'
+        case $look in ''|*[!a-z0-9_-]*) fail 'invalid HUD preview look' ;; esac
+        [ "${#look}" -le 63 ] || fail 'HUD preview look too long'
+        [ "$(wc -l < "$ram_look")" -eq 1 ] || fail 'invalid HUD preview look'
+        strength=
+        selection=/var/run/nx300m-lut-selection
+        [ -f "$selection" ] && [ ! -L "$selection" ] || fail 'invalid current selection'
+        read -r generation selected strength extra < "$selection" || fail 'invalid current selection'
+        [ -z "${extra:-}" ] || fail 'unexpected selection fields'
+        [ "$selected" = "$ram_table" ] || fail 'HUD preview selection does not point at the RAM table'
+        case $strength in ''|*[!0-9]*) fail 'strength must be 0..100' ;; esac
+        [ "${#strength}" -le 3 ] && [ "$strength" -le 100 ] || fail 'strength must be 0..100'
+        table=$ram_table
+        operation=hot-apply
+        ;;
 esac
 if [ -n "$table" ]; then
     [ -f "$table" ] && [ ! -L "$table" ] || fail 'compiled LUT table is missing or linked; preview was not updated'
     before=$(stat -c '%d:%i:%s:%Y' "$table") || fail 'cannot inspect LUT table'
     table_root=$source_root
-    case $command in test-monochrome|test-monochrome-timing) table_root=$HERE ;; esac
+    case $command in
+        test-monochrome|test-monochrome-timing) table_root=$HERE ;;
+        sync-ram) table_root=/var/run ;;
+    esac
     "$copy_tool" --copy "$table_root" "$job" 400 4380 "${table#"$table_root"/}" table.d4lut || fail 'RAM table copy differs or LUT size is invalid'
     copied_identity=$(stat -c '%d:%i:%s:%Y' "$table" "$source_root") || fail 'cannot inspect copied LUT source'
     set -- $copied_identity
@@ -266,14 +295,14 @@ if [ -n "$table" ]; then
 fi
 set -- "$operation" --pid "$camera_pid" --blob "$job/blob.bin"
 case $command in
-    enable-s2|test-monochrome|enable-s2-stock|stock|sync) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 0 ;;
+    enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 0 ;;
     test-monochrome-timing) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 1 ;;
     restore) set -- "$@" --keep-timing ;;
 esac
 if [ "$open_diagnostic" = 1 ]; then
     case $command in
         test-monochrome-timing) set -- "$@" --session 0 --calltrace 1 ;;
-        enable-s2|test-monochrome|enable-s2-stock|stock|sync) set -- "$@" --session "$session_preview" --calltrace 0 ;;
+        enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --session "$session_preview" --calltrace 0 ;;
     esac
 fi
 [ -z "$table" ] || set -- "$@" --table "$job/table.d4lut" --look "$look" --strength "$strength"

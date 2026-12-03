@@ -2,6 +2,31 @@
 static const char *nx_ui_data_root(void) {
     const char *data=getenv("NX300M_MOD_SOURCE_ROOT");return data&&*data?data:root;
 }
+/* LUT panel layout preference: 0 = classic full panel (default), 1 = the
+ * experimental floating horizontal-card HUD. A missing file, a symlink, a
+ * non-regular file or any value other than exactly "0\n"/"1\n" reads as 0:
+ * a damaged record must never silently enlarge the panel into HUD mode. */
+static int nx_ui_pref_read_layout(void) {
+    char path[NXUI_PATH];
+    const char *data=nx_ui_data_root();
+    struct stat64 path_stat,fd_stat;
+    char bytes[4];size_t used=0;int fd;
+    if(!data||snprintf(path,sizeof path,"%s/.state/lut-hud-layout",data)>=(int)sizeof path)return 0;
+    if(__lxstat64(3,path,&path_stat))return 0;
+    if(!S_ISREG(path_stat.st_mode))return 0;
+    fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return 0;
+    if(__fxstat64(3,fd,&fd_stat)||!S_ISREG(fd_stat.st_mode)){close(fd);return 0;}
+    while(used<sizeof bytes) {
+        ssize_t n=read(fd,bytes+used,sizeof bytes-used);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)break;
+        used+=(size_t)n;
+    }
+    close(fd);
+    if(used==2&&bytes[0]=='1'&&bytes[1]=='\n')return 1;
+    return 0;
+}
 static int nx_ui_pref_write(const char *name,const char *text) {
     char directory[NXUI_PATH],file[NXUI_PATH],temporary[NXUI_PATH];struct stat64 st;
     const char *data=nx_ui_data_root();

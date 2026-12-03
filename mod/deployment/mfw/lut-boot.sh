@@ -79,6 +79,12 @@ if [ "$fixture" = 0 ] && [ -x "$HERE/bin/lut_live_loader.arm" ] &&
             if [ -n "$lut_camera" ]; then
                 prewarm_yield_if_booting
                 flock 8
+                # The foreground gate may have finished the same hash while
+                # this worker waited for the lock; never hash twice.
+                if [ -e "$state/lut-admission-prewarmed" ]; then
+                    flock -u 8 || :
+                    break
+                fi
                 lut_prewarm_rc=0
                 nice -n 19 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
                     --pid "$lut_camera" >/dev/null 2>&1 || lut_prewarm_rc=$?
@@ -199,6 +205,129 @@ boot_diag_sample() {
     boot_note "diag $diag_tag state=$diag_state wchan=$diag_wchan syscall=$diag_syscall v=$diag_vsrc u=$diag_udd${diag_extra:+ $diag_extra}"
 }
 boot_done=0
+# Cold-boot idle gate (2026-12-03 card log): right after battery insertion the
+# camera main thread stays `state=R syscall=running` while the stock UI scans
+# the card and counts remaining shots. Hashing 8.4 MB and ptracing every thread
+# inside that window turned the restore into a 7 s first-screen stall and made
+# a user-opened panel miss its submit window. Wait, read-only and bounded, for
+# the main thread to look idle before the heavy boot restore. This never
+# blocks the stock UI (it only yields CPU) and falls through at the deadline.
+# Revert with NX_BOOT_IDLE_WAIT=0.
+boot_idle_wait() {
+    [ "$fixture" = 0 ] || return 0
+    [ "${NX_BOOT_IDLE_WAIT:-1}" != 0 ] || return 0
+    idle_pid=$1
+    idle_limit=${NX_BOOT_IDLE_WAIT_MS:-4000}
+    idle_confirm=${NX_BOOT_IDLE_CONFIRM:-2}
+    case $idle_limit in ''|*[!0-9]*) idle_limit=4000 ;; esac
+    case $idle_confirm in ''|*[!0-9]*) idle_confirm=2 ;; esac
+    [ "$idle_limit" -le 8000 ] || idle_limit=8000
+    [ "$idle_confirm" -ge 1 ] || idle_confirm=1
+    idle_waited=0
+    idle_seen=0
+    idle_state=-
+    idle_syscall=-
+    while [ "$idle_waited" -lt "$idle_limit" ]; do
+        idle_stat=
+        # /proc/<pid>/stat has no trailing newline, so `read` returns 1 after
+        # filling the variable; keep the bytes it did read.
+        IFS= read -r idle_stat 2>/dev/null < "/proc/$idle_pid/stat" || :
+        idle_state=-
+        if [ -n "$idle_stat" ]; then
+            idle_stat=${idle_stat##*)}
+            set -- $idle_stat
+            idle_state=${1:--}
+        fi
+        idle_sc=
+        IFS= read -r idle_sc 2>/dev/null < "/proc/$idle_pid/syscall" || :
+        idle_syscall=-
+        if [ -n "$idle_sc" ]; then
+            set -- $idle_sc
+            idle_syscall=${1:--}
+        fi
+        if [ "$idle_state" = R ] && [ "$idle_syscall" = running ]; then
+            idle_seen=0
+        else
+            idle_seen=$((idle_seen+1))
+        fi
+        [ "$idle_seen" -ge "$idle_confirm" ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+        idle_waited=$((idle_waited+100))
+    done
+    boot_note "idle-wait state=$idle_state syscall=$idle_syscall waited_ms=$idle_waited idle=$idle_seen"
+}
+# Foreground admission prewarm: once the main thread is idle, fill the shared
+# /var/run cache under nice 19 so `lut_engine boot` hits cached file identity
+# and its ptrace window covers only the slot write, not the 8.4 MB hash. The
+# background prewarm uses the same lock, so the two never hash in parallel.
+# Revert with NX_BOOT_PREWARM=0.
+boot_prewarm_admission() {
+    [ "$fixture" = 0 ] || return 0
+    [ "${NX_BOOT_PREWARM:-1}" != 0 ] || return 0
+    [ -x "$HERE/bin/lut_live_loader.arm" ] || return 0
+    [ ! -e "$state/lut-admission-prewarmed" ] || return 0
+    exec 8>"$state/admission-prewarm.lock" 2>/dev/null || return 0
+    prewarm_lock=0
+    prewarm_try=0
+    while [ "$prewarm_try" -lt 30 ]; do
+        if flock -n 8 2>/dev/null; then prewarm_lock=1; break; fi
+        prewarm_try=$((prewarm_try+1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    if [ "$prewarm_lock" = 1 ]; then
+        # Re-check under the lock: the background worker may have finished
+        # while this loop waited for it.
+        if [ ! -e "$state/lut-admission-prewarmed" ]; then
+            prewarm_at=$(date +%s)
+            if nice -n 19 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
+                --pid "$1" >/dev/null 2>&1; then
+                : > "$state/lut-admission-prewarmed" 2>/dev/null || :
+                boot_note "prewarm admission elapsed_s=$(( $(date +%s) - prewarm_at ))"
+            else
+                boot_note "prewarm admission unavailable; boot hashes inline"
+            fi
+        fi
+        flock -u 8 2>/dev/null || :
+    else
+        boot_note "prewarm lock busy; boot hashes inline"
+    fi
+    exec 8>&-
+}
+# SmartFilter admission prewarm for preview=1 boots. The background worker is
+# deliberately skipped for preview=1, so enable-s2 must not pay the eight-image
+# hash inside its own ptrace transaction. Called right before enable-s2: take
+# the shared prewarm lock (bounded), reuse any marker, or finish the read-only
+# warm-up here at nice 19. enable-s2 then hits the shared cache.
+# Revert with NX_BOOT_PREWARM=0.
+boot_wait_smartfilter_prewarm() {
+    [ "$fixture" = 0 ] || return 0
+    [ "${NX_BOOT_PREWARM:-1}" != 0 ] || return 0
+    [ -x "$HERE/smartfilter-preview.sh" ] || return 0
+    [ ! -e "$state/admission-prewarmed" ] || return 0
+    exec 8>"$state/admission-prewarm.lock" 2>/dev/null || return 0
+    prewarm_lock=0
+    prewarm_try=0
+    while [ "$prewarm_try" -lt 60 ]; do
+        if flock -n 8 2>/dev/null; then prewarm_lock=1; break; fi
+        prewarm_try=$((prewarm_try+1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    if [ "$prewarm_lock" = 1 ]; then
+        if [ ! -e "$state/admission-prewarmed" ]; then
+            prewarm_sf_at=$(date +%s)
+            if nice -n 19 /bin/sh "$HERE/smartfilter-preview.sh" admission-prewarm >/dev/null 2>&1; then
+                : > "$state/admission-prewarmed" 2>/dev/null || :
+                boot_note "prewarm smartfilter elapsed_s=$(( $(date +%s) - prewarm_sf_at ))"
+            else
+                boot_note "prewarm smartfilter unavailable; enable-s2 hashes inline"
+            fi
+        fi
+        flock -u 8 2>/dev/null || :
+    else
+        boot_note "prewarm smartfilter lock busy; enable-s2 hashes inline"
+    fi
+    exec 8>&-
+}
 boot_exit() {
     rc=$?
     trap - EXIT
@@ -246,6 +375,8 @@ while [ "$attempt" -lt 30 ]; do
 done
 [ "$attempt" -lt 30 ] || { printf 'LUT_BOOT camera readiness timeout\n' >&2; exit 1; }
 boot_diag_sample pre-boot "$camera"
+boot_idle_wait "${camera##*/}"
+boot_prewarm_admission "${camera##*/}"
 NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot
 boot_note 'Still restored'
 boot_milestone_sync
@@ -292,6 +423,7 @@ case $preview in
                         /bin/sh "$HERE/smartfilter-preview.sh" enable-s2
                         restored_preview=1
                     else
+                        boot_wait_smartfilter_prewarm
                         boot_try=0
                         while [ "$boot_try" -lt 3 ]; do
                             boot_rc=0

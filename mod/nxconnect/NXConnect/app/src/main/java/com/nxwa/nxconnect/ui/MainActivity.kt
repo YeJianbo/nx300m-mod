@@ -265,7 +265,7 @@ class MainActivity : AppCompatActivity() {
             OneUiTransitions.open(this, Intent(this, GalleryActivity::class.java))
         }
         home.btnRemote.setOnClickListener {
-            OneUiTransitions.open(this, Intent(this, RemoteActivity::class.java).putExtra("start_stock_video", true))
+            OneUiTransitions.open(this, Intent(this, RemoteActivity::class.java))
         }
         home.btnCameraSettings.setOnClickListener {
             val camera = NxApp.camera ?: return@setOnClickListener
@@ -319,6 +319,9 @@ class MainActivity : AppCompatActivity() {
                     StockRvfConnection.Phase.CONNECTED -> items.add("断开原厂遥控" to {
                         NxApp.stockRvf.cancel(cam, "原厂遥控已断开，可手动重试")
                     })
+                    StockRvfConnection.Phase.IDLE -> items.add("连接原厂遥控（备用）" to {
+                        NxApp.stockRvf.request(cam, explicitRetry = true)
+                    })
                     else -> items.add("重试原厂连接" to { NxApp.stockRvf.request(cam, explicitRetry = true) })
                 }
             }
@@ -338,14 +341,19 @@ class MainActivity : AppCompatActivity() {
         GalleryChrome.menu(this, anchor, items)
     }
 
+    /** RVF 是可选备用路径；IDLE 只表示可用，不应占据首页状态行。 */
+    private val StockRvfConnection.State.isActiveSession: Boolean
+        get() = phase == StockRvfConnection.Phase.PAIRING ||
+            phase == StockRvfConnection.Phase.CONNECTED
+
     private fun refreshHeaderStatus() {
         val connected = NxApp.isConnected
         val stock = NxApp.stockRvf.state.value.takeIf {
-            connected && it.camera === NxApp.camera && it.phase != StockRvfConnection.Phase.UNAVAILABLE
+            connected && it.camera === NxApp.camera && it.isActiveSession
         }
         b.statusLine.setCompoundDrawablesRelativeWithIntrinsicBounds(if (connected) R.drawable.ic_connected else 0, 0, 0, 0)
         b.statusLine.text = when {
-            stock != null -> "Mod 已连接"
+            stock != null -> "原厂遥控 · 已连接"
             connected -> "已连接"
             connectionBusy -> "正在连接…"
             else -> "未连接"
@@ -538,14 +546,14 @@ class MainActivity : AppCompatActivity() {
     private fun status(text: String, colorRes: Int = R.color.nx_text_dim) {
         refreshHeaderStatus()
         b.statusLine.text = when {
-            NxApp.isConnected -> if (NxApp.stockRvf.state.value.phase == StockRvfConnection.Phase.UNAVAILABLE) "已连接" else "Mod 已连接"
+            NxApp.isConnected -> "Mod 已连接"
             colorRes == R.color.nx_err || colorRes == R.color.nx_error -> "连接失败"
             colorRes == R.color.nx_warn -> "连接待处理"
             connectionBusy -> "正在连接…"
             else -> "未连接"
         }
         val stock = NxApp.stockRvf.state.value
-        b.autoStatus.text = if (NxApp.isConnected && stock.camera === NxApp.camera && stock.phase != StockRvfConnection.Phase.UNAVAILABLE)
+        b.autoStatus.text = if (NxApp.isConnected && stock.camera === NxApp.camera && stock.isActiveSession)
             stock.message else if (text == getString(R.string.status_not_connected)) "连接相机后显示拍摄状态" else text
         b.statusLine.contentDescription = "${b.statusLine.text}，$text"
         if (NxApp.isConnected && !connectionBusy && colorRes in listOf(R.color.nx_warn, R.color.nx_err, R.color.nx_error)) {

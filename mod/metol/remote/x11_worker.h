@@ -3,7 +3,7 @@
  * preserve the wire protocol without copying a frame through a blocking pipe. */
 #include <sys/prctl.h>
 enum { XW_CAPTURE=1,XW_INPUT,XW_RELEASE,XW_QUEUE=8,XW_DEADLINE=1500,XW_IDLE=1000 };
-struct xw_command { int kind;char query[1024]; };
+struct xw_command { int kind;int overlay;char query[1024]; };
 struct xw_result { int code,fn,shutter; };
 struct xw_shared {
     struct block blocks[BLOCKS];
@@ -67,7 +67,7 @@ static void xw_child(int fd,pid_t parent) {
         do { received=recv(fd,&command,sizeof command,0); } while (received<0 && errno==EINTR);
         if (received!=sizeof command) _exit(0);
         if (command.kind==XW_CAPTURE) {
-            if (capture()) {
+            if (capture(command.overlay)) {
                 memcpy(xw.shared->blocks,blocks,sizeof blocks);
                 memcpy(xw.shared->hashes,frame_hashes,sizeof frame_hashes);
                 result.code=200;
@@ -134,7 +134,7 @@ static void xw_poll(void) {
             if (result.code==200 && xw.jobs[0].command.kind==XW_CAPTURE) {
                 memcpy(blocks,xw.shared->blocks,sizeof blocks);
                 memcpy(frame_hashes,xw.shared->hashes,sizeof frame_hashes);
-                frame_ready=1;frame_time=now_ms();
+                frame_ready=1;frame_time=now_ms();frame_overlay=xw.jobs[0].command.overlay;
             }
             xw_complete(result.code,result.fn,result.shutter);
         } else if ((size<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) || size>=0) { xw_fail();return; }
@@ -142,7 +142,8 @@ static void xw_poll(void) {
     while (xw.count && !xw.active) {
         struct xw_job *job=&xw.jobs[0];
         if (now_ms()>=job->deadline) { xw_complete(503,0,0);continue; }
-        if (job->command.kind==XW_CAPTURE && frame_ready && now_ms()-frame_time<200) { xw_complete(200,0,0);continue; }
+        if (job->command.kind==XW_CAPTURE && frame_ready && frame_overlay==job->command.overlay &&
+            now_ms()-frame_time<200) { xw_complete(200,0,0);continue; }
         if ((!xw.pid && !xw_start()) || xw.retiring) { xw_complete(503,0,0);continue; }
         ssize_t size=send(xw.fd,&job->command,sizeof job->command,MSG_DONTWAIT|MSG_NOSIGNAL);
         if (size!=sizeof job->command) { xw_fail();return; }
@@ -193,8 +194,14 @@ static void osd(struct mg_connection *c,struct http_message *h) {
     }
     /* Do not retain multiple full frames for a client that stopped reading. */
     if (c->send_mbuf.len) { c->flags|=MG_F_CLOSE_IMMEDIATELY;return; }
+    char overlay[8];
+    int overlay_only=mg_get_http_var(&h->query_string,"overlay",overlay,sizeof overlay)>=0 &&
+        (!strcmp(overlay,"1")||!strcasecmp(overlay,"true"));
     struct xw_job *job=xw_enqueue(XW_CAPTURE,c);
-    if (job) memcpy(job->previous,previous,sizeof previous);
+    if (job) {
+        job->command.overlay=overlay_only;
+        memcpy(job->previous,previous,sizeof previous);
+    }
 }
 static void release_inputs(void) {
     /* A media pause must discard controls not yet sent to the camera. The

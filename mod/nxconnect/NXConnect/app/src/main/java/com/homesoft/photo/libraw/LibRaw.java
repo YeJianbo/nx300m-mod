@@ -279,6 +279,24 @@ public class LibRaw implements AutoCloseable {
 
     public native ByteBuffer getColorCurve();
 
+    /**
+     * Output geometry of the processed image after LibRaw's flip handling. Differs from
+     * {@link #getWidth()}/{@link #getHeight()} (internal sizes) for rotated frames.
+     */
+    public native int getOutputWidth();
+    public native int getOutputHeight();
+
+    /**
+     * Copy a row band of the processed image as 16-bit linear RGB, 3 samples per pixel.
+     * Requires {@link #open(String)} and {@link #dcrawProcess()} first. The samples are the
+     * pre-curve `imgdata.image` values in the selected output colour space; apply
+     * {@link #getColorCurve()} when quantizing to display/JPEG.
+     *
+     * @param destination receives {@code rows * getOutputWidth() * 3} samples
+     * @return 0 on success, negative when the band does not fit the image or the array
+     */
+    public native int readLinearRgb16(short[] destination, int topRow, int rows);
+
     @RequiresApi(26)
     private native boolean drawHardwareBuffer(HardwareBuffer hardwareBuffer);
 

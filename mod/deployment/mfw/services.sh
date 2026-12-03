@@ -85,6 +85,27 @@ if [ "$result" -ne 0 ]; then
     printf 'Startup failed; inspect remote.log and supervisor.log. No camera restart attempted.\n'
     exit "$result"
 fi
+# Opt-in boot-time hotspot: the camera menu writes .state/hotspot-autostart=1
+# under the SD data root. Start only after the HTTP daemon is ready so the
+# phone has a service to reach, and never fight the stock RVF for the radio:
+# hotspot.sh refuses a foreign interface/daemon owner and reports failed:<stage>
+# without killing it. The hotspot seed/password lives on the data root, so the
+# same key survives reboots.
+data_root=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+hotspot_autostart=$(sed -n '1p' "$data_root/.state/hotspot-autostart" 2>/dev/null) || hotspot_autostart=0
+case $hotspot_autostart in
+    1)
+        hotspot_script=$ROOT/hotspot.sh
+        [ -r "$hotspot_script" ] && [ ! -L "$hotspot_script" ] || hotspot_script=$data_root/hotspot.sh
+        if [ -r "$hotspot_script" ] && [ ! -L "$hotspot_script" ]; then
+            # hotspot.sh keeps its seed/SSID on NX300M_MOD_SOURCE_ROOT, so the
+            # WPA key is reused across cold boots while the bytes still come
+            # from the verified RAM runtime.
+            ( /bin/sh "$hotspot_script" start \
+                </dev/null >> "$STATE/hotspot-autostart.log" 2>&1 7>&- ) &
+            fn_note 'services: hotspot autostart requested'
+        fi ;;
+esac
 
 inspect_remote() {
     record_alive || return 0

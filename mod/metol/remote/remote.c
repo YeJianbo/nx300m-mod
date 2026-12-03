@@ -200,12 +200,16 @@ static struct block blocks[BLOCKS];
 static uint32_t frame_hashes[BLOCKS];
 static long long frame_time;
 static int frame_ready;
+static int frame_overlay;
 #include "screen.h"
 #include "nv12_jpeg.h"
-static int capture(void) {
+/* overlay=0: composite X11 over the stock video plane, alpha forced opaque.
+ * overlay=1: return the premultiplied X11 layer alone so a client that already
+ * has the video (e.g. /liveview.mjpg) can draw it once. */
+static int capture(int overlay) {
     int width=DisplayWidth(display,DefaultScreen(display)), height=DisplayHeight(display,DefaultScreen(display));
     if (!((width==480 && height==800) || (width==800 && height==480))) return 0;
-    if (!lcd_video_read(width,height)) return 0;
+    if (!overlay && !lcd_video_read(width,height)) return 0;
     opaque_windows(width,height);
     XImage *image=XGetImage(display,DefaultRootWindow(display),0,0,width,height,AllPlanes,ZPixmap);
     if (!image) return 0;
@@ -219,14 +223,21 @@ static int capture(void) {
         int alpha=screen_opaque[sy*width+sx]?255:pixel[3];
         /* Evas RGB is premultiplied. Opaque black menus must cover video;
          * the unused alpha byte of Metol's RGB window is handled above. */
-        unsigned char rgba[4]={clamp_rgb(pixel[2]+(video[0]*(255-alpha)+127)/255),
-                               clamp_rgb(pixel[1]+(video[1]*(255-alpha)+127)/255),
-                               clamp_rgb(pixel[0]+(video[2]*(255-alpha)+127)/255),255};
+        unsigned char rgba[4];
+        if (overlay) {
+            /* Premultiplied X11 layer only; the client already has the video. */
+            rgba[0]=pixel[2];rgba[1]=pixel[1];rgba[2]=pixel[0];rgba[3]=(unsigned char)alpha;
+        } else {
+            rgba[0]=clamp_rgb(pixel[2]+(video[0]*(255-alpha)+127)/255);
+            rgba[1]=clamp_rgb(pixel[1]+(video[1]*(255-alpha)+127)/255);
+            rgba[2]=clamp_rgb(pixel[0]+(video[2]*(255-alpha)+127)/255);
+            rgba[3]=255;
+        }
         for (int k=0;k<4;k++) { blocks[bi].pixels[at+k]=rgba[k];frame_hashes[bi]+=rgba[k]+x+y; }
     }
     XDestroyImage(image);
     for (int i=0; i<BLOCKS; i++) blocks[i].hash=htonl(frame_hashes[i]);
-    frame_time=now_ms();frame_ready=1;return 1;
+    frame_time=now_ms();frame_ready=1;frame_overlay=overlay;return 1;
 }
 static void osd_reply(struct mg_connection *c,const uint32_t previous[BLOCKS]) {
     int count=0;for (int i=0;i<BLOCKS;i++) if (previous[i]!=frame_hashes[i]) count++;
@@ -1179,7 +1190,7 @@ static void handler(struct mg_connection *c,int event,void *data) {
         if (nx_discovery.mac[0]) snprintf(mac_json,sizeof mac_json,"\"%s\"",nx_discovery.mac);
         if (nx_discovery.instance[0]) snprintf(instance_json,sizeof instance_json,"\"%s\"",nx_discovery.instance);
         char custom_json[768],menu_json[384];custom_key_status(custom_json,sizeof custom_json);menu_key_status(menu_json,sizeof menu_json);
-        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
+        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"osd_overlay\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
     } else if (!strcmp(uri,"/api/v1/mods/status")) mm_request(c,h,0);
     else if (!strcmp(uri,"/api/v1/panel/entry")) {
         if (mg_vcmp(&h->method,"GET")) reply(c,405,"{\"error\":\"GET required\"}");

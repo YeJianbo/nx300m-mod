@@ -64,11 +64,12 @@ class StockRvfConnection(
         }
     }
 
-    fun attach(camera: NxCamera) {
+    /** MOD 服务是主路径；只有用户明确点“连接原厂遥控”才发起配对。 */
+    fun attach(camera: NxCamera, autoRequest: Boolean = true) {
         clearClient()
         val supported = camera.profile.geometry == OsdGeometry.NX300M
         mutableState.value = State(camera, if (supported) Phase.IDLE else Phase.UNAVAILABLE)
-        if (supported) request(camera)
+        if (supported && autoRequest) request(camera)
     }
 
     fun detach() {

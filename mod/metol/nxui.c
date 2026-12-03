@@ -104,6 +104,65 @@ static int lut_origin_selected,lut_origin_strength;
 static struct nx_lut_tune lut_origin_tune;
 static int lut_reference_scene,lut_reference_original,lut_reference_press,lut_list_open,lut_list_cursor;
 static int lut_fn_down;
+/* Experimental floating HUD layout (lut-hud-layout=1). lut_hud=1 switches the
+ * LUT panel from the classic 800x480 surface to a bottom-docked 108 px strip
+ * (168 px while the tune drawer is open). lut_hud_drawer is the Fn/trigger
+ * drawer state; it never changes the saved look, only the visible layout. */
+static int lut_hud,lut_hud_drawer;
+/* HUD live preview: a 150 ms debounce coalesces wheel/touch bursts into one
+ * mailbox hot transaction. Zero until a card or value actually changes, so a
+ * preview-off session never spawns the engine. lut_hud_preview_used records
+ * that the RAM selection was re-pointed and must be restored on discard;
+ * lut_hud_restore_off means the re-point replaced a stock (LUT-off) view, so
+ * the undo is the stock passthrough rather than any table. */
+static long long lut_hud_preview_due;
+static int lut_hud_preview_used,lut_hud_preview_again,lut_hud_restore_off;
+static int lut_hud_restore_pending;
+/* Read the runtime selection ("generation path strength"). The panel only
+ * needs the current table path and strength; the engine keeps the strict
+ * copy. Missing, truncated and malformed files all read as "no selection",
+ * which the caller treats as a stock start. */
+static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
+    FILE *in=fopen("/var/run/nx300m-lut-selection","r");
+    if(!in)return 0;
+    char body[512];size_t bytes=fread(body,1,sizeof body-1,in);
+    int extra=fgetc(in),failed=ferror(in);fclose(in);
+    if(extra!=EOF||failed||!bytes)return 0;
+    body[bytes]=0;
+    if(strlen(body)!=bytes)return 0;
+    char *fields[3],*p=body;int count=0;
+    while(*p){
+        while(*p==' '||*p=='\t'||*p=='\n'||*p=='\r')p++;
+        if(!*p)break;
+        if(count==3)return 0;
+        fields[count++]=p;
+        while(*p&&*p!=' '&&*p!='\t'&&*p!='\n'&&*p!='\r')p++;
+        if(*p)*p++=0;
+    }
+    if(count<2)return 0;
+    for(const char *d=fields[0];*d;d++)if(*d<'0'||*d>'9')return 0;
+    size_t length=strlen(fields[1]);
+    if(length<2||length>=size)return 0;
+    memcpy(path,fields[1],length+1);
+    int parsed=100;
+    if(count==3){
+        parsed=0;
+        for(const char *d=fields[2];*d;d++){
+            if(*d<'0'||*d>'9'||parsed>100)return 0;
+            parsed=parsed*10+(*d-'0');
+        }
+        if(parsed>100)return 0;
+    }
+    *strength=parsed;
+    return 1;
+}
+static long long lut_hud_preview_last;
+static char lut_hud_restore_path[512];
+static int lut_hud_restore_strength;
+static void lut_hud_schedule_preview(void);
+static void lut_hud_preview_tick(void);
+static int lut_hud_start_preview(void);
+static int lut_hud_start_restore(void);
 static int lut_tab_start=-1;
 static long long lut_reference_pressed_at;
 static void resize_panel(void);
@@ -447,6 +506,12 @@ static int panel_show(void) {
     XMapRaised(display, window);
     XSetClipMask(display, xlib.surf->gc, None);
     nk_xsurf_blit(window, xlib.surf, (unsigned)width, (unsigned)height);
+    /* The blit copied whatever the surface held before this session's first
+     * draw. Drop the retained-frame state so the next render uploads a full
+     * image instead of diffing against that stale content; the diff would
+     * otherwise leave untouched bands (the action row) blank. */
+    xlib.surf->image_valid = 0;
+    xlib.surf->force_full = 1;
     panel_stage("visible-draw-fence-begin");
     XSync(display, False);
     panel_drain_visibility();
@@ -690,15 +755,26 @@ static int checked(const char *name) {
 static void resize_panel(void) {
     int next_width = mfw_quick ? 560 : 800;
     if (next_width > panel_parent_height) next_width = panel_parent_height;
-    int next = mfw_services ? (mfw_quick ? 240 : mfw_preview>=3?480:(*mfw_status ? 336 : mfw_preview?296:264)) : (menu ? 336 : (lut_mode ? 480 : 216));
+    /* The floating HUD keeps the centre focus box clear: 108 px for the
+     * five text-only cards and 168 px once the tune drawer is open. The
+     * classic layout keeps its existing full-surface heights untouched. */
+    int next = mfw_services ? (mfw_quick ? 240 : mfw_preview>=3?480:(*mfw_status ? 336 : mfw_preview?296:264))
+                            : (menu ? 336 : (lut_mode ? (lut_hud ? (lut_hud_drawer ? 168 : 108) : 480) : 216));
     if (next > DisplayWidth(display, screen)) next = DisplayWidth(display, screen);
     dirty = 1;
     if (next == height && next_width == width) return;
     height = next; width = next_width;
+    /* x=0 is the physical bottom edge after the panel rotation; the window
+     * height alone decides how much of the viewfinder stays uncovered. */
     XMoveResizeWindow(display, window, mfw_quick ? (DisplayWidth(display,screen)-height)/2 : 0, (panel_parent_height-width)/2,
         (unsigned)height, (unsigned)width);
     /* Resize only our CPU image alongside the native window. */
     nk_xsurf_resize(xlib.surf, (unsigned)width, (unsigned)height);
+    /* A size change invalidates the retained damage history even when the
+     * surface dimensions happen to match (the first draw of a short panel can
+     * otherwise diff against the pre-resize command list and upload only a
+     * sliver). Repaint the whole surface once. */
+    xlib.surf->force_full=1;
     dirty = 1;
 }
 #include "nxui_prefs.h"
@@ -899,6 +975,11 @@ static void open_mfw_lut(void) {
     setenv("NX300M_MOD_ROOT", root, 1);
     setenv("NX300M_MOD_SOURCE_ROOT", root, 1); setenv("NX300M_MOD_SOURCE_ID", identity, 1);
     engine = mfw_lut_engine; live = !mfw_readonly; lut_mode = 1;
+    /* Sampled once on entry, like every other card preference: a mid-session
+     * settings change must not resize an already open panel under the user. */
+    lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;
+    lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
+    lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
     mfw_lut_quick = mfw_quick; mfw_services = mfw_quick = menu = 0;
     touch_active = 0; resize_panel();
 }
@@ -908,6 +989,9 @@ static void return_mfw_menu(void) {
     setenv("NX300M_MOD_ROOT", root, 1);
     mfw_services = menu = 1; mfw_quick = mfw_lut_quick;
     lut_mode = live = lut_draft = 0; nx_queue_init(&queue);
+    lut_hud=lut_hud_drawer=0;
+    lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
+    lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
     status[0] = 0; touch_active = 0; resize_panel();
     feature_snapshot();
 }
@@ -915,8 +999,12 @@ static void choose(int index) {
     if (count <= 0 || queue.close_requested) return;
     if (lut_mode) {
         /* While a confirmed request waits for its child, browsing is paused so
-         * the applying indicator always names the request being applied. */
-        if (queue.commit_requested || child) return;
+         * the applying indicator always names the request being applied. A
+         * RAM-only hot preview (kind 6/7) owns no card state, so a new pick is
+         * still local: it reschedules the debounce and the running child's
+         * completion folds into it. Dropping those picks lost left/right taps
+         * during preview. */
+        if (queue.commit_requested || (child && busy_kind != 6 && busy_kind != 7)) return;
         int next=(index+count)%count;
         if(next!=selected&&!lut_select_look(next))return;
         fprintf(stderr, "LUT_CHOICE event=select index=%d key=%s running=%d\n",
@@ -981,6 +1069,9 @@ static void confirm_lut(int target) {
     queue.close_requested = 0;
     lut_draft = lut_current_dirty();
     lut_submit_failed=0;lut_leave_dialog=0;
+    /* The confirmed apply replaces the RAM selection with the persisted card
+     * table, so the transient HUD compose no longer needs an undo. */
+    if(lut_hud&&!child)lut_hud_preview_used=0;
 }
 static void change_lut_strength(int delta) {
     /* Strength edits stay in the selected look's own draft; a confirmed
@@ -1118,6 +1209,120 @@ static int start_child(int kind, int index, const char *command) {
     output[0] = 0;
     if (kind == 1) preview_status(); else message("正在执行…");
     return 1;
+}
+/* Only a running SmartFilter preview can accept a mailbox hot update. With
+ * the preview off this is a no-op by construction: no child, no selection
+ * write, no card write. The debounce coalesces a wheel burst into one
+ * transaction; the tune snapshot is taken when the child starts. */
+static void lut_hud_schedule_preview(void) {
+    if(!lut_hud||!lut_mode||queue.commit_requested||queue.close_requested)return;
+    if(lut_preview_shown!=NX_PREVIEW_ON)return;
+    /* A running hot update already owns the mailbox; remember the newer edit
+     * and reschedule once it completes instead of queueing a second child. */
+    if(child){if(busy_kind==6)lut_hud_preview_again=1;return;}
+    lut_hud_preview_due=now_ms()+150;
+    /* Remember what the camera was actually showing before this session
+     * re-pointed the RAM selection, so a discard restores that exact state
+     * without touching the card. The runtime selection file is the authority:
+     * lut_origin_selected only mirrors the card record and is -1 (or 0) for
+     * a stock start, and it never knows about a composed nx-tune-* directory. */
+    if(!lut_hud_preview_used){
+        lut_hud_preview_used=1;
+        lut_hud_restore_off=1;
+        lut_hud_restore_path[0]=0;
+        lut_hud_restore_strength=lut_origin_strength;
+        char path[256];int strength=100;
+        if(lut_hud_read_runtime(path,sizeof path,&strength)){
+            /* accept only a plausible d4lut path from our own data root */
+            size_t length=strlen(path);
+            if(length>11&&!strcmp(path+length-11,"/table.d4lut")){
+                snprintf(lut_hud_restore_path,sizeof lut_hud_restore_path,"%s",path);
+                lut_hud_restore_strength=(int)strength;
+                lut_hud_restore_off=0;
+            }
+        }
+        /* A stock start has no runtime selection at all: undo by strength 0. */
+        if(lut_origin_selected>0&&lut_hud_restore_off){
+            snprintf(lut_hud_restore_path,sizeof lut_hud_restore_path,
+                "%s/looks/%s/table.d4lut",root,recipes[lut_origin_selected].key);
+            lut_hud_restore_strength=lut_origin_strength;
+            lut_hud_restore_off=0;
+        }
+    }
+}
+static void lut_hud_preview_tick(void) {
+    if(!lut_hud_preview_due||now_ms()<lut_hud_preview_due)return;
+    lut_hud_preview_due=0;
+    if(!lut_hud||!lut_mode||child||queue.commit_requested||queue.close_requested)return;
+    if(lut_preview_shown!=NX_PREVIEW_ON)return;
+    /* selected 0 is the stock look and is a real preview target: with the
+     * preview running it must re-point the S2 path back to the stock
+     * passthrough, otherwise the viewfinder keeps the previous look. */
+    lut_hud_start_preview();
+}
+/* Fork the engine for a RAM-only hot preview (kind 6) or its undo (kind 7).
+ * Neither path persists a choice: the card is written only by confirm_lut. */
+static int lut_hud_spawn(int kind,char *const argv[]) {
+    int pipefd[2];pid_t pid;
+    if(child||!live)return 0;
+    if(pipe(pipefd)<0)return 0;
+    pid=fork();
+    if(pid<0){close(pipefd[0]);close(pipefd[1]);return 0;}
+    if(pid==0){
+        char envpath[1024];const char *old=getenv("PATH");
+        setpriority(PRIO_PROCESS,0,0);setpgid(0,0);
+        close(pipefd[0]);dup2(pipefd[1],STDOUT_FILENO);dup2(pipefd[1],STDERR_FILENO);
+        close(pipefd[1]);close(ConnectionNumber(display));
+        if(chdir(root))_exit(126);
+        snprintf(envpath,sizeof envpath,"%s:%s",root,old?old:"/usr/bin:/bin");
+        setenv("PATH",envpath,1);
+        if(arm_runner&&*arm_runner)execl(arm_runner,arm_runner,"-cpu","cortex-a9","-L","/",engine,argv[0],argv[1],argv[2],
+            argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],argv[9],argv[10],(char *)0);
+        else execl(engine,engine,argv[0],argv[1],argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],argv[9],argv[10],(char *)0);
+        _exit(127);
+    }
+    setpgid(pid,pid);
+    close(pipefd[1]);fcntl(pipefd[0],F_SETFL,O_NONBLOCK);
+    child_fd=pipefd[0];child=pid;busy_kind=kind;busy_recipe=selected;
+    backend_phase=0;pipe_eof=0;
+    child_started=now_ms();child_timed_out=child_slow=0;output_len=0;output[0]=0;
+    return 1;
+}
+static int lut_hud_start_preview(void) {
+    char strength[4],v[NX_TUNE_FIELDS][8];
+    char *argv[11];
+    if(!lut_hud||!lut_mode)return 0;
+    /* Card 0 is the stock look: re-point the S2 path at the stock passthrough
+     * so the viewfinder returns to unfiltered colour, and only at the RAM
+     * layer — the card records are the user's saved choice and stay put. */
+    if(selected<=0)return lut_hud_spawn(6,(char *const[]){
+        (char *)"preview-hot-off",(char *)"0",(char *)"0",(char *)"0",(char *)"0",
+        (char *)"0",(char *)"0",(char *)"0",(char *)"0",(char *)"0",(char *)"0"});
+    snprintf(strength,sizeof strength,"%d",lut_strength);
+    for(int i=0;i<NX_TUNE_FIELDS;i++)snprintf(v[i],sizeof v[i],"%d",lut_tune.value[i]);
+    argv[0]=(char *)"preview-hot";argv[1]=recipes[selected].key;argv[2]=strength;
+    for(int i=0;i<NX_TUNE_FIELDS;i++)argv[3+i]=v[i];
+    return lut_hud_spawn(6,argv);
+}
+static int lut_hud_start_restore(void) {
+    char strength[4];
+    char *argv[11];
+    if(!lut_hud_preview_used)return 0;
+    /* A session that started on the stock look undoes by asking the engine for
+     * the same passthrough it used for card 0; a session that started on a
+     * table (including a composed nx-tune-* directory) re-points that exact
+     * path. Neither branch writes .state. */
+    if(lut_hud_restore_off||!lut_hud_restore_path[0]){
+        lut_hud_preview_used=0;
+        return lut_hud_spawn(7,(char *const[]){
+            (char *)"preview-hot-off",(char *)"0",(char *)"0",(char *)"0",(char *)"0",
+            (char *)"0",(char *)"0",(char *)"0",(char *)"0",(char *)"0",(char *)"0"});
+    }
+    snprintf(strength,sizeof strength,"%d",lut_hud_restore_strength);
+    argv[0]=(char *)"preview-hot-restore";argv[1]=lut_hud_restore_path;argv[2]=strength;
+    for(int i=3;i<11;i++)argv[i]=(char *)"0";
+    lut_hud_preview_used=0;
+    return lut_hud_spawn(7,argv);
 }
 static int mfw_action_allowed(const char *action) {
     const char *allowed[] = {"status", "network-info", "lut", "menu", "gallery", "disable-autostart", "enable-autostart", "close",
@@ -1274,7 +1479,19 @@ static void poll_child(void) {
             return;
         }
         /* LUT/preview controls own drain and ptrace recovery. A UI deadline
-         * must not kill their process group while the camera is paused. */
+         * must not kill their process group while the camera is paused. The
+         * shutter undo is the exception: it runs after the panel is already
+         * hidden, so a wedged engine must not keep this process (and the
+         * launcher lock) alive forever. Stop waiting, log it, and let the
+         * child be reaped by init. */
+        if (busy_kind == 7 && age > 8000) {
+            fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE abandoned pid=%ld elapsed_ms=%lld\n",
+                (long)child, age);
+            lut_hud_restore_pending=0;
+            close(child_fd); child_fd=-1; child=0;
+            return;
+        }
+        if (busy_kind == 6 || busy_kind == 7) return;
         if ((busy_kind == 1 && lut_mode) || (busy_kind == 5 && mfw_child_preview)) {
             if (age > 12000 && !child_slow) {
                 child_slow = 1;
@@ -1414,6 +1631,30 @@ static void poll_child(void) {
              * the start row is retryable. */
             if (mfw_preview==7) feature_page(7);
         }
+    } else if (busy_kind == 6) {
+        /* A hot preview is best-effort: a failure keeps the local preview and
+         * the card state untouched, so it must not raise the submit banner.
+         * The stock card runs the same debounce path but publishes a strength-0
+         * passthrough, so its result is logged under its own name. */
+        int hot_off=busy_recipe<=0;
+        const char *tag=hot_off?"LUT_HUD_PREVIEW_HOT_OFF":"LUT_HUD_PREVIEW_HOT";
+        fprintf(stderr,"%s %s elapsed_ms=%lld\n",tag,success?"ok":"failed",now_ms()-child_started);
+        lut_hud_preview_last=now_ms();
+        if(lut_hud_restore_pending) {
+            /* The shutter asked for the undo while this hot update still owned
+             * the mailbox. Now that it is reaped, publish it and let the loop
+             * exit on the next iteration. */
+            lut_hud_restore_pending=0;
+            if(lut_hud_start_restore())
+                fprintf(stderr,"LUT_HUD shutter_restore started stage=after-hot\n");
+            else
+                fprintf(stderr,"LUT_HUD shutter_restore skipped stage=after-hot engine=unavailable\n");
+        } else if(lut_hud_preview_again){lut_hud_preview_again=0;lut_hud_schedule_preview();}
+        dirty=1;
+    } else if (busy_kind == 7) {
+        fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE ok=%d\n",success);
+        lut_hud_restore_pending=0;
+        dirty=1;
     } else if (busy_kind == 1) {
         was_commit = queue.committing;
         int request_index = lut_mode && lut_request_inflight_valid ? lut_request_index(&lut_request_inflight) : busy_recipe;
@@ -1806,7 +2047,7 @@ int main(int argc, char **argv) {
     long long last_discrete_ms = 0;
     const char *delay_reason = "none";
     static const char *reason_names[] = {"none","child","apply_tick","preview_due","reference_press",
-        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due"};
+        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due","hud_preview_due"};
     static long long reason_count[sizeof reason_names / sizeof *reason_names];
     long long first_frame_boot_ms = -1;
     long long recipes_ready, display_ready, window_ready, font_ready, backend_ready;
@@ -1903,7 +2144,8 @@ int main(int argc, char **argv) {
         DisplayWidth(display, screen), DisplayHeight(display, screen), DefaultDepth(display, screen));
     /* Allocate the actual entry layout once, rather than create a small
      * pixmap and immediately discard it when load_menu resizes the panel. */
-    height = mfw_services ? 264 : (initial_menu ? 336 : (lut_mode ? 480 : 216));
+    if(lut_mode){lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;}
+    height = mfw_services ? 264 : (initial_menu ? 336 : (lut_mode ? (lut_hud ? 108 : 480) : 216));
     if (height > DisplayWidth(display, screen)) height = DisplayWidth(display, screen);
     if (DisplayHeight(display, screen) < width || DisplayWidth(display, screen) < height) {
         fprintf(stderr, "NX300M raw display must be at least %dx%d\n", height, width); XCloseDisplay(display); return 4;
@@ -2045,12 +2287,15 @@ int main(int argc, char **argv) {
         if (interrupted || (lifetime > 0 && now_ms()-started >= lifetime)) queue.close_requested = 1;
         /* 半按快门 S1：/dev/input/event0 code 125 (KEY_LEFTMETA) press ⇒ 关闭 */
         nx_panel_input_read_evdev(&panel_input, request_s1_close);
-        /* EV_S1.sh 通道（备用）：每 100ms 检查并消费标记 */
+        /* EV_S1.sh 通道（备用）：每 100ms 检查并消费标记。This is the same
+         * emergency yield as the evdev edge, so it must run the same discard:
+         * a HUD session that re-pointed the RAM selection has to undo it here
+         * too, which request_s1_close() does. */
         if (tick - close_flag_check >= 100) {
             close_flag_check = tick;
             if (access("/tmp/nxui-close", F_OK) == 0) {
                 unlink("/tmp/nxui-close");
-                queue.close_requested = 1;
+                request_s1_close();
             }
         }
         /* Leave unconsumed input in Xlib until its frame. Resetting Nuklear's
@@ -2209,7 +2454,15 @@ int main(int argc, char **argv) {
                 touch_active = 0;
                 if (step < 1 && (dx >= 30 || dx <= -30)) step = 1;   /* 轻扫阈值 30px */
                 if (!menu && step > 0) {
-                    if(lut_mode){for(int swipe=0;swipe<step;swipe++)lut_step(dx<0?1:-1);}
+                    if(lut_mode){
+                        /* The HUD strip carries the stock card, so its own
+                         * step walks lut_hud_cards; lut_step only knows the
+                         * category list, which starts at index 1. */
+                        for(int swipe=0;swipe<step;swipe++){
+                            if(lut_hud)lut_hud_step(dx<0?1:-1);
+                            else lut_step(dx<0?1:-1);
+                        }
+                    }
                     else choose(selected + (dx < 0 ? step : -step));
                     nk_input_motion(ctx, -10000, -10000);
                     dirty = 1;
@@ -2249,6 +2502,7 @@ int main(int argc, char **argv) {
         if (mfw_open_lut && !queue.close_requested) open_mfw_lut();
         panel_check_visibility();
         poll_child();
+        lut_hud_preview_tick();
         refresh_services(0);
         /* Animate only an active control transaction, never the idle panel.
          * Completion comes from the backend, not a cosmetic timer. */
@@ -2262,8 +2516,35 @@ int main(int argc, char **argv) {
             nx_panel_input_hide(&panel_input);
             nx_panel_input_drain_s1(&panel_input, request_s1_close);
         }
-        /* Closing waits for an in-flight write; it discards unapplied browsing requests. */
-        if (queue.close_requested && !queue.commit_requested && !child) break;
+        /* Closing waits for an in-flight write; it discards unapplied browsing
+         * requests. A HUD session that re-pointed the RAM selection must undo
+         * that first, otherwise a half-pressed shutter hands the camera back
+         * still showing a look the user never saved. The restore child closes
+         * the display and runs in its own process group, so the panel does not
+         * have to wait for it: fork it, then exit on the same frame. */
+        if (queue.close_requested && !queue.commit_requested) {
+            if(lut_mode&&lut_hud&&lut_hud_preview_used) {
+                if(child&&busy_kind==6) {
+                    /* A hot update owns the mailbox; undo it as soon as that
+                     * bounded child finishes instead of racing its rename. */
+                    lut_hud_restore_pending=1;
+                    fprintf(stderr,"LUT_HUD shutter_restore deferred busy=6\n");
+                } else if(!child) {
+                    if(lut_hud_start_restore()) {
+                        lut_hud_restore_pending=1;
+                        fprintf(stderr,"LUT_HUD shutter_restore started\n");
+                    } else
+                        fprintf(stderr,"LUT_HUD shutter_restore skipped engine=unavailable\n");
+                }
+            }
+            /* A shutter undo needs two bounded waits: the hot child must be
+             * reaped before the undo can publish, and the undo child itself
+             * must finish before the process exits. lut_hud_restore_pending
+             * tracks both; lut_hud_preview_used is already cleared once the
+             * undo is spawned. */
+            if(lut_hud_restore_pending||(child&&busy_kind==7)) continue;
+            break;
+        }
         if (!child && (!queue.close_requested || queue.commit_requested) && (index = nx_queue_take(&queue, now_ms())) >= 0)
             if (!start_child(1, index, NULL)) { nx_queue_done(&queue, 0); message("后端启动失败"); }
         if(lut_mode&&!child&&!queue.commit_requested&&lut_reference_dirty&&tick>=lut_reference_due)
@@ -2384,6 +2665,11 @@ int main(int argc, char **argv) {
             if (!child && !queue.commit_requested && lut_mode && (lut_reference_dirty || lut_reference_final)
                 && lut_reference_due > tick && lut_reference_due - tick < delay)
                 { delay = lut_reference_due - tick; delay_reason = "reference_due"; }
+            /* The HUD preview debounce is a real timer: a wheel step can end the
+             * input burst with no further X event, and nothing else would wake
+             * the loop to run lut_hud_preview_tick(). */
+            if (lut_mode && lut_hud_preview_due > tick && lut_hud_preview_due - tick < delay)
+                { delay = lut_hud_preview_due - tick; delay_reason = "hud_preview_due"; }
         }
         if (delay < 0) delay = 0;
         if (!delay) {

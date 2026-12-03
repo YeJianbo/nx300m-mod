@@ -30,7 +30,9 @@ import com.nxwa.nxconnect.data.CardLutLibrary
 import com.nxwa.nxconnect.data.CubeLut
 import com.nxwa.nxconnect.data.CxoFilmChoice
 import com.nxwa.nxconnect.data.CxoFilmProcessor
-import com.nxwa.nxconnect.data.DecodedNxRaw
+import com.nxwa.nxconnect.data.DecodeCancelledException
+import com.nxwa.nxconnect.data.LinearRawImage
+import com.nxwa.nxconnect.data.LinearRawReader
 import com.nxwa.nxconnect.data.LutLibrary
 import com.nxwa.nxconnect.data.NxRawDecoder
 import com.nxwa.nxconnect.data.RawDecodeException
@@ -49,6 +51,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,7 +89,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
 
     private var sourceUri: Uri? = null
     private var sourceName = ""
-    private var basePixels: IntArray? = null
+    private var baseLinear: LinearRawImage? = null
     private var workPixels: IntArray? = null
     private var previewBitmap: Bitmap? = null
     private var params = RawRenderParams()
@@ -193,7 +196,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         renderDispatcher.close()
         previewBitmap?.recycle()
         previewBitmap = null
-        basePixels = null
+        baseLinear = null
         workPixels = null
         super.onDestroy()
     }
@@ -416,7 +419,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         val generation = ++decodeGeneration
         sourceUri = uri
         sourceName = (knownName ?: displayName(uri, "RAW")).trim().ifEmpty { "RAW" }
-        basePixels = null
+        baseLinear = null
         workPixels = null
         image.setImageBitmap(null)
         emptyText.text = "正在解包 RAW…"
@@ -434,28 +437,29 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                     contentResolver.openInputStream(uri)?.use { input ->
                         temporary!!.outputStream().use { output -> input.copyTo(output) }
                     } ?: error("无法读取所选 RAW 文件")
-                    NxRawDecoder.decode(temporary!!, halfSize = true, previewMaxDimension = PREVIEW_MAX_DIMENSION)
+                    NxRawDecoder.decodePreview(
+                        temporary!!,
+                        halfSize = true,
+                        previewMaxDimension = PREVIEW_MAX_DIMENSION,
+                        shouldContinue = { isActive },
+                    )
                 }
-                if (generation != decodeGeneration) {
-                    decoded.bitmap.recycle()
-                    return@launch
-                }
-                val width = decoded.bitmap.width
-                val height = decoded.bitmap.height
-                val pixels = IntArray(width * height)
-                decoded.bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-                decoded.bitmap.recycle()
-                basePixels = pixels
-                workPixels = IntArray(pixels.size)
+                if (generation != decodeGeneration) return@launch
+                val width = decoded.width
+                val height = decoded.height
+                baseLinear = decoded
+                workPixels = IntArray(width * height)
                 ensurePreviewBitmap(width, height)
                 emptyText.isVisible = false
                 image.setImageBitmap(previewBitmap)
-                imageStatus.text = "RAW 已解包 · ${width} × ${height} 预览"
+                imageStatus.text = "RAW 已解包 · ${width} × ${height} 预览 · 16 位线性"
                 detailsText.text = describeRaw(decoded, width, height)
                 setOutputEnabled(true)
                 renderPreview(immediate = true)
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: DecodeCancelledException) {
+                // 用户取消或页面销毁：不把取消当作解码失败
             } catch (error: Throwable) {
                 if (generation == decodeGeneration) {
                     emptyText.text = "无法显影这张 RAW"
@@ -470,7 +474,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         }
     }
 
-    private fun describeRaw(decoded: DecodedNxRaw, width: Int, height: Int): String {
+    private fun describeRaw(decoded: LinearRawImage, width: Int, height: Int): String {
         val info = decoded.info
         val camera = listOf(info.make, info.model).filter(String::isNotBlank).joinToString(" ")
             .ifBlank { "Samsung NX300M" }
@@ -480,7 +484,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
             if (info.aperture > 0f) add("f/${trimDecimal(info.aperture)}")
             if (info.focalLength > 0f) add("${trimDecimal(info.focalLength)} mm")
         }.joinToString(" · ")
-        return listOf(camera, "$width × $height 预览", exposure, "LibRaw ${info.libRawVersion}")
+        return listOf(camera, "$width × $height 预览", exposure, "LibRaw ${info.libRawVersion} · 16 位线性")
             .filter(String::isNotBlank).joinToString("\n")
     }
 
@@ -495,8 +499,8 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
     }
 
     private fun renderPreview(immediate: Boolean) {
-        val base = basePixels ?: return
-        val target = workPixels ?: IntArray(base.size).also { workPixels = it }
+        val base = baseLinear ?: return
+        val target = workPixels ?: IntArray(base.width * base.height).also { workPixels = it }
         val generation = ++renderGeneration
         renderJob?.cancel()
         progress.isVisible = true
@@ -512,13 +516,20 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                     delay(wait)
                 }
                 val rawCompleted = withContext(renderDispatcher) {
-                    RawRenderPipeline.renderInto(base, target, snapshot, lut, shouldContinue = { isActive })
+                    RawRenderPipeline.renderInto(
+                        base.samples,
+                        target,
+                        base.displayCurve,
+                        snapshot,
+                        lut,
+                        shouldContinue = { isActive },
+                    )
                 }
                 if (!rawCompleted) return@launch
                 val filmCompleted = withContext(renderDispatcher) {
                     filmProcessor.renderInPlace(
                         target,
-                        width = previewBitmap?.width ?: error("预览位图已释放"),
+                        width = base.width,
                         film = film,
                         intensity = strength,
                         shouldContinue = { isActive && generation == renderGeneration },
@@ -531,7 +542,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                 image.invalidate()
                 lastRenderMillis = System.currentTimeMillis()
                 imageStatus.text = buildString {
-                    append("${bitmap.width} × ${bitmap.height} 预览")
+                    append("${bitmap.width} × ${bitmap.height} 预览 · 16 位线性")
                     if (lut != null) append(" · ${lut.title ?: selectedLutLabel()}")
                     if (lut != null) append(" ${snapshot.lutStrength}%")
                     if (film != null && strength > 0) append(" · ${film.name} $strength%")
@@ -679,7 +690,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         filmSpinner.setSelection(wanted.coerceIn(0, labels.lastIndex), false)
         updatingControls = false
         val selected = filteredFilmChoices.getOrNull(wanted - 1)
-        applyFilmChoice(selected, render = selected?.id != previous?.id && basePixels != null)
+        applyFilmChoice(selected, render = selected?.id != previous?.id && baseLinear != null)
     }
 
     private fun selectFilm(position: Int) {
@@ -714,7 +725,7 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
     )
 
     private fun chooseExportQuality() {
-        if (basePixels == null) return
+        if (baseLinear == null) return
         NxDialogBuilder(this)
             .setTitle("导出 JPEG")
             .setItems(arrayOf("快速 · 半尺寸 RAW", "精细 · 完整分辨率")) { _, which ->
@@ -733,34 +744,45 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         imageStatus.text = if (fullResolution) "正在解码完整 RAW…" else "正在解码半尺寸 RAW…"
         exportJob = lifecycleScope.launch {
             var bitmap: Bitmap? = null
+            var reader: LinearRawReader? = null
+            var temporary: File? = null
             try {
-                val temporary = withContext(Dispatchers.IO) {
+                val rawFile = withContext(Dispatchers.IO) {
                     File.createTempFile("nx-export-", ".srw", cacheDir).also { target ->
+                        temporary = target
                         contentResolver.openInputStream(uri)?.use { input ->
                             target.outputStream().use { output -> input.copyTo(output) }
                         } ?: throw IllegalStateException("无法重新读取原始 RAW")
                     }
                 }
+                suspend fun prepareExport(halfSize: Boolean) = withContext(Dispatchers.IO) {
+                    val opened = NxRawDecoder.openLinear(rawFile, halfSize)
+                    reader = opened
+                    bitmap = Bitmap.createBitmap(opened.width, opened.height, Bitmap.Config.ARGB_8888)
+                }
                 try {
                     var fallback = false
-                    var decoded: DecodedNxRaw
                     try {
-                        decoded = withContext(Dispatchers.IO) {
-                            NxRawDecoder.decode(temporary, halfSize = !fullResolution)
-                        }
+                        prepareExport(halfSize = !fullResolution)
                     } catch (error: Throwable) {
                         if (!fullResolution || !isMemoryFailure(error)) throw error
+                        reader?.close()
+                        reader = null
                         fallback = true
                         imageStatus.text = "完整尺寸内存不足，改用半尺寸导出…"
-                        decoded = withContext(Dispatchers.IO) { NxRawDecoder.decode(temporary, halfSize = true) }
+                        prepareExport(halfSize = true)
                     }
-                    bitmap = decoded.bitmap
-                    imageStatus.text = "正在应用显影参数 ${decoded.bitmap.width}×${decoded.bitmap.height}…"
+                    val source = checkNotNull(reader)
+                    val target = checkNotNull(bitmap)
+                    val width = source.width
+                    val height = source.height
+                    imageStatus.text = "正在应用显影参数 ${width}×${height}…"
                     val film = selectedFilm()
                     val strength = filmStrength
                     val completed = withContext(renderDispatcher) {
-                        renderBitmapInBands(
-                            decoded.bitmap,
+                        renderReaderInBands(
+                            source,
+                            target,
                             params,
                             lutData,
                             film,
@@ -769,18 +791,23 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                         )
                     }
                     if (!completed) throw CancellationException("显影已取消")
+                    // Release the LibRaw image before JPEG encoding so the peak does not hold both.
+                    source.close()
+                    reader = null
                     val outputName = safeOutputName(name)
                     val exported = withContext(Dispatchers.IO) {
-                        val target = MediaStoreWriter.createImageTarget(this@RawDevelopmentActivity, outputName)
+                        val jpeg = bitmap ?: error("JPEG 位图已释放")
+                        val entry = MediaStoreWriter.createImageTarget(this@RawDevelopmentActivity, outputName)
                         try {
-                            target.output ?: error("系统没有返回 JPEG 输出流")
-                            if (!decoded.bitmap.compress(Bitmap.CompressFormat.JPEG, 94, target.output)) {
+                            entry.output ?: error("系统没有返回 JPEG 输出流")
+                            if (!jpeg.compress(Bitmap.CompressFormat.JPEG, 94, entry.output)) {
                                 error("JPEG 编码失败")
                             }
-                            MediaStoreWriter.finish(this@RawDevelopmentActivity, target)
-                            target.displayPath
+                            ensureActive()
+                            MediaStoreWriter.finish(this@RawDevelopmentActivity, entry)
+                            entry.displayPath
                         } catch (error: Throwable) {
-                            MediaStoreWriter.abort(this@RawDevelopmentActivity, target)
+                            MediaStoreWriter.abort(this@RawDevelopmentActivity, entry)
                             throw error
                         }
                     }
@@ -789,7 +816,8 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                 } finally {
                     bitmap?.recycle()
                     bitmap = null
-                    temporary.delete()
+                    reader?.close()
+                    reader = null
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -797,13 +825,20 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                 imageStatus.text = "导出失败：${error.message ?: "请重试"}"
                 Toast.makeText(this@RawDevelopmentActivity, imageStatus.text, Toast.LENGTH_LONG).show()
             } finally {
-                exportButton.isEnabled = basePixels != null
+                temporary?.delete()
+                exportButton.isEnabled = baseLinear != null
                 progress.isVisible = false
             }
         }
     }
 
-    private fun renderBitmapInBands(
+    /**
+     * Renders the full-resolution 16-bit linear frame band by band into the 8-bit JPEG buffer.
+     * Only one band of linear samples and one band of display pixels is held at a time, so the
+     * peak stays close to the previous 8-bit export instead of stacking full-frame floats.
+     */
+    private fun renderReaderInBands(
+        reader: LinearRawReader,
         bitmap: Bitmap,
         params: RawRenderParams,
         lut: CubeLut.Data?,
@@ -811,25 +846,39 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
         strength: Int,
         shouldContinue: () -> Boolean,
     ): Boolean {
-        val rowsPerBand = (262_144 / bitmap.width).coerceIn(16, 256)
-        val input = IntArray(bitmap.width * rowsPerBand)
-        val output = IntArray(input.size)
+        val width = reader.width
+        val rowsPerBand = (262_144 / width).coerceIn(16, 256)
+        val linear = ShortArray(width * rowsPerBand * 3)
+        val output = IntArray(width * rowsPerBand)
         var y = 0
         while (y < bitmap.height) {
             if (!shouldContinue()) return false
             val rows = minOf(rowsPerBand, bitmap.height - y)
-            val count = bitmap.width * rows
-            bitmap.getPixels(input, 0, bitmap.width, 0, y, bitmap.width, rows)
-            if (!RawRenderPipeline.renderInto(input, output, params, lut, shouldContinue)) return false
-            if (!filmProcessor.renderInPlace(output, bitmap.width, film, strength, shouldContinue)) return false
-            bitmap.setPixels(output, 0, bitmap.width, 0, y, bitmap.width, rows)
+            val count = width * rows
+            if (rows == rowsPerBand) {
+                reader.readBand(y, rows, linear)
+            } else {
+                val tail = ShortArray(count * 3)
+                reader.readBand(y, rows, tail)
+                tail.copyInto(linear, 0, 0, count * 3)
+            }
+            if (!RawRenderPipeline.renderInto(
+                    linear, output, reader.displayCurve, params, lut, count = count,
+                    shouldContinue = shouldContinue,
+                )
+            ) {
+                return false
+            }
+            val bandPixels = if (count == output.size) output else output.copyOf(count)
+            if (!filmProcessor.renderInPlace(bandPixels, width, film, strength, shouldContinue)) return false
+            bitmap.setPixels(bandPixels, 0, width, 0, y, width, rows)
             y += rows
         }
         return true
     }
 
     private fun promptSaveRecipe() {
-        if (basePixels == null || sourceUri == null) return
+        if (baseLinear == null || sourceUri == null) return
         val input = EditText(this).apply {
             setSingleLine()
             filters = arrayOf(InputFilter.LengthFilter(80))

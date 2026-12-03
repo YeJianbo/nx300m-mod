@@ -23,6 +23,7 @@ Covers:
     sustained fast retries while the window never appears (bounded observation).
 """
 import json
+import re
 import shlex
 import subprocess
 import time
@@ -275,14 +276,14 @@ NX_REMOTE_CUSTOM_KEY=1 NX_REMOTE_PANEL_SHORTCUT=1 NX_REMOTE_PANEL_KEY=custom NX_
 remote=$!
 n=0; until grep -q NX_CUSTOM_KEY_READY /perf/remote-noWindow.log 2>/dev/null; do
     n=$((n+1)); [ "$n" -lt 100 ]; /rescue/busybox usleep 100000; done
-# Sustained absence: 24 fast retries (1 s) must be observed, then the ladder
-# must escalate instead of retrying at 1 s forever. One attempt is about
-# 1.5 s window wait + helper startup + 1 s gap, so allow ~2 minutes.
+# Sustained absence: @ATTEMPTS@ fast retries (1 s) must be observed, then the
+# ladder must escalate instead of retrying at 1 s forever. One attempt is about
+# 1.5 s window wait + helper startup + 1 s gap, so allow a generous window.
 n=0
-while [ "$n" -lt 1500 ]; do
+while [ "$n" -lt 3000 ]; do
     br=$(status_field boot_retries)
     case $br in ''|*[!0-9]*) br=0 ;; esac
-    [ "$br" -ge 25 ] && break
+    [ "$br" -ge @ESCALATE_AT@ ] && break
     n=$((n+1)); /rescue/busybox usleep 100000
 done
 fast=$(grep -c 'retry_ms=1000' /perf/remote-noWindow.log 2>/dev/null || echo 0)
@@ -291,8 +292,8 @@ wget -T 2 -Y off -q -O /perf/bootkey-nowindow.json http://127.0.0.1:8781/api/v1/
 {
     echo "boot_retries=$br fast_retries=$fast escalated_retries=$slow"
 } > /perf/bootkey-sustained.txt
-[ "${br:-0}" -ge 25 ] || { echo BOOTKEY_SUSTAINED_NOT_OBSERVED >&2; exit 56; }
-[ "$fast" -ge 24 ] || { echo BOOTKEY_FAST_RETRY_COUNT_SHORT >&2; exit 57; }
+[ "${br:-0}" -ge @ESCALATE_AT@ ] || { echo BOOTKEY_SUSTAINED_NOT_OBSERVED >&2; exit 56; }
+[ "$fast" -ge @ATTEMPTS@ ] || { echo BOOTKEY_FAST_RETRY_COUNT_SHORT >&2; exit 57; }
 [ "$slow" -ge 1 ] || { echo BOOTKEY_NO_ESCALATION >&2; exit 58; }
 echo WIRELESS_PAGE_VM_PASS
 '''
@@ -323,7 +324,12 @@ def main():
     if 'STUBS_BUILT' not in stub_build.stdout:
         raise RuntimeError('ARM stub build failed')
 
-    vm.OUT, vm.PROBE = out, PROBE
+    vm.OUT = out
+    # The retry ladder is a product constant; derive the probe's thresholds
+    # from custom_key.h instead of pinning a stale count.
+    header = (ROOT / 'mod/metol/remote/custom_key.h').read_text(encoding='utf-8')
+    attempts = int(re.search(r'#define NX_CUSTOM_KEY_BOOT_ATTEMPTS (\d+)', header).group(1))
+    vm.PROBE = PROBE.replace('@ATTEMPTS@', str(attempts)).replace('@ESCALATE_AT@', str(attempts + 1))
     # Playback-probe driver adaptation (keysym argv, tap/drag, focus) plus the
     # camera accessor bytes for the Custom-key context reader, and a delayed
     # menu window for the BOOT-KEY boot-order scenario.

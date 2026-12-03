@@ -15,6 +15,9 @@ public:
     int copyImage(uint32_t width, uint32_t height, uint32_t stride, uint32_t format, void *bufferPtr);
     jobject getColorCurve(JNIEnv* env);
     void setColorCurve(JNIEnv* env, jobject byteBuffer);
+    int getOutputWidth();
+    int getOutputHeight();
+    int readLinearRgb16(jshort* dst, jsize length, int topRow, int rows);
     void setCaptureScaleMul(bool capture);
     void buildColorCurve();
     int dcrawProcessForced(JNIEnv* env, jobject colorCurve);

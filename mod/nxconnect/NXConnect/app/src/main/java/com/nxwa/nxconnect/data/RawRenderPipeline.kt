@@ -24,41 +24,51 @@ data class RawRenderParams(
         require(saturation in -100..100) { "饱和度须在 -100 至 100" }
         require(lutStrength in 0..100) { "LUT 强度须在 0 至 100" }
     }
-
-    fun isNeutral() = exposureEv == 0f && contrast == 0 && highlights == 0 && shadows == 0 &&
-        temperature == 0 && tint == 0 && saturation == 0
 }
 
-/** CPU rendering after LibRaw has unpacked the sensor data and camera white balance. */
+/**
+ * Renders LibRaw's 16-bit linear samples to 8-bit display/JPEG codes.
+ *
+ * Input is three 16-bit linear samples per pixel (see [LinearRawImage]): linear light in the
+ * LibRaw output colour space with camera white balance and camera matrix already applied.
+ * Exposure, temperature/tint and highlight/shadow recovery run on those linear values.
+ *
+ * The display transfer is LibRaw's own 16-bit curve table and is applied exactly once, when
+ * quantizing; the linear samples are never treated as gamma-encoded and no gamma is applied
+ * twice. Contrast, saturation and the 3D LUT keep their display-referred meaning, so existing
+ * recipes and LUT strengths behave as before.
+ */
 object RawRenderPipeline {
-    private const val LINEAR_STEPS = 4096
-    private val srgbToLinear = FloatArray(256) { value ->
-        val x = value / 255f
-        if (x <= 0.04045f) x / 12.92f else ((x + 0.055f) / 1.055f).pow(2.4f)
-    }
-    private val linearToSrgb = FloatArray(LINEAR_STEPS + 1) { index ->
-        val x = index.toFloat() / LINEAR_STEPS
-        if (x <= 0.0031308f) 12.92f * x else 1.055f * x.pow(1f / 2.4f) - 0.055f
-    }
+    const val CURVE_SIZE = 65_536
+    private const val LINEAR_MAX = 65535f
 
-    fun render(input: IntArray, params: RawRenderParams, lut: CubeLut.Data? = null): IntArray {
-        val output = IntArray(input.size)
-        renderInto(input, output, params, lut)
+    fun render(
+        linear: ShortArray,
+        displayCurve: ShortArray,
+        params: RawRenderParams,
+        lut: CubeLut.Data? = null,
+    ): IntArray {
+        val output = IntArray(linear.size / 3)
+        renderInto(linear, output, displayCurve, params, lut)
         return output
     }
 
+    /**
+     * Renders [count] pixels from [linear] into [output]. [count] may be smaller than the
+     * output array so callers can reuse one band-sized buffer for the last short band of an
+     * image; the band is a contiguous slice of a full-width row band.
+     */
     fun renderInto(
-        input: IntArray,
+        linear: ShortArray,
         output: IntArray,
+        displayCurve: ShortArray,
         params: RawRenderParams,
         lut: CubeLut.Data? = null,
+        count: Int = output.size,
         shouldContinue: () -> Boolean = { true },
     ): Boolean {
-        require(output.size == input.size) { "输入和输出像素数量不一致" }
-        if (params.isNeutral() && (lut == null || params.lutStrength == 0)) {
-            input.copyInto(output)
-            return true
-        }
+        require(displayCurve.size == CURVE_SIZE) { "显示曲线须为 $CURVE_SIZE 项" }
+        require(count in 0..minOf(output.size, linear.size / 3)) { "线性输入与输出像素数量不一致" }
 
         val exposure = 2f.pow(params.exposureEv)
         val contrast = params.contrast / 100f
@@ -71,15 +81,16 @@ object RawRenderPipeline {
         val redBalance = 1f + warmth * 0.18f + tint * 0.10f
         val greenBalance = 1f - tint * 0.16f
         val blueBalance = 1f - warmth * 0.18f + tint * 0.10f
+        val tone = highlights != 0f || shadows != 0f
 
-        for (index in input.indices) {
+        for (index in 0 until count) {
             if (index and 0x3fff == 0 && !shouldContinue()) return false
-            val pixel = input[index]
-            var red = srgbToLinear[pixel shr 16 and 0xff] * exposure * redBalance
-            var green = srgbToLinear[pixel shr 8 and 0xff] * exposure * greenBalance
-            var blue = srgbToLinear[pixel and 0xff] * exposure * blueBalance
+            val sample = index * 3
+            var red = ((linear[sample].toInt() and 0xffff) / LINEAR_MAX) * exposure * redBalance
+            var green = ((linear[sample + 1].toInt() and 0xffff) / LINEAR_MAX) * exposure * greenBalance
+            var blue = ((linear[sample + 2].toInt() and 0xffff) / LINEAR_MAX) * exposure * blueBalance
 
-            if (highlights != 0f || shadows != 0f) {
+            if (tone) {
                 val luma = 0.2126f * red + 0.7152f * green + 0.0722f * blue
                 val highWeight = smoothStep(0.35f, 0.95f, luma)
                 val shadowWeight = 1f - smoothStep(0.005f, 0.48f, luma)
@@ -89,9 +100,9 @@ object RawRenderPipeline {
                 blue *= gain
             }
 
-            red = encodeSrgb(red)
-            green = encodeSrgb(green)
-            blue = encodeSrgb(blue)
+            red = encodeDisplay(red, displayCurve)
+            green = encodeDisplay(green, displayCurve)
+            blue = encodeDisplay(blue, displayCurve)
 
             if (contrast != 0f) {
                 val factor = 1f + contrast * 0.8f
@@ -143,17 +154,20 @@ object RawRenderPipeline {
                 blue += (mappedBlue.coerceIn(0f, 1f) - blue) * lutMix
             }
 
-            output[index] = (pixel and 0xff000000.toInt()) or
+            output[index] = 0xff000000.toInt() or
                 (toByte(red) shl 16) or (toByte(green) shl 8) or toByte(blue)
         }
         return true
     }
 
-    private fun encodeSrgb(linear: Float): Float {
-        val position = linear.coerceIn(0f, 1f) * LINEAR_STEPS
-        val lower = floor(position).toInt().coerceIn(0, LINEAR_STEPS - 1)
+    /** Applies the 65536-entry display transfer once, with linear interpolation between entries. */
+    fun encodeDisplay(linear: Float, displayCurve: ShortArray): Float {
+        val position = linear.coerceIn(0f, 1f) * (CURVE_SIZE - 1)
+        val lower = position.toInt().coerceIn(0, CURVE_SIZE - 2)
         val fraction = position - lower
-        return linearToSrgb[lower] + (linearToSrgb[lower + 1] - linearToSrgb[lower]) * fraction
+        val low = displayCurve[lower].toInt() and 0xffff
+        val high = displayCurve[lower + 1].toInt() and 0xffff
+        return (low + (high - low) * fraction) / LINEAR_MAX
     }
 
     private fun smoothStep(edge0: Float, edge1: Float, value: Float): Float {

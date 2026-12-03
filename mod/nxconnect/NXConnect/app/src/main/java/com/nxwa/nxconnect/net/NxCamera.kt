@@ -679,12 +679,15 @@ class NxCamera(
      */
     suspend fun osd(
         hashs: String = NxOsd.buildHashsParam(IntArray(profile.geometry.blockCount), profile.geometry.blockCount),
+        overlay: Boolean = false,
     ): ByteArray = osdRequestMutex.withLock {
         require(hashs.length == profile.geometry.blockCount * 8 && hashs.all { it in '0'..'9' || it in 'a'..'f' }) {
             "OSD hashs 必须是 ${profile.geometry.blockCount} 组 8 位小写十六进制哈希"
         }
+        require(!overlay || profile.osdOverlay) { "当前连接不支持纯 OSD 叠层" }
+        val path = if (overlay) "/api/v1/osd/get?overlay=1" else "/api/v1/osd/get"
         NxHttp.postFormBytesStrict(
-            "$baseUrl/api/v1/osd/get",
+            "$baseUrl$path",
             "hashs=$hashs",
             5_000,
             binder,

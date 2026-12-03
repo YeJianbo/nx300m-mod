@@ -162,7 +162,8 @@ tc=/opt/nx300m-toolchain/usr
 rf=/opt/nx300m-lab/stock-1.15
 export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
 "$tc/bin/arm-linux-gnueabi-gcc" -B"$tc/lib/gcc-cross/arm-linux-gnueabi/14/" \
- -O2 -Wall -Wextra -I"$tc/include" -I{output} -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
+ -O2 -Wall -Wextra -D_GNU_SOURCE -include {shlex.quote(linux_path(PROJECT / 'mod/metol/remote/compat.h'))} \
+ -I"$tc/include" -I{output} -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
  -nostdlib -nostartfiles -Wl,-e,_start -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
  -Wl,--allow-shlib-undefined -Wl,-rpath-link,"$rf/usr/lib" -Wl,-rpath-link,"$rf/lib" \
  {output}/close.c {shlex.quote(linux_path(PROJECT))}/work/reference/metol/test_server/filmlab/src/crt0_arm.S \

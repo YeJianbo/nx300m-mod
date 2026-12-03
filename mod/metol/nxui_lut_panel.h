@@ -1,6 +1,12 @@
 /* Input-driven controls and a static reference image. */
 #include "assets/lut_reference_rgb.h"
 #include "lut_table_cache.h"
+/* Experimental floating HUD (lut-hud-layout=1). The helpers live below the
+ * classic panel widgets, so lut_key needs forward declarations. */
+static void lut_hud_toggle_drawer(void);
+static void lut_hud_step(int delta);
+static void lut_hud_group(int delta);
+static void lut_hud_value_changed(void);
 static uint32_t lut_reference_pixels[NX_REF_W*NX_REF_H];
 static struct nx_cpu_image lut_reference={NX_REF_W,NX_REF_H,lut_reference_pixels,0};
 static uint16_t lut_reference_table[2190];
@@ -71,6 +77,11 @@ static void lut_request_leave(int target) {
     if(queue.close_requested)return;
     if(lut_has_changes()){lut_leave_dialog=1;lut_leave_target=target;lut_leave_option=2;dirty=1;return;}
     lut_save_navigation();
+    /* A HUD session that re-pointed the RAM selection must put the card table
+     * back before leaving, otherwise the viewfinder keeps the transient
+     * compose after the panel is gone. A confirmed save has already replaced
+     * the selection, so the flag is cleared on submit and this is a no-op. */
+    if(lut_hud&&lut_hud_preview_used&&!child)lut_hud_start_restore();
     if(target==2)mfw_return_requested=dirty=1;else queue.close_requested=1;
 }
 static void lut_leave_pick(int option) {
@@ -253,7 +264,10 @@ static void lut_next_category(int delta) {
     }
 }
 static void lut_adjust(int delta) {
-    if(child||queue.commit_requested||queue.close_requested||!lut_field_supported(lut_field))return;
+    /* Editing stays live during a RAM-only preview; only a submit child or a
+     * confirm path owns the card and must block the wheel. */
+    if(queue.commit_requested||queue.close_requested||!lut_field_supported(lut_field))return;
+    if(child&&busy_kind!=6&&busy_kind!=7)return;
     if(lut_field==7) {change_lut_strength(5*delta);return;}
     int next=lut_tune.value[lut_field]+delta;
     if(next<-10||next>10)return;
@@ -279,6 +293,38 @@ static void lut_key(KeySym key) {
     int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
     int up=key==XK_Up||key==XK_KP_Up,down=key==XK_Down||key==XK_KP_Down;
     int ok=key==XK_Return||key==XK_KP_Enter;
+    /* HUD: Fn toggles the tune drawer, ▲▼ switch groups (or fields while the
+     * drawer is open), ◄►/wheel step cards (or values). Browsing is purely
+     * local: nothing is submitted until OK, so the preview-off contract holds
+     * without a separate code path. */
+    if(lut_hud){
+        if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_hud_toggle_drawer();return;}
+        /* Only a real submit or a confirm child blocks the HUD key map. The
+         * RAM-only preview children (6/7) must not swallow navigation: the
+         * strip stays interactive while the viewfinder updates. */
+        if(queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7)){
+            if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
+            return;
+        }
+        if(lut_leave_dialog){
+            if(left||right)lut_leave_option=(lut_leave_option+(right?1:2))%3;
+            if(ok)lut_leave_pick(lut_leave_option);
+            if(key==XK_Menu||key==XK_Escape)lut_leave_dialog=0;
+            dirty=1;return;
+        }
+        if(lut_hud_drawer){
+            if(up||down){int step=up?7:1;for(int i=0;i<8;i++){lut_field=(lut_field+step)%8;if(lut_field_supported(lut_field))break;}}
+            if(left||right){lut_adjust(right?1:-1);lut_hud_value_changed();}
+            if(ok)confirm_lut(1);
+        }else{
+            if(up)lut_hud_group(-1);
+            if(down)lut_hud_group(1);
+            if(left||right)lut_hud_step(right?1:-1);
+            if(ok)confirm_lut(1);
+        }
+        if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
+        dirty=1;return;
+    }
     if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}
     if(child||queue.commit_requested){if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);return;}
     if(lut_leave_dialog){
@@ -512,7 +558,270 @@ static void lut_slider_row(int field,float x,float y,float w) {
     char number[24];snprintf(number,sizeof number,strength?"%d%%":"%+d",value);
     lut_place(x+w-82,y,74,42);nk_label_colored(ctx,supported?number:"—",NK_TEXT_RIGHT,nk_rgb(225,232,241));
 }
+/* ---------- experimental floating text-only card HUD ----------
+ * The window is the bottom 108 px of the 480 px screen (168 px with the tune
+ * drawer open); x=0 in panel space is the physical bottom edge, so the drawer
+ * occupies x=108..168, i.e. directly above the card strip. The strip never
+ * moves when the drawer opens. Cards are text only: with the live preview on
+ * the viewfinder already shows the filtered image, and fixed reference
+ * thumbnails in a 42 px card could only be decorative. */
+#define NX_HUD_CARDS 5
+#define NX_HUD_CARD_W 152
+#define NX_HUD_CARD_H 42
+#define NX_HUD_EDGE 8
+static int lut_hud_scroll,lut_hud_group_scroll;
+/* The strip always starts with the stock card. lut_filtered is built from
+ * index 1 (category membership is undefined for the off card), so reusing it
+ * here made "原厂关" unreachable: stepping left from the first look wrapped to
+ * the last one and the preview could never return to stock. */
+static int lut_hud_cards[NXUI_MAX_RECIPES],lut_hud_count;
+static void lut_hud_build_cards(void) {
+    lut_ensure_filtered();
+    lut_hud_count=0;
+    if(count>0)lut_hud_cards[lut_hud_count++]=0;
+    for(int i=0;i<lut_filtered_count;i++)lut_hud_cards[lut_hud_count++]=lut_filtered[i];
+}
+static int lut_hud_position(void) {
+    for(int i=0;i<lut_hud_count;i++)if(lut_hud_cards[i]==selected)return i;
+    return 0;
+}
+static void lut_hud_follow(void) {
+    int position=lut_hud_position();
+    if(position<lut_hud_scroll)lut_hud_scroll=position;
+    if(position>=lut_hud_scroll+NX_HUD_CARDS)lut_hud_scroll=position-(NX_HUD_CARDS-1);
+    if(lut_hud_scroll>lut_hud_count-NX_HUD_CARDS)
+        lut_hud_scroll=lut_hud_count>NX_HUD_CARDS?lut_hud_count-NX_HUD_CARDS:0;
+    if(lut_hud_scroll<0)lut_hud_scroll=0;
+}
+static void lut_hud_group(int delta) {
+    int before=selected;
+    lut_next_category(delta);lut_hud_scroll=0;
+    /* A group switch may move the selection into the new group; the running
+     * preview has to follow that move too. */
+    if(selected!=before)lut_hud_schedule_preview();
+}
+static void lut_hud_step(int delta) {
+    /* A RAM-only hot preview keeps running while the user keeps browsing; only
+     * a real submit blocks. Refusing here dropped taps during preview. */
+    if(queue.commit_requested||queue.close_requested)return;
+    if(child&&busy_kind!=6&&busy_kind!=7)return;
+    lut_hud_build_cards();
+    if(!lut_hud_count)return;
+    int before=selected;
+    int next=(lut_hud_position()+delta+lut_hud_count)%lut_hud_count;
+    choose(lut_hud_cards[next]);
+    if(selected!=before)lut_hud_schedule_preview();
+    /* Keep the selected card inside the five-card window. */
+    lut_hud_follow();
+}
+/* The drawer edits go through lut_adjust and the reset button; both call this
+ * so a running preview follows the wheel without a second code path. */
+static void lut_hud_value_changed(void) {
+    lut_hud_schedule_preview();
+}
+static void lut_hud_toggle_drawer(void) {
+    /* A preview child does not own the drawer geometry. */
+    if(queue.commit_requested||lut_leave_dialog)return;
+    if(child&&busy_kind!=6&&busy_kind!=7)return;
+    lut_hud_drawer=!lut_hud_drawer;
+    resize_panel();
+    fprintf(stderr,"LUT_HUD drawer=%d height=%d\n",lut_hud_drawer,height);
+    dirty=1;
+}
+static float lut_text_width(const struct nk_user_font *font,const char *text,int length) {
+    return font->width(font->userdata,font->height,text,length);
+}
+/* Fit a UTF-8 label into a pixel budget by dropping whole runes from the end
+ * and appending an ellipsis. Look labels are unbounded ("松下 Color Harmony"),
+ * so an unclipped label would overflow the neighbouring card. */
+static int lut_label_fit(char *text,int budget,int length,const struct nk_user_font *font) {
+    if(!font||budget<=0||length<=0||length>=124)return 0;
+    if(lut_text_width(font,text,length)<=budget)return 0;
+    char candidate[128];
+    memcpy(candidate,text,(size_t)length+1);
+    for(int cut=length;cut>0;){
+        cut--;
+        while(cut>0&&((unsigned char)candidate[cut]&0xc0)==0x80)cut--;
+        candidate[cut]='\xe2';candidate[cut+1]='\x80';candidate[cut+2]='\xa6';candidate[cut+3]=0;
+        if(lut_text_width(font,candidate,cut+3)<=budget){
+            memcpy(text,candidate,(size_t)cut+4);
+            return 1;
+        }
+    }
+    text[0]=0;
+    return 1;
+}
+static void draw_lut_hud(void) {
+    if(child||queue.commit_requested){
+        if(nk_begin(ctx,"LUT-applying",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
+            nk_layout_row_dynamic(ctx,(float)height*0.5f,1);
+            nk_label_colored(ctx,"正在应用",NK_TEXT_CENTERED,nk_rgb(226,235,247));
+            nk_layout_row_dynamic(ctx,26,1);
+            nk_label(ctx,selected?recipes[selected].label:"关闭 LUT",NK_TEXT_CENTERED);
+        }
+        nk_end(ctx);nk_xlib_render(window,nk_rgb(23,24,26));nx_cpu_flush(display);return;
+    }
+    char line[128];
+    const struct nk_user_font *hud_font=ctx->style.font;
+    struct nk_style_button saved_button=ctx->style.button;
+    /* The window padding would shift every layout-space rectangle by (12,8)
+     * and shrink the usable width to 776 px, which is what clipped the last
+     * button and card. The HUD places every widget itself, so both paddings
+     * are zero for its duration and restored afterwards. */
+    struct nk_vec2 saved_padding=ctx->style.window.padding;
+    struct nk_vec2 saved_group_padding=ctx->style.window.group_padding;
+    ctx->style.window.padding=nk_vec2(0,0);
+    ctx->style.window.group_padding=nk_vec2(0,0);
+    ctx->style.button.rounding=6;ctx->style.button.border=0;
+    const float edge=(float)NX_HUD_EDGE;
+    const float right=(float)width-edge;
+    /* The drawer occupies the top 60 px of the enlarged window; the card
+     * strip keeps its position relative to the physical bottom. */
+    const float top=lut_hud_drawer?60.0f:0.0f;
+    if(nk_begin(ctx,"NXHUD",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
+        struct nk_command_buffer *canvas=nk_window_get_canvas(ctx);
+        if(lut_leave_dialog)nk_widget_disable_begin(ctx);
+        nk_layout_space_begin(ctx,NK_STATIC,(float)height,128);
+        if(lut_hud_drawer){
+            nk_fill_rect(canvas,nk_layout_space_rect_to_screen(ctx,nk_rect(0,0,(float)width,60)),0,nk_rgb(30,33,39));
+            /* 8 fields share [8,792] with 4 px gaps. */
+            float field_gap=4;
+            float field_w=((right-edge)-7*field_gap)/8;
+            for(int i=0;i<8;i++){
+                lut_place(edge+i*(field_w+field_gap),4,field_w,24);
+                if(lut_button(nx_tune_label(i),lut_field==i&&lut_edit)){lut_field=i;lut_edit=1;dirty=1;}
+            }
+            /* Bottom row: − value + reset, then the right-aligned collapse. */
+            float collapse_w=64;
+            lut_place(edge,32,36,22);
+            if(nk_button_label(ctx,"−")){lut_adjust(-1);lut_hud_value_changed();}
+            lut_place(edge+40,32,70,22);
+            if(lut_field_supported(lut_field)){
+                if(lut_field==7)snprintf(line,sizeof line,"%d%%",lut_strength);
+                else snprintf(line,sizeof line,"%+d",lut_tune.value[lut_field]);
+            }else snprintf(line,sizeof line,"—");
+            nk_label_colored(ctx,line,NK_TEXT_CENTERED,nk_rgb(225,232,241));
+            lut_place(edge+114,32,36,22);
+            if(nk_button_label(ctx,"+")){lut_adjust(1);lut_hud_value_changed();}
+            lut_place(edge+156,32,96,22);
+            if(nk_button_label(ctx,"重置当前")){memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();}
+            lut_place(right-collapse_w,32,collapse_w,22);
+            if(nk_button_label(ctx,"收起"))lut_hud_toggle_drawer();
+        }
+        /* Row 1: group chips on the left, four actions on the right. Each
+         * action gets its own measured width; every rectangle stays inside
+         * [edge, right] because that is the only geometry the HUD controls. */
+        const char *action_labels[4]={nx_preview_label(lut_preview_shown),
+            selected?(lut_favorite[selected]?"★ 已收藏":"★ 收藏"):"★ 收藏",
+            selected?"关闭 LUT":"LUT 已关","保存 OK"};
+        float action_w[4],action_x[4],action_gap=5;
+        {
+            float cursor=right;
+            for(int i=3;i>=0;i--){
+                float measured=lut_text_width(hud_font,action_labels[i],(int)strlen(action_labels[i]));
+                action_w[i]=measured+26<68?68:measured+26;
+                cursor-=action_w[i];
+                action_x[i]=cursor;
+                if(i)cursor-=action_gap;
+            }
+        }
+        int groups[NX_LUT_CATEGORY_COUNT],ng=0;
+        for(int g=0;g<NX_LUT_CATEGORY_COUNT;g++)if(lut_category_available(g))groups[ng++]=g;
+        int position=0;for(int j=0;j<ng;j++)if(groups[j]==lut_category)position=j;
+        /* The chips share only the space the actions leave. */
+        float chip_w=68,chip_gap=4;
+        float chips_room=action_x[0]-edge-chip_gap;
+        int fit=(int)((chips_room+chip_gap)/(chip_w+chip_gap));
+        int visible=ng<fit?ng:(fit>0?fit:1);
+        if(position<lut_hud_group_scroll)lut_hud_group_scroll=position;
+        if(position>=lut_hud_group_scroll+visible)lut_hud_group_scroll=position-visible+1;
+        if(lut_hud_group_scroll<0)lut_hud_group_scroll=0;
+        if(ng>visible&&lut_hud_group_scroll>ng-visible)lut_hud_group_scroll=ng-visible;
+        for(int slot=0;slot<visible;slot++){
+            int j=lut_hud_group_scroll+slot;
+            lut_place(edge+slot*(chip_w+chip_gap),top+2,chip_w,24);
+            struct nk_style_button chip=ctx->style.button;
+            if(lut_category==groups[j]){ctx->style.button.normal=nk_style_item_color(nk_rgb(35,111,188));ctx->style.button.text_normal=nk_rgb(255,255,255);}
+            if(nk_button_label(ctx,lut_category_label(groups[j]))){lut_set_category(groups[j]);lut_hud_scroll=0;dirty=1;}
+            ctx->style.button=chip;
+        }
+        lut_place(action_x[0],top+2,action_w[0],24);
+        if(nk_button_label(ctx,action_labels[0]))lut_toolbar_activate(1);
+        lut_place(action_x[1],top+2,action_w[1],24);
+        if(nk_button_label(ctx,action_labels[1]))lut_toggle_favorite();
+        lut_place(action_x[2],top+2,action_w[2],24);
+        struct nk_style_button danger=ctx->style.button;
+        ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgb(116,48,48));
+        if(nk_button_label(ctx,action_labels[2]))lut_toolbar_activate(0);
+        ctx->style.button=danger;
+        lut_place(action_x[3],top+2,action_w[3],24);
+        if(nk_button_label(ctx,action_labels[3]))lut_toolbar_activate(3);
+        /* Row 2: five text-only cards. 5*152 + 4*6 + 2*8 = 800. The list
+         * starts with the stock card so it stays reachable from the strip. */
+        lut_hud_build_cards();
+        int total=lut_hud_count;
+        if(lut_hud_scroll>total-NX_HUD_CARDS)
+            lut_hud_scroll=total>NX_HUD_CARDS?total-NX_HUD_CARDS:0;
+        if(lut_hud_scroll<0)lut_hud_scroll=0;
+        float card_gap=6;
+        for(int slot=0;slot<NX_HUD_CARDS&&lut_hud_scroll+slot<total;slot++){
+            int index=lut_hud_cards[lut_hud_scroll+slot];
+            float cx=edge+slot*(NX_HUD_CARD_W+card_gap),cy=top+30;
+            struct nk_rect card=nk_layout_space_rect_to_screen(ctx,nk_rect(cx,cy,NX_HUD_CARD_W,NX_HUD_CARD_H));
+            int active=selected==index;
+            nk_fill_rect(canvas,card,5,active?nk_rgb(44,40,34):nk_rgb(34,37,43));
+            nk_stroke_rect(canvas,card,5,active?3:1,active?nk_rgb(255,150,40):nk_rgb(64,70,80));
+            snprintf(line,sizeof line,"%s%s",lut_favorite[index]?"★ ":"",recipes[index].label);
+            lut_label_fit(line,NX_HUD_CARD_W-16,(int)strlen(line),hud_font);
+            lut_place(cx+8,cy+8,NX_HUD_CARD_W-16,26);
+            nk_label_colored(ctx,line,NK_TEXT_LEFT,active?nk_rgb(255,214,170):nk_rgb(206,214,224));
+            if(nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,card,1)&&
+               !child&&!queue.commit_requested&&!queue.close_requested){
+                /* Keep the strip where it is. Re-pinning the clicked slot to
+                 * the left edge would slide a different card under the still
+                 * held finger and select it on the next frame. */
+                if(index!=selected)choose(index);
+                lut_hud_schedule_preview();
+                dirty=1;
+            }
+        }
+        if(!total){lut_place(edge,top+34,240,24);nk_label(ctx,"暂无风格",NK_TEXT_LEFT);}
+        /* Tune trigger under the active card only. "原厂关" has no tunables, so
+         * it never offers the pill. */
+        if(selected>0&&lut_in_group(selected)){
+            int slot=-1;
+            for(int i=0;i<NX_HUD_CARDS&&lut_hud_scroll+i<total;i++)
+                if(lut_hud_cards[lut_hud_scroll+i]==selected){slot=i;break;}
+            if(slot>=0){
+                float cx=edge+slot*(NX_HUD_CARD_W+card_gap);
+                lut_place(cx,top+30+NX_HUD_CARD_H+4,NX_HUD_CARD_W,22);
+                struct nk_style_button pill=ctx->style.button;
+                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgb(52,56,64));
+                ctx->style.button.text_normal=nk_rgb(214,222,232);
+                snprintf(line,sizeof line,"••• %s",lut_current_dirty()?"已微调":"微调");
+                if(nk_button_label(ctx,line))lut_hud_toggle_drawer();
+                ctx->style.button=pill;
+            }
+        }
+        nk_layout_space_end(ctx);
+        if(lut_leave_dialog)nk_widget_disable_end(ctx);
+    }
+    nk_end(ctx);
+    if(lut_leave_dialog){
+        if(nk_begin(ctx,"LUT-save-question",nk_rect(90,50,620,120),NK_WINDOW_NO_SCROLLBAR)){
+            nk_layout_row_dynamic(ctx,34,1);nk_label(ctx,"保存当前 LUT 调整？",NK_TEXT_LEFT);
+            nk_layout_row_dynamic(ctx,40,3);
+            const char *choices[]={"保存并退出","放弃修改","继续编辑"};
+            for(int i=0;i<3;i++)if(lut_button(choices[i],lut_leave_option==i)){lut_leave_pick(i);break;}
+        }nk_end(ctx);
+    }
+    ctx->style.button=saved_button;
+    ctx->style.window.padding=saved_padding;
+    ctx->style.window.group_padding=saved_group_padding;
+    nk_xlib_render(window,nk_rgb(23,24,26));nx_cpu_flush(display);
+}
 static void draw_lut_panel(void) {
+    if(lut_hud){draw_lut_hud();return;}
     /* Keep a stable cover while the engine installs and synchronizes the new
      * choice. Do not expose the old look or rebuild the reference each tick. */
     if(child || queue.commit_requested) {

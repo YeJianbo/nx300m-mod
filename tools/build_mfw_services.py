@@ -57,6 +57,7 @@ def main():
             files["nx300m-mod/web_root/" + path.relative_to(web).as_posix()] = path
     runtime_list = OUT / "assets/runtime-files.list"
     files["nx300m-mod/runtime-files.list"] = runtime_list
+    runtime_list.parent.mkdir(parents=True, exist_ok=True)
     runtime_list.write_text(
         "".join(name.removeprefix("nx300m-mod/") + "\n"
                 for name in sorted(files) if name.startswith("nx300m-mod/")),
@@ -98,7 +99,7 @@ def main():
               "network": {"discovery": "NX_REMOTE 0.9 UDP/5681, on active IPv4 interfaces served by the HTTP listener",
                           "status": "GET /api/v1/network/status; read-only and available while media is paused",
                           "native_panel": "手机连接信息 in native service panel; independent Custom helper needs readable stock 1.15 process and matching live preview; no LUT or exposure module is loaded",
-                          "wifi_control": "uses stock Wi-Fi connection; does not start or reconfigure the stock AP",
+                          "wifi_control": "MOD hotspot.sh starts/stops the camera AP with stock driver/hostapd/udhcpd; explicit menu toggle, optional boot autostart after the HTTP daemon is ready; seed/SSID persist on the SD data root; refuses a radio already owned by the stock RVF",
                           "nfc": "no tag writes or assumed private Samsung tag format"},
               "panel_font_source": font_name,
               "panel_font_storage": "existing internal firmware; not copied to SD or tmpfs",

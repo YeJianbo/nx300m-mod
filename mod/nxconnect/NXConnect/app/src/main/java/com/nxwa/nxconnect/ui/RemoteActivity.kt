@@ -120,6 +120,7 @@ class RemoteActivity : AppCompatActivity() {
     private var screenSourceJob: Job? = null
     private var screenSourceText = "正在检查画面来源…"
     private var screenCameraAtPause: NxCamera? = null
+    private var previewModeAtPause = PreviewMode.OFF
     private var changingPreview = false
     private var updatingOsdSwitch = false
     private lateinit var osdView: OsdView
@@ -302,11 +303,19 @@ class RemoteActivity : AppCompatActivity() {
         stockVideo = StockRvfVideoView(this).apply { visibility = View.GONE }
         (b.liveView.parent as FrameLayout).addView(stockVideo, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        b.stockRvfPanel.visibility = if (nx300Body) View.VISIBLE else View.GONE
+        b.stockRvfPanel.visibility = if (nx300Body && !profile.hasModLiveview) View.VISIBLE else View.GONE
         b.btnStockRvf.setOnClickListener {
             if (stockRvfClient != null) stopStockRvf("原厂遥控已断开") else connectStockRvf()
         }
         b.btnStockFocus.setOnClickListener { stockFocus() }
+        b.liveView.streamMode = profile.hasModLiveview
+        if (nx300Body && profile.hasModLiveview) {
+            b.toolbar.menu.add("原厂遥控（备用）").setOnMenuItemClickListener {
+                b.stockRvfPanel.visibility =
+                    if (b.stockRvfPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                true
+            }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 NxApp.stockRvf.state.collect { renderStockRvf(it) }
@@ -354,6 +363,10 @@ class RemoteActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             configureLiveView()
+            // MJPEG 的 downsample 在连接建立时固定；切换画质必须重开取景流。
+            if (profile.hasModLiveview && b.liveView.isRunning && previewMode != PreviewMode.OFF) {
+                selectPreview(previewMode)
+            }
             updatePreviewUi()
             NxApp.log("取景画质切换为 " + if (lowQuality) "低画质" else "高画质")
         }
@@ -386,7 +399,9 @@ class RemoteActivity : AppCompatActivity() {
 
         loadStatus()
         if (profile.keepAlive) startKeepAlive()
-        if (intent.getBooleanExtra("show_camera_screen", false) && profile.screenMirroring) {
+        if (savedInstanceState == null && (profile.hasModLiveview || profile.sensorLiveview) &&
+            profile.screenMirroring) {
+            // 进入遥控页即出画面；MJPEG 是长连接，不需要用户先点“开启取景”。
             b.root.post { if (!isFinishing && !isDestroyed) selectPreview(PreviewMode.OVERLAY) }
         }
         if (savedInstanceState == null && intent.getBooleanExtra("open_stock_iso", false) && profile.keyInput) {
@@ -441,8 +456,9 @@ class RemoteActivity : AppCompatActivity() {
             stockRvfClient === NxApp.stockRvf.clientFor(cam) && stockRvfSession != null
         b.btnStockFocus.isEnabled = stockReady && !shooting &&
             "MULTIAF" in stockRvfSession?.supportedActions.orEmpty()
+        val stockShotReady = stockReady && "Shot" in stockRvfSession?.supportedActions.orEmpty()
         b.btnShutter.isEnabled = cam != null && !shooting && !bulbRunning &&
-            if (nx300Body) stockReady && "Shot" in stockRvfSession?.supportedActions.orEmpty()
+            if (nx300Body) stockShotReady || (profile.keyInput && stockRvfClient == null)
             else profile.keyInput && stockRvfClient == null
         b.btnBulb.isEnabled = cam != null && !nx300Body && stockRvfClient == null && !shooting
     }
@@ -664,7 +680,8 @@ class RemoteActivity : AppCompatActivity() {
         osdSwitch.setOnCheckedChangeListener { _, checked ->
             if (!updatingOsdSwitch) {
                 // 关 OSD 后保留取景；「停止取景」停止两路。
-                selectPreview(if (checked) PreviewMode.OVERLAY else if (profile.sensorLiveview) PreviewMode.LIVE else PreviewMode.OFF)
+                val live = profile.sensorLiveview || profile.hasModLiveview
+                selectPreview(if (checked) PreviewMode.OVERLAY else if (live) PreviewMode.LIVE else PreviewMode.OFF)
             }
         }
         updatePreviewUi()
@@ -733,8 +750,8 @@ class RemoteActivity : AppCompatActivity() {
         b.btnLive.isEnabled = !changingPreview && (stockRvfClient == null || stockRvfSession != null)
         listOf(b.btnPlayback, b.btnSilentToggle).forEach { it.isEnabled = stockRvfClient == null }
         if (stockRvfClient != null) b.btnBulb.isEnabled = false
-        b.btnQuality.isEnabled = profile.sensorLiveview && !changingPreview
-        b.btnQuality.visibility = if (profile.sensorLiveview) View.VISIBLE else View.GONE
+        b.btnQuality.isEnabled = (profile.sensorLiveview || profile.hasModLiveview) && !changingPreview
+        b.btnQuality.visibility = if (profile.sensorLiveview || profile.hasModLiveview) View.VISIBLE else View.GONE
         b.btnLive.visibility = if (profile.screenOnly) View.GONE else View.VISIBLE
         osdSwitch.contentDescription = if (profile.screenOnly) "显示相机屏幕镜像" else "把相机界面叠加在实时取景上"
         b.btnQuality.setText(if (lowQuality) R.string.quality_lq else R.string.quality_hq)
@@ -792,7 +809,7 @@ class RemoteActivity : AppCompatActivity() {
                 coroutineContext.ensureActive()
                 if (generation != previewGeneration) return@launch
                 if (osdJob === previousOsd) osdJob = null
-                if (target != PreviewMode.OFF && profile.sensorLiveview) {
+                if (target != PreviewMode.OFF && (profile.sensorLiveview || profile.hasModLiveview)) {
                     if (!b.liveView.isRunning) liveStatusText = "取景启动中…"
                     b.liveView.start() // 正在运行时直接返回，内部保证旧取景请求先退出。
                 }
@@ -828,6 +845,12 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private fun startOsdLoop(cam: NxCamera, generation: Int) {
+        // MJPEG 底图已含视频层；OSD 必须请求纯叠层，否则视频会被合成两次。
+        val pureOverlay = cam.profile.hasModLiveview && cam.profile.osdOverlay
+        if (cam.profile.hasModLiveview && !pureOverlay) {
+            osdStatusText = "当前服务不支持纯 OSD 叠层"
+            return
+        }
         osdJob = lifecycleScope.launch {
             var failures = 0
             try {
@@ -840,7 +863,7 @@ class RemoteActivity : AppCompatActivity() {
                     val hashs = osdView.hashsParam()
                     osdRequestStartedAt = started
                     val raw = try {
-                        withContext(Dispatchers.IO) { cam.osd(hashs) }
+                        withContext(Dispatchers.IO) { cam.osd(hashs, overlay = pureOverlay) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: IOException) {
@@ -868,7 +891,9 @@ class RemoteActivity : AppCompatActivity() {
                     }
                     val prepared = withContext(Dispatchers.Default) {
                         OsdView.prepareFrame(OsdView.parseResponse(raw, cam.profile.geometry),
-                            cam.profile.geometry, blackKey = !cam.profile.screenOnly)
+                            cam.profile.geometry,
+                            blackKey = !cam.profile.screenOnly && !pureOverlay,
+                            serverAlpha = pureOverlay)
                     }
                     val prepMs = SystemClock.elapsedRealtime() - started - requestMs
                     val submitStart = SystemClock.elapsedRealtime()
@@ -924,7 +949,10 @@ class RemoteActivity : AppCompatActivity() {
     private suspend fun waitForOsdPoll(started: Long, unavailable: Boolean = false) {
         while (true) {
             val now = SystemClock.elapsedRealtime()
-            val interval = if (!unavailable && profile.screenOnly) SCREEN_INTERVAL_MS
+            // NX300M 的整屏与视频共用 OSD 通道：MJPEG 模式只是把视频层
+            // 移出 OSD，菜单仍要按整屏刷新节奏跟踪。
+            val screenLike = profile.screenOnly || profile.hasModLiveview
+            val interval = if (!unavailable && screenLike) SCREEN_INTERVAL_MS
                 else if (!unavailable && (pendingInput != null || now < burstUntil))
                 OSD_ACTIVE_INTERVAL_MS else OSD_IDLE_INTERVAL_MS
             val wait = interval - (now - started)
@@ -1150,14 +1178,22 @@ class RemoteActivity : AppCompatActivity() {
      */
     private fun fireShutter(silent: Boolean, skipAf: Boolean = false) {
         if (nx300Body) {
-            if (stockRvfSession != null) stockShot()
-            else toast("请先连接原厂遥控，并在相机上允许手机连接")
+            if (stockRvfSession != null) { stockShot(); return }
+            if (stockRvfClient != null || stockPairingJob?.isActive == true) {
+                toast("原厂遥控正在连接，请稍候"); return
+            }
+            fireModShutter(silent, skipAf)
             return
         }
         if (stockRvfSession != null) { stockShot(); return }
         if (NxApp.stockRvf.clientFor(NxApp.camera) != null || stockPairingJob?.isActive == true) {
             toast("请先在相机上确认遥控连接"); return
         }
+        fireModShutter(silent, skipAf)
+    }
+
+    /** MOD 路径：S1 半按保持 + S2 单击 + 松 S1，全程走 /api/v1/input/inject。 */
+    private fun fireModShutter(silent: Boolean, skipAf: Boolean) {
         if (!profile.keyInput) { toast("当前连接未提供拍摄按键"); return }
         if (bulbRunning) { toast("B 门曝光中，请先结束曝光"); return }
         if (heldTouches.isNotEmpty() || activeInputs.isNotEmpty() || pendingScreenGestures.isNotEmpty()) {
@@ -1906,13 +1942,16 @@ class RemoteActivity : AppCompatActivity() {
         val screenCamera = screenCameraAtPause
         screenCameraAtPause = null
         if (screenCamera != null && screenCamera === NxApp.camera && stockRvfClient == null) {
-            selectPreview(PreviewMode.OVERLAY)
+            selectPreview(previewModeAtPause)
         }
     }
 
     override fun onPause() {
         stockPageForeground = false
-        screenCameraAtPause = NxApp.camera.takeIf { nx300Body && previewMode == PreviewMode.OVERLAY }
+        previewModeAtPause = previewMode
+        screenCameraAtPause = NxApp.camera.takeIf {
+            previewMode != PreviewMode.OFF && (nx300Body || profile.hasModLiveview)
+        }
         super.onPause()
         releaseHeldInputs()
         // 停止后台请求；返回时恢复此前开启的 NX300M 屏幕镜像。
@@ -1929,10 +1968,6 @@ class RemoteActivity : AppCompatActivity() {
     }
 
     private fun allowModInput(keysym: String? = null): Boolean {
-        if (nx300Body && (keysym == KeyMap.S1 || keysym == KeyMap.S2)) {
-            toast("请使用原厂遥控的对焦和拍摄按钮")
-            return false
-        }
         if ((keysym == KeyMap.S1 || keysym == KeyMap.S2) && (shooting || bulbRunning)) {
             toast("拍摄进行中，请稍候")
             return false

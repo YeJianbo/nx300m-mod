@@ -36,6 +36,10 @@ case $command in
 esac
 
 ROOT=${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}
+# The script may run from the verified RAM copy while its seed and SSID must
+# survive a cold boot: keep persistent state on the SD data root when the
+# service published one, and fall back to ROOT for isolated tests.
+DATA_ROOT=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
 RUN=/var/run/nx300m-hotspot
 RUNDIR=$RUN/runtime
 STATE_FILE=$RUN/state
@@ -61,7 +65,7 @@ password_from_config() {
     # A generated key keeps the first version simple and auditable: 16 hex
     # chars from 8 random bytes, seeded once and stored 0600 next to the
     # other MOD state on the SD card.
-    state_dir=$ROOT/.state
+    state_dir=$DATA_ROOT/.state
     mkdir -p "$state_dir" 2>/dev/null || :
     seed_file=$state_dir/hotspot-seed
     if [ ! -s "$seed_file" ]; then
@@ -74,14 +78,14 @@ password_from_config() {
         cat "$seed_file"; return
     fi
     # Deterministic fallback when /dev/urandom is unavailable.
-    printf '%s' "$ROOT$(date +%s)" | cksum | tr -d ' ' | cut -c1-16
+    printf '%s' "$DATA_ROOT$(date +%s)" | cksum | tr -d ' ' | cut -c1-16
 }
 
 current_ssid() {
     if [ -s "$SSID_FILE" ]; then
         IFS= read -r value < "$SSID_FILE" && printf '%s' "$value" && return
     fi
-    printf 'NX300M-%s' "$(basename "$ROOT")"
+    printf 'NX300M-%s' "$(basename "$DATA_ROOT")"
 }
 
 # --- state helpers ---------------------------------------------------------
