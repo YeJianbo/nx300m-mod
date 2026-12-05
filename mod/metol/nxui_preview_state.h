@@ -57,20 +57,16 @@ static int nx_preview_state(const char *data_root) {
 }
 
 static const char *nx_preview_action(int displayed,int lut_applied) {
-    /* With the LUT off, a preview toggle may only record the preference —
-     * starting hardware preview without an applied LUT is invalid. */
+    (void)lut_applied;
     if(displayed==NX_PREVIEW_ON)return "preview-stop";
-    if(displayed==NX_PREVIEW_SUSPENDED||(!lut_applied&&displayed==NX_PREVIEW_OFF))return "preview-preference";
     return "preview-s2-enable";
 }
 
 static const char *nx_preview_label(int state) {
     switch(state){
         case NX_PREVIEW_ON:return "预览 开";
-        case NX_PREVIEW_WAIT:return "预览待恢复";
-        case NX_PREVIEW_BUSY:return "预览恢复中";
-        case NX_PREVIEW_FAILED:return "预览未恢复";
-        case NX_PREVIEW_SUSPENDED:return "预览随 LUT 暂停";
+        case NX_PREVIEW_BUSY:return "恢复中";
+        case NX_PREVIEW_FAILED:return "预览失败";
         default:return "预览 关";
     }
 }

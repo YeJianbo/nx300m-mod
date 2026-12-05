@@ -12,6 +12,7 @@ import uuid
 
 BASE = Path(__file__).resolve().parent
 MENU = 'nx300m-mod/bin/nxui.arm'
+FN_MENU = 'nx300m-mod/fn-panel/bin/nxui.arm'
 RESTART = 'nx300m-mod/RESTART_SERVICE'
 LEGACY_TARGETS = {MENU, RESTART}
 TARGETS = LEGACY_TARGETS | {
@@ -73,7 +74,9 @@ def load_update(card: Path) -> dict[str, bytes]:
         writes = {MENU: binary}
     else:
         payload = manifest['payload']
-        if set(payload) != TARGETS-{RESTART} or set(manifest['replaces']) != TARGETS-LEGACY_TARGETS:
+        expected = {MENU, FN_MENU} if set(payload) == {MENU, FN_MENU} else TARGETS-{RESTART}
+        replace_targets = expected if FN_MENU in expected else TARGETS-LEGACY_TARGETS
+        if set(payload) != expected or set(manifest['replaces']) != replace_targets:
             raise ValueError('Unexpected update targets')
         staged = set(card_file(card, 'nx300m-mod/runtime-files.list').read_text(encoding='ascii').splitlines())
         if not {name.removeprefix('nx300m-mod/') for name in payload}.issubset(staged):
@@ -88,6 +91,8 @@ def load_update(card: Path) -> dict[str, bytes]:
             writes[name] = data
         if digest(writes[MENU]) != manifest['menu_sha256']:
             raise ValueError('Package menu checksum differs')
+        if FN_MENU in writes and writes[FN_MENU] != writes[MENU]:
+            raise ValueError('Normal and Fn menu binaries differ')
         for name, accepted in manifest['replaces'].items():
             asset = card_file(card, name)
             if not isinstance(accepted, list) or not asset.is_file() or digest(asset.read_bytes()) not in accepted:
@@ -99,7 +104,8 @@ def load_update(card: Path) -> dict[str, bytes]:
 def load_restore(card: Path, backup: Path) -> tuple[dict[str, bytes], set[str]]:
     info = json.loads((backup/'backup.json').read_text(encoding='utf-8'))
     names = set(info['files'])
-    if info.get('schema') != 1 or not LEGACY_TARGETS.issubset(names) or not names.issubset(TARGETS):
+    supported_targets = names == LEGACY_TARGETS | {FN_MENU} or names.issubset(TARGETS)
+    if info.get('schema') != 1 or not LEGACY_TARGETS.issubset(names) or not supported_targets:
         raise ValueError('Unsupported backup')
     writes: dict[str, bytes] = {}
     removes: set[str] = set()

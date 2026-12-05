@@ -147,6 +147,12 @@ typedef struct XSurface {
     XShmSegmentInfo shm_info;
     int shm_ready, shm_pending_sync;
     int left, top, right, bottom;
+    /* Premultiplied ARGB32 output for the translucent HUD. The stock panel
+     * surface is opaque (0xff alpha everywhere); only the floating LUT HUD
+     * turns this on, so classic 800x480 and every IMAGE-copied menu keep their
+     * exact previous pixel bytes. The high byte is consumed by the camera's
+     * hardware OSD as alpha and composited over the liveview plane. */
+    int translucent;
 } XSurface;
 static struct { Display *dpy; struct nk_context ctx; XSurface *surf; } xlib;
 struct nx_cpu_image { unsigned w,h;const uint32_t *pixels; unsigned revision; };
@@ -300,12 +306,29 @@ static void nx_cpu_pixel(XSurface *s, int x, int y, struct nk_color c, unsigned 
     uint32_t *pixel = s->pixels + (size_t)y * s->w + x;
     unsigned a = nx_div255_round(coverage * c.a), inv = 255u - a;
     if (!a) return;
-    if (a == 255u) { *pixel = 0xff000000u | ((uint32_t)c.r<<16) | ((uint32_t)c.g<<8) | c.b; return; }
+    if (!s->translucent) {
+        if (a == 255u) { *pixel = 0xff000000u | ((uint32_t)c.r<<16) | ((uint32_t)c.g<<8) | c.b; return; }
+        uint32_t px = *pixel;
+        unsigned r = nx_div255_round(c.r*a + ((px>>16)&255u)*inv);
+        unsigned g = nx_div255_round(c.g*a + ((px>>8)&255u)*inv);
+        unsigned b = nx_div255_round(c.b*a + (px&255u)*inv);
+        *pixel = 0xff000000u | (r<<16) | (g<<8) | b;
+        return;
+    }
+    /* Premultiplied ARGB32 SrcOver. The destination is already premultiplied,
+     * so the blend is c*a + d*(1-a) on every channel including alpha. */
+    if (a == 255u) {
+        *pixel = 0xff000000u | ((uint32_t)c.r<<16) | ((uint32_t)c.g<<8) | c.b;
+        return;
+    }
     uint32_t px = *pixel;
-    unsigned r = nx_div255_round(c.r*a + ((px>>16)&255u)*inv);
-    unsigned g = nx_div255_round(c.g*a + ((px>>8)&255u)*inv);
-    unsigned b = nx_div255_round(c.b*a + (px&255u)*inv);
-    *pixel = 0xff000000u | (r<<16) | (g<<8) | b;
+    unsigned da = px >> 24, dr = (px>>16)&255u, dg = (px>>8)&255u, db = px&255u;
+    unsigned out_a = a + nx_div255_round(da * inv);
+    unsigned out_r = nx_div255_round((unsigned)c.r*a + dr*inv);
+    unsigned out_g = nx_div255_round((unsigned)c.g*a + dg*inv);
+    unsigned out_b = nx_div255_round((unsigned)c.b*a + db*inv);
+    if (out_a > 255u) out_a = 255u;
+    *pixel = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
 }
 static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, struct nk_color c) {
     int r = NK_MIN(round, NK_MIN(w/2, h/2));
@@ -314,17 +337,21 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
     int left = NK_MAX(x, s->left), right = NK_MIN(x+w, s->right);
     if (left >= right || top >= bottom) return;
     uint32_t opaque_color = 0xff000000u|((uint32_t)c.r<<16)|((uint32_t)c.g<<8)|c.b;
+    /* The opaque fast paths write 0xff alpha directly. They are only valid on
+     * the opaque surface; a translucent surface must blend every pixel so the
+     * destination alpha stays correct. */
+    int fast = !s->translucent;
     for (int j=top; j<bottom; j++) {
         int dy = j < y+r ? y+r-1-j : (j >= y+h-r ? j-(y+h-r) : 0);
         uint32_t *row = s->pixels + (size_t)j*s->w;
         /* The interior and straight edges cover almost the entire menu.
          * Clip once per row and blend only its translucent/rounded pixels. */
-        if (c.a == 255 && (!r || !dy)) {
+        if (fast && c.a == 255 && (!r || !dy)) {
             for (int i=left; i<right; i++) row[i]=opaque_color;
             continue;
         }
         int r2 = r*r, dy2 = dy*dy;
-        if (c.a == 255) {
+        if (fast && c.a == 255) {
             for (int i=left; i<right; i++) {
                 int dx = i < x+r ? x+r-1-i : (i >= x+w-r ? i-(x+w-r) : 0);
                 if (dx*dx+dy2 < r2) row[i]=opaque_color;
@@ -376,7 +403,7 @@ static void nx_cpu_text(XSurface *s, const struct nk_command_text *t) {
                 for(int y=y0;y<y1;y++) {
                     const unsigned char *crow=glyph->coverage+(size_t)y*glyph->w;
                     uint32_t *prow=s->pixels+(size_t)(gy+y)*s->w+gx;
-                    if(opaque) {
+                    if(opaque && !s->translucent) {
                         for(int x=x0;x<x1;x++) {
                             unsigned a=crow[x];
                             if(!a)continue;
@@ -387,6 +414,23 @@ static void nx_cpu_text(XSurface *s, const struct nk_command_text *t) {
                             unsigned b=nx_div255_round(c.b*a+(px&255u)*inv);
                             prow[x]=0xff000000u|(r<<16)|(g<<8)|b;
                         }
+                    } else if (opaque) {
+                        /* Opaque glyph colour on a translucent surface: the
+                         * coverage still modulates alpha, so the result is a
+                         * premultiplied blend rather than a hard 0xff write. */
+                        for(int x=x0;x<x1;x++) {
+                            unsigned cover=crow[x];
+                            if(!cover)continue;
+                            uint32_t px=prow[x];
+                            unsigned inv=255u-cover;
+                            unsigned da=px>>24, dr=(px>>16)&255u, dg=(px>>8)&255u, db=px&255u;
+                            unsigned out_a=cover+nx_div255_round(da*inv);
+                            unsigned out_r=nx_div255_round((unsigned)c.r*cover+dr*inv);
+                            unsigned out_g=nx_div255_round((unsigned)c.g*cover+dg*inv);
+                            unsigned out_b=nx_div255_round((unsigned)c.b*cover+db*inv);
+                            if(out_a>255u)out_a=255u;
+                            prow[x]=(out_a<<24)|(out_r<<16)|(out_g<<8)|out_b;
+                        }
                     } else {
                         for(int x=x0;x<x1;x++) {
                             unsigned cover=crow[x];
@@ -395,10 +439,20 @@ static void nx_cpu_text(XSurface *s, const struct nk_command_text *t) {
                             if(!a)continue;
                             if(a==255){prow[x]=fg;continue;}
                             uint32_t px=prow[x];
-                            unsigned r=nx_div255_round(c.r*a+((px>>16)&255u)*inv);
-                            unsigned g=nx_div255_round(c.g*a+((px>>8)&255u)*inv);
-                            unsigned b=nx_div255_round(c.b*a+(px&255u)*inv);
-                            prow[x]=0xff000000u|(r<<16)|(g<<8)|b;
+                            if(!s->translucent) {
+                                unsigned r=nx_div255_round(c.r*a+((px>>16)&255u)*inv);
+                                unsigned g=nx_div255_round(c.g*a+((px>>8)&255u)*inv);
+                                unsigned b=nx_div255_round(c.b*a+(px&255u)*inv);
+                                prow[x]=0xff000000u|(r<<16)|(g<<8)|b;
+                            } else {
+                                unsigned da=px>>24, dr=(px>>16)&255u, dg=(px>>8)&255u, db=px&255u;
+                                unsigned out_a=a+nx_div255_round(da*inv);
+                                unsigned out_r=nx_div255_round((unsigned)c.r*a+dr*inv);
+                                unsigned out_g=nx_div255_round((unsigned)c.g*a+dg*inv);
+                                unsigned out_b=nx_div255_round((unsigned)c.b*a+db*inv);
+                                if(out_a>255u)out_a=255u;
+                                prow[x]=(out_a<<24)|(out_r<<16)|(out_g<<8)|out_b;
+                            }
                         }
                     }
                 }
@@ -455,7 +509,13 @@ static void nx_cpu_damage(XSurface *s,struct nk_color clear) {
     struct nx_cpu_frame *frame=&s->current,*old=&s->previous;
     struct nx_cpu_box full={0,0,(int)s->w,(int)s->h},clip=full;
     size_t previous=0;frame->size=0;s->damage_count=0;
-    uint32_t color=0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
+    /* The background word participates in the damage comparison. On a
+     * translucent surface it is the premultiplied transparent pixel (not an
+     * opaque black), so a cleared damage box reveals the liveview beneath. */
+    uint32_t color=s->translucent?
+        (clear.a==0&&!clear.r&&!clear.g&&!clear.b?0u:
+         ((uint32_t)clear.a<<24)|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b):
+        0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
     int complete=!s->image_valid||s->force_full||s->clear_color!=color;
     s->clear_color=color;
     nk_foreach(cmd,&xlib.ctx) {
@@ -472,6 +532,11 @@ static void nx_cpu_damage(XSurface *s,struct nk_color clear) {
         case NK_COMMAND_RECT_FILLED: {
             const struct nk_command_rect_filled *c=(const void *)cmd;
             bytes=offsetof(struct nk_command_rect_filled,color)+sizeof c->color;
+            bounds=(struct nx_cpu_box){c->x,c->y,c->x+c->w,c->y+c->h};
+        } break;
+        case NK_COMMAND_CIRCLE_FILLED: {
+            const struct nk_command_circle_filled *c=(const void *)cmd;
+            bytes=offsetof(struct nk_command_circle_filled,color)+sizeof c->color;
             bounds=(struct nx_cpu_box){c->x,c->y,c->x+c->w,c->y+c->h};
         } break;
         case NK_COMMAND_RECT: {
@@ -592,7 +657,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
         nx_cpu_put_box(target,s,0,0,h,w);
         if(s->shm_ready)s->shm_pending_sync=1;
         if(nx_cpu_timing)s->last_put_us=nx_cpu_us()-rotated;
-        if (!s->presents++) fprintf(stderr,"PANEL_PRESENT mode=cpu-ximage raw=%ux%u alpha=255 shm=%d\n",h,w,s->shm_ready);
+        if (!s->presents++) fprintf(stderr,"PANEL_PRESENT mode=cpu-ximage raw=%ux%u alpha=%s shm=%d\n",h,w,s->translucent?"premultiplied":"255",s->shm_ready);
         return;
     }
     struct nx_cpu_box puts[NX_CPU_MAX_DAMAGE]; int put_count=0;
@@ -650,7 +715,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
      * draw(); a synchronous round trip after every partial upload was what
      * turned the panel into a slideshow on the device. */
     if(s->shm_ready)s->shm_pending_sync=1;
-    if (!s->presents++) fprintf(stderr,"PANEL_PRESENT mode=cpu-ximage raw=%ux%u alpha=255 shm=%d\n",h,w,s->shm_ready);
+    if (!s->presents++) fprintf(stderr,"PANEL_PRESENT mode=cpu-ximage raw=%ux%u alpha=%s shm=%d\n",h,w,s->translucent?"premultiplied":"255",s->shm_ready);
 }
 static void nx_cpu_flush(Display *dpy) {
     unsigned long long started=nx_cpu_timing?nx_cpu_us():0;
@@ -686,7 +751,13 @@ static void nk_xlib_render(Drawable target, struct nk_color clear) {
         nk_clear(&xlib.ctx);return;
     }
     s->rotated_ready=0;
-    uint32_t background=0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
+    /* Translucent surfaces clear damage boxes to fully transparent so the
+     * hardware OSD shows liveview through them. The opaque path keeps the
+     * exact previous background word. */
+    uint32_t background=s->translucent?
+        (clear.a==0&&!clear.r&&!clear.g&&!clear.b?0u:
+         ((uint32_t)clear.a<<24)|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b):
+        0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
     int covered_by_first=0;
     nk_foreach(cmd,&xlib.ctx) {
         if(cmd->type==NK_COMMAND_NOP)continue;
@@ -697,6 +768,9 @@ static void nk_xlib_render(Drawable target, struct nk_color clear) {
         }
         if(cmd->type==NK_COMMAND_RECT_FILLED){
             const struct nk_command_rect_filled *rc=(const void *)cmd;
+            /* Only an opaque full-surface rect may skip the clear. A
+             * translucent background must never take this path: the clear is
+             * what removes the previous frame from the damage box. */
             if(rc->color.a==255&&rc->rounding==0&&rc->x<=0&&rc->y<=0&&
                rc->x+rc->w>=(int)s->w&&rc->y+rc->h>=(int)s->h)covered_by_first=1;
         }
@@ -758,6 +832,13 @@ static void nk_xlib_render(Drawable target, struct nk_color clear) {
                 uint32_t *out=s->pixels+(size_t)y*s->w+left;
                 for(int x=0;x<right-left;x++)out[x]=row[source_x[x]];
             }
+        } break;
+        case NK_COMMAND_CIRCLE_FILLED: {
+            /* The status dot is the only circle in the UI. A square bounding
+             * box rounded by half its side is the same disc and reuses the
+             * tested clipping/translucent blend path. */
+            const struct nk_command_circle_filled *c=(const void *)cmd;
+            nx_cpu_rect(s,c->x,c->y,c->w,c->h,NK_MIN(c->w,c->h)/2,c->color);
         } break;
         default:
             fprintf(stderr,"PANEL_PRESENT unsupported_command=%d\n",cmd->type);s->present_failed=1;break;

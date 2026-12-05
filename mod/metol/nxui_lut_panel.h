@@ -288,6 +288,7 @@ static void lut_toolbar_activate(int index) {
     else if(index==2)lut_request_leave(mfw_menu_root?2:1);
     else if(index==3)confirm_lut(1);
 }
+static int lut_hud_scroll;
 static void lut_key(KeySym key) {
     int left=key==XK_Left||key==XK_KP_Left||key==XF86XK_ScrollDown;
     int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
@@ -298,7 +299,7 @@ static void lut_key(KeySym key) {
      * local: nothing is submitted until OK, so the preview-off contract holds
      * without a separate code path. */
     if(lut_hud){
-        if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_hud_toggle_drawer();return;}
+        if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_hud_group_menu=0;lut_hud_toggle_drawer();return;}
         /* Only a real submit or a confirm child blocks the HUD key map. The
          * RAM-only preview children (6/7) must not swallow navigation: the
          * strip stays interactive while the viewfinder updates. */
@@ -313,16 +314,44 @@ static void lut_key(KeySym key) {
             dirty=1;return;
         }
         if(lut_hud_drawer){
+            /* ▲▼ walks all eight fields, so reaching item 5 or 6 from the
+             * 基础 tab crosses into the 色彩 page without a detour. */
             if(up||down){int step=up?7:1;for(int i=0;i<8;i++){lut_field=(lut_field+step)%8;if(lut_field_supported(lut_field))break;}}
             if(left||right){lut_adjust(right?1:-1);lut_hud_value_changed();}
+            /* CUSTOM zeroes the draft and pushes it to the running preview;
+             * nothing is committed until OK. */
+            if(key==XK_KP_Delete){
+                memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;
+                lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();
+            }
             if(ok)confirm_lut(1);
+        }else if(lut_hud_group_menu){
+            int groups[NX_LUT_CATEGORY_COUNT],ng=0,pos=0;
+            for(int g=0;g<NX_LUT_CATEGORY_COUNT;g++)if(lut_category_available(g))groups[ng++]=g;
+            for(int j=0;j<ng;j++)if(groups[j]==lut_category){pos=j;break;}
+            if(ng>0){
+                if(left)pos=(pos-1+ng)%ng;
+                if(right)pos=(pos+1)%ng;
+                if(up)pos=(pos-4+ng*4)%ng;
+                if(down)pos=(pos+4)%ng;
+                if(left||right||up||down){lut_set_category(groups[pos]);lut_hud_scroll=0;}
+                if(ok){lut_hud_group_menu=0;resize_panel();lut_hud_schedule_preview();}
+            }
         }else{
-            if(up)lut_hud_group(-1);
+            if(up){lut_hud_group_menu=1;lut_hud_drawer=0;resize_panel();}
             if(down)lut_hud_group(1);
             if(left||right)lut_hud_step(right?1:-1);
+            /* CUSTOM is the one-key preview switch on the card strip. */
+            if(key==XK_KP_Delete)lut_toolbar_activate(1);
             if(ok)confirm_lut(1);
         }
-        if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
+        /* MENU mirrors the footer cell: closes group popup or tune drawer
+         * first, and only the card strip exits. */
+        if(key==XK_Menu||key==XK_Escape){
+            if(lut_hud_group_menu){lut_hud_group_menu=0;resize_panel();}
+            else if(lut_hud_drawer)lut_hud_toggle_drawer();
+            else lut_request_leave(mfw_menu_root?2:1);
+        }
         dirty=1;return;
     }
     if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}
@@ -558,18 +587,24 @@ static void lut_slider_row(int field,float x,float y,float w) {
     char number[24];snprintf(number,sizeof number,strength?"%d%%":"%+d",value);
     lut_place(x+w-82,y,74,42);nk_label_colored(ctx,supported?number:"—",NK_TEXT_RIGHT,nk_rgb(225,232,241));
 }
-/* ---------- experimental floating text-only card HUD ----------
- * The window is the bottom 108 px of the 480 px screen (168 px with the tune
- * drawer open); x=0 in panel space is the physical bottom edge, so the drawer
- * occupies x=108..168, i.e. directly above the card strip. The strip never
- * moves when the drawer opens. Cards are text only: with the live preview on
- * the viewfinder already shows the filtered image, and fixed reference
- * thumbnails in a 42 px card could only be decorative. */
-#define NX_HUD_CARDS 5
-#define NX_HUD_CARD_W 152
-#define NX_HUD_CARD_H 42
-#define NX_HUD_EDGE 8
-static int lut_hud_scroll,lut_hud_group_scroll;
+/* ---------- floating translucent card HUD (two states) ----------
+ * State 1 (cards): 224 px tall, 47% of the 480 px screen.
+ *   y   0.. 42  translucent capsule row: group chips + 预览/★/关闭
+ *   y  46..170  three 250x114 cards on a translucent dark band
+ *   y 174..224  four-cell action bar (MENU 返回 / OK 保存 / ▲▼ 分组 / Fn 微调)
+ * State 2 (tune): 344 px tall, 72% of the screen.
+ *   y   0.. 44  title row: look name, [基础]/[色彩] tabs, 预览, ★
+ *   y  50..286  four large slider rows (− / track / +)
+ *   y 292..344  three-cell bar (MENU 返回 / OK 保存 / CUSTOM 重置)
+ * x=0 in panel space is the physical bottom edge, so the tune state grows
+ * upward by exactly the drawer height (344-224 = 120 px). */
+#define NX_HUD_CARDS 3
+#define NX_HUD_CARD_W 250
+#define NX_HUD_CARD_H 114
+#define NX_HUD_EDGE 13
+#define NX_HUD_H 224
+#define NX_HUD_TUNE_H 344
+#define NX_HUD_CARD_GAP 12
 /* The strip always starts with the stock card. lut_filtered is built from
  * index 1 (category membership is undefined for the off card), so reusing it
  * here made "原厂关" unreachable: stepping left from the first look wrapped to
@@ -651,156 +686,426 @@ static int lut_label_fit(char *text,int budget,int length,const struct nk_user_f
     text[0]=0;
     return 1;
 }
-static void draw_lut_hud(void) {
-    if(child||queue.commit_requested){
-        if(nk_begin(ctx,"LUT-applying",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
-            nk_layout_row_dynamic(ctx,(float)height*0.5f,1);
-            nk_label_colored(ctx,"正在应用",NK_TEXT_CENTERED,nk_rgb(226,235,247));
-            nk_layout_row_dynamic(ctx,26,1);
-            nk_label(ctx,selected?recipes[selected].label:"关闭 LUT",NK_TEXT_CENTERED);
-        }
-        nk_end(ctx);nk_xlib_render(window,nk_rgb(23,24,26));nx_cpu_flush(display);return;
+/* Split a UTF-8 label into up to two readable lines inside a wide HUD card,
+ * keeping whole runes and preferring space boundaries before ellipsizing row 2. */
+static void lut_hud_split_name(const char *src,int budget,const struct nk_user_font *font,
+    char *line1,size_t line1_cap,char *line2,size_t line2_cap) {
+    line1[0]=0;line2[0]=0;
+    if(!src||!*src||!font||budget<=0)return;
+    int len=(int)strlen(src);
+    if(lut_text_width(font,src,len)<=budget){
+        snprintf(line1,line1_cap,"%s",src);return;
     }
-    char line[128];
+    int best=0,space_cut=0;
+    for(int pos=0;pos<len;){
+        int next=pos+1;
+        while(next<len&&((unsigned char)src[next]&0xc0)==0x80)next++;
+        if(lut_text_width(font,src,next)<=budget){
+            best=next;
+            if(src[next-1]==' ')space_cut=next;
+        }else break;
+        pos=next;
+    }
+    if(best<=0)best=1;
+    int cut=(space_cut>best/2)?space_cut:best;
+    int copy1=cut<(int)line1_cap-1?cut:(int)line1_cap-1;
+    memcpy(line1,src,(size_t)copy1);line1[copy1]=0;
+    while(copy1>0&&line1[copy1-1]==' ')line1[--copy1]=0;
+    const char *rest=src+cut;
+    while(*rest==' ')rest++;
+    if(*rest){
+        snprintf(line2,line2_cap,"%s",rest);
+        lut_label_fit(line2,budget,(int)strlen(line2),font);
+    }
+}
+/* The stock 图片向导 draws a colour ramp inside the temperature / tint /
+ * saturation tracks so the user can see which direction the value moves. Only
+ * those three fields have a meaningful ramp; brightness, contrast, shadow and
+ * highlight stay a neutral rail with the zero mark. Returns 1 when it painted
+ * the band, so the caller skips the plain rail. */
+static int track_hue_band(int field,struct nk_command_buffer *canvas,struct nk_rect track) {
+    struct nk_color left,right;
+    if(field==4) {              /* 色调: green - magenta */
+        left=nk_rgb(96,196,120);right=nk_rgb(206,112,196);
+    } else if(field==3) {       /* 色温: amber - blue */
+        left=nk_rgb(214,150,74);right=nk_rgb(96,150,224);
+    } else if(field==2) {       /* 饱和度: grey - saturated red */
+        left=nk_rgb(120,124,130);right=nk_rgb(226,74,74);
+    } else return 0;
+    /* Four solid slabs from the end colour to the neutral middle and back.
+     * The CPU rasterizer has no NK_COMMAND_RECT_MULTI_COLOR path, and adding
+     * one would be a second renderer change for a reference band; slabs keep
+     * the ramp inside the commands it already handles. */
+    const struct nk_color mid=nk_rgb(150,154,162);
+    const float w=track.w;
+    nk_fill_rect(canvas,nk_rect(track.x,track.y+8,w*0.25f,12),0,left);
+    nk_fill_rect(canvas,nk_rect(track.x+w*0.25f,track.y+8,w*0.25f,12),0,
+                 nk_rgb((left.r+mid.r)/2,(left.g+mid.g)/2,(left.b+mid.b)/2));
+    nk_fill_rect(canvas,nk_rect(track.x+w*0.5f,track.y+8,w*0.25f,12),0,
+                 nk_rgb((right.r+mid.r)/2,(right.g+mid.g)/2,(right.b+mid.b)/2));
+    nk_fill_rect(canvas,nk_rect(track.x+w*0.75f,track.y+8,w*0.25f,12),0,right);
+    return 1;
+}
+static void draw_lut_hud(void) {
+    /* Only a real submit/apply or non-preview job covers the HUD; background
+     * RAM hot-preview (6) and shutter restore (7) keep cards visible and live. */
+    if(queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7)){
+        struct nk_style_item saved_bg=ctx->style.window.fixed_background;
+        ctx->style.window.fixed_background=nk_style_item_color(nk_rgba(14,18,24,188));
+        if(nk_begin(ctx,"LUT-applying",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
+            nk_layout_row_dynamic(ctx,(float)height*0.45f,1);
+            nk_label_colored(ctx,"正在处理",NK_TEXT_CENTERED,nk_rgb(226,235,247));
+            nk_layout_row_dynamic(ctx,32,1);
+            nk_label(ctx,busy_kind==5?nx_preview_label(lut_preview_shown):(selected?recipes[selected].label:"关闭 LUT"),NK_TEXT_CENTERED);
+        }
+        nk_end(ctx);
+        ctx->style.window.fixed_background=saved_bg;
+        nk_xlib_render(window,nk_rgba(0,0,0,0));nx_cpu_flush(display);return;
+    }
+    char line[160],name1[128],name2[128];
     const struct nk_user_font *hud_font=ctx->style.font;
+    const struct nk_user_font *saved_font=hud_font;
     struct nk_style_button saved_button=ctx->style.button;
-    /* The window padding would shift every layout-space rectangle by (12,8)
-     * and shrink the usable width to 776 px, which is what clipped the last
-     * button and card. The HUD places every widget itself, so both paddings
+    /* The window padding would shift every layout-space rectangle and shrink
+     * the usable width; the HUD places every widget itself, so both paddings
      * are zero for its duration and restored afterwards. */
     struct nk_vec2 saved_padding=ctx->style.window.padding;
     struct nk_vec2 saved_group_padding=ctx->style.window.group_padding;
     ctx->style.window.padding=nk_vec2(0,0);
     ctx->style.window.group_padding=nk_vec2(0,0);
-    ctx->style.button.rounding=6;ctx->style.button.border=0;
+    /* Compact rows are short while the main face is 37 px tall. Nuklear sizes
+     * a label box from the button rect minus padding/border/rounding, so the
+     * big face plus the default inset leaves no room and it silently draws
+     * nothing. The HUD paints its own frames, so the widget inset is pure loss
+     * here: chrome uses the 22 px hint face, card titles use the main face. */
+    const struct nk_user_font *hint_font=panel_hint_font();
+    nk_style_set_font(ctx,hint_font);
+    hud_font=ctx->style.font;
+    ctx->style.button.rounding=0;ctx->style.button.border=0;
+    ctx->style.button.padding=nk_vec2(4,1);
+    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(28,34,44,148));
+    ctx->style.button.active=nk_style_item_color(nk_rgba(35,111,188,210));
+    ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=nk_rgb(236,242,250);
     const float edge=(float)NX_HUD_EDGE;
     const float right=(float)width-edge;
-    /* The drawer occupies the top 60 px of the enlarged window; the card
-     * strip keeps its position relative to the physical bottom. */
-    const float top=lut_hud_drawer?60.0f:0.0f;
+    /* Single-layer translucent chrome: keep uncovered areas 0x00000000 and avoid
+     * stacking two dark fills over the same region so liveview reads cleanly. */
+    const struct nk_color pane=nk_rgba(14,18,24,140);
+    const struct nk_color pane_deep=nk_rgba(14,18,24,168);
+    const struct nk_color bar=nk_rgba(14,18,24,152);
+    const struct nk_color card_idle=nk_rgba(16,20,27,138);
+    const struct nk_color card_on=nk_rgba(24,52,86,170);
+    const struct nk_color edge_line=nk_rgba(255,255,255,36);
+    const struct nk_color accent=nk_rgba(56,182,255,255);
+    const struct nk_color text=nk_rgba(240,245,252,255);
+    const struct nk_color text_dim=nk_rgba(162,174,190,255);
     if(nk_begin(ctx,"NXHUD",nk_rect(0,0,(float)width,(float)height),NK_WINDOW_NO_SCROLLBAR)){
         struct nk_command_buffer *canvas=nk_window_get_canvas(ctx);
         if(lut_leave_dialog)nk_widget_disable_begin(ctx);
         nk_layout_space_begin(ctx,NK_STATIC,(float)height,128);
-        if(lut_hud_drawer){
-            nk_fill_rect(canvas,nk_layout_space_rect_to_screen(ctx,nk_rect(0,0,(float)width,60)),0,nk_rgb(30,33,39));
-            /* 8 fields share [8,792] with 4 px gaps. */
-            float field_gap=4;
-            float field_w=((right-edge)-7*field_gap)/8;
-            for(int i=0;i<8;i++){
-                lut_place(edge+i*(field_w+field_gap),4,field_w,24);
-                if(lut_button(nx_tune_label(i),lut_field==i&&lut_edit)){lut_field=i;lut_edit=1;dirty=1;}
+        if(lut_hud_drawer) {
+            /* ---------------- state 2: large slider tune window ------------- */
+            struct nk_rect tune_box=nk_layout_space_rect_to_screen(ctx,nk_rect(edge/2,2,(float)width-edge,(float)height-4));
+            nk_fill_rect(canvas,tune_box,10,pane_deep);
+            nk_stroke_rect(canvas,tune_box,10,1,edge_line);
+            const float rows_y=50.0f,row_h=56.0f;
+            /* Title row: look name, two tabs, preview toggle and favourite. */
+            snprintf(line,sizeof line,"%s",selected>0?recipes[selected].label:"原厂色彩直出");
+            lut_place(edge,6,290,32);
+            nk_style_set_font(ctx,saved_font);
+            nk_label_colored(ctx,line,NK_TEXT_LEFT,text);
+            nk_style_set_font(ctx,hint_font);
+            float tab_x=right-396;
+            for(int tab=0;tab<2;tab++){
+                lut_place(tab_x+tab*102,8,98,28);
+                struct nk_style_button tab_style=ctx->style.button;
+                int on=(tab==0)==(lut_field<4);
+                if(on){ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(35,111,188,210));
+                       ctx->style.button.text_normal=nk_rgb(255,255,255);}
+                if(nk_button_label(ctx,tab?"色彩 5-8":"基础 1-4")){
+                    int target=tab?4:0;
+                    if(lut_field_supported(target)){lut_field=target;lut_edit=1;}
+                    dirty=1;
+                }
+                ctx->style.button=tab_style;
             }
-            /* Bottom row: − value + reset, then the right-aligned collapse. */
-            float collapse_w=64;
-            lut_place(edge,32,36,22);
-            if(nk_button_label(ctx,"−")){lut_adjust(-1);lut_hud_value_changed();}
-            lut_place(edge+40,32,70,22);
-            if(lut_field_supported(lut_field)){
-                if(lut_field==7)snprintf(line,sizeof line,"%d%%",lut_strength);
-                else snprintf(line,sizeof line,"%+d",lut_tune.value[lut_field]);
-            }else snprintf(line,sizeof line,"—");
-            nk_label_colored(ctx,line,NK_TEXT_CENTERED,nk_rgb(225,232,241));
-            lut_place(edge+114,32,36,22);
-            if(nk_button_label(ctx,"+")){lut_adjust(1);lut_hud_value_changed();}
-            lut_place(edge+156,32,96,22);
-            if(nk_button_label(ctx,"重置当前")){memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();}
-            lut_place(right-collapse_w,32,collapse_w,22);
-            if(nk_button_label(ctx,"收起"))lut_hud_toggle_drawer();
-        }
-        /* Row 1: group chips on the left, four actions on the right. Each
-         * action gets its own measured width; every rectangle stays inside
-         * [edge, right] because that is the only geometry the HUD controls. */
-        const char *action_labels[4]={nx_preview_label(lut_preview_shown),
-            selected?(lut_favorite[selected]?"★ 已收藏":"★ 收藏"):"★ 收藏",
-            selected?"关闭 LUT":"LUT 已关","保存 OK"};
-        float action_w[4],action_x[4],action_gap=5;
-        {
-            float cursor=right;
-            for(int i=3;i>=0;i--){
-                float measured=lut_text_width(hud_font,action_labels[i],(int)strlen(action_labels[i]));
-                action_w[i]=measured+26<68?68:measured+26;
-                cursor-=action_w[i];
-                action_x[i]=cursor;
-                if(i)cursor-=action_gap;
+            {
+                struct nk_style_button pv=ctx->style.button;
+                if(lut_preview_shown==NX_PREVIEW_ON){
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(30,124,84,210));
+                    ctx->style.button.text_normal=nk_rgb(255,255,255);
+                }
+                lut_place(right-184,8,108,28);
+                if(nk_button_label(ctx,child&&busy_kind==6?"预览同步中":nx_preview_label(lut_preview_shown)))lut_toolbar_activate(1);
+                ctx->style.button=pv;
             }
-        }
-        int groups[NX_LUT_CATEGORY_COUNT],ng=0;
-        for(int g=0;g<NX_LUT_CATEGORY_COUNT;g++)if(lut_category_available(g))groups[ng++]=g;
-        int position=0;for(int j=0;j<ng;j++)if(groups[j]==lut_category)position=j;
-        /* The chips share only the space the actions leave. */
-        float chip_w=68,chip_gap=4;
-        float chips_room=action_x[0]-edge-chip_gap;
-        int fit=(int)((chips_room+chip_gap)/(chip_w+chip_gap));
-        int visible=ng<fit?ng:(fit>0?fit:1);
-        if(position<lut_hud_group_scroll)lut_hud_group_scroll=position;
-        if(position>=lut_hud_group_scroll+visible)lut_hud_group_scroll=position-visible+1;
-        if(lut_hud_group_scroll<0)lut_hud_group_scroll=0;
-        if(ng>visible&&lut_hud_group_scroll>ng-visible)lut_hud_group_scroll=ng-visible;
-        for(int slot=0;slot<visible;slot++){
-            int j=lut_hud_group_scroll+slot;
-            lut_place(edge+slot*(chip_w+chip_gap),top+2,chip_w,24);
-            struct nk_style_button chip=ctx->style.button;
-            if(lut_category==groups[j]){ctx->style.button.normal=nk_style_item_color(nk_rgb(35,111,188));ctx->style.button.text_normal=nk_rgb(255,255,255);}
-            if(nk_button_label(ctx,lut_category_label(groups[j]))){lut_set_category(groups[j]);lut_hud_scroll=0;dirty=1;}
-            ctx->style.button=chip;
-        }
-        lut_place(action_x[0],top+2,action_w[0],24);
-        if(nk_button_label(ctx,action_labels[0]))lut_toolbar_activate(1);
-        lut_place(action_x[1],top+2,action_w[1],24);
-        if(nk_button_label(ctx,action_labels[1]))lut_toggle_favorite();
-        lut_place(action_x[2],top+2,action_w[2],24);
-        struct nk_style_button danger=ctx->style.button;
-        ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgb(116,48,48));
-        if(nk_button_label(ctx,action_labels[2]))lut_toolbar_activate(0);
-        ctx->style.button=danger;
-        lut_place(action_x[3],top+2,action_w[3],24);
-        if(nk_button_label(ctx,action_labels[3]))lut_toolbar_activate(3);
-        /* Row 2: five text-only cards. 5*152 + 4*6 + 2*8 = 800. The list
-         * starts with the stock card so it stays reachable from the strip. */
-        lut_hud_build_cards();
-        int total=lut_hud_count;
-        if(lut_hud_scroll>total-NX_HUD_CARDS)
-            lut_hud_scroll=total>NX_HUD_CARDS?total-NX_HUD_CARDS:0;
-        if(lut_hud_scroll<0)lut_hud_scroll=0;
-        float card_gap=6;
-        for(int slot=0;slot<NX_HUD_CARDS&&lut_hud_scroll+slot<total;slot++){
-            int index=lut_hud_cards[lut_hud_scroll+slot];
-            float cx=edge+slot*(NX_HUD_CARD_W+card_gap),cy=top+30;
-            struct nk_rect card=nk_layout_space_rect_to_screen(ctx,nk_rect(cx,cy,NX_HUD_CARD_W,NX_HUD_CARD_H));
-            int active=selected==index;
-            nk_fill_rect(canvas,card,5,active?nk_rgb(44,40,34):nk_rgb(34,37,43));
-            nk_stroke_rect(canvas,card,5,active?3:1,active?nk_rgb(255,150,40):nk_rgb(64,70,80));
-            snprintf(line,sizeof line,"%s%s",lut_favorite[index]?"★ ":"",recipes[index].label);
-            lut_label_fit(line,NX_HUD_CARD_W-16,(int)strlen(line),hud_font);
-            lut_place(cx+8,cy+8,NX_HUD_CARD_W-16,26);
-            nk_label_colored(ctx,line,NK_TEXT_LEFT,active?nk_rgb(255,214,170):nk_rgb(206,214,224));
-            if(nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,card,1)&&
-               !child&&!queue.commit_requested&&!queue.close_requested){
-                /* Keep the strip where it is. Re-pinning the clicked slot to
-                 * the left edge would slide a different card under the still
-                 * held finger and select it on the next frame. */
-                if(index!=selected)choose(index);
-                lut_hud_schedule_preview();
-                dirty=1;
+            lut_place(right-70,8,70,28);
+            if(nk_button_label(ctx,selected?(lut_favorite[selected]?"★ 已":"★"):"★"))lut_toggle_favorite();
+            /* Four large rows. Each row: name+value, [−], 420x28 track, [+]. */
+            int first_field=(lut_field/4)*4;
+            for(int row=0;row<4;row++){
+                int field=first_field+row;
+                if(field>=8)break;
+                float ry=rows_y+row*row_h;
+                int focused=(lut_field==field);
+                if(focused)nk_fill_rect(canvas,nk_layout_space_rect_to_screen(ctx,
+                    nk_rect(edge-4,ry-2,(right-edge)+8,row_h-6)),6,nk_rgba(30,60,92,150));
+                int supported=lut_field_supported(field);
+                if(field==7)snprintf(line,sizeof line,"%s  %d%%",nx_tune_label(field),lut_strength);
+                else if(supported)snprintf(line,sizeof line,"%s  %+d",nx_tune_label(field),lut_tune.value[field]);
+                else snprintf(line,sizeof line,"%s  —",nx_tune_label(field));
+                lut_place(edge+6,ry+16,150,24);
+                nk_label_colored(ctx,line,NK_TEXT_LEFT,supported?text:text_dim);
+                lut_place(edge+162,ry+6,64,44);
+                if(nk_button_label(ctx,"−")&&supported){lut_field=field;lut_edit=1;lut_adjust(-1);lut_hud_value_changed();}
+                float track_x=edge+234,track_w=420,track_y=ry+14;
+                lut_place(track_x,track_y,track_w,28);
+                nk_widget(&(struct nk_rect){track_x,track_y,track_w,28},ctx);
+                struct nk_rect track=nk_layout_space_rect_to_screen(ctx,nk_rect(track_x,track_y,track_w,28));
+                if(track_hue_band(field,canvas,track)){
+                    /* Temperature / tint / saturation carry their own colour
+                     * ramp, like the stock 图片向导 track; the ramp replaces the
+                     * grey rail and shows which direction the value moves. */
+                }else nk_fill_rect(canvas,nk_rect(track.x,track.y+12,track.w,4),2,nk_rgb(69,75,84));
+                if(field==7){
+                    float frac=(float)lut_strength/100.0f;
+                    nk_fill_rect(canvas,nk_rect(track.x,track.y+12,track.w*frac,4),2,nk_rgb(56,182,255));
+                    nk_fill_rect(canvas,nk_rect(track.x+track.w*frac-4,track.y+4,10,20),4,nk_rgb(219,234,249));
+                }else if(supported){
+                    /* Every tune field shares the verified -10..+10 domain;
+                     * the bar is drawn from the zero mark outwards. */
+                    float frac=((float)lut_tune.value[field]+10.0f)/20.0f;
+                    float zero=0.5f;
+                    float fill_x=frac<zero?frac:zero;
+                    float fill_w=frac<zero?zero-frac:frac-zero;
+                    nk_fill_rect(canvas,nk_rect(track.x+track.w*fill_x,track.y+12,
+                                fill_w*track.w<1.0f?1.0f:fill_w*track.w,4),
+                                fill_w*track.w<1.0f?0:2,nk_rgb(56,182,255));
+                    nk_fill_rect(canvas,nk_rect(track.x+track.w*zero-1,track.y+8,2,12),0,nk_rgb(128,137,148));
+                    nk_fill_rect(canvas,nk_rect(track.x+track.w*frac-4,track.y+4,10,20),4,nk_rgb(219,234,249));
+                }
+                if(supported&&!child&&!queue.commit_requested&&!queue.close_requested&&
+                   nk_input_is_mouse_down(&ctx->input,NK_BUTTON_LEFT)&&
+                   nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,track,1)){
+                    float tpos=(ctx->input.mouse.pos.x-track.x-8)/(track.w-16);
+                    if(tpos<0)tpos=0;
+                    if(tpos>1)tpos=1;
+                    lut_field=field;lut_edit=1;
+                    if(field==7)lut_strength=(int)(tpos*100.0f+0.5f);
+                    else lut_tune.value[field]=(int)(tpos*20.0f+0.5f)-10;
+                    lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();
+                }
+                lut_place(track_x+track_w+14,ry+6,64,44);
+                if(nk_button_label(ctx,"+")&&supported){lut_field=field;lut_edit=1;lut_adjust(1);lut_hud_value_changed();}
             }
-        }
-        if(!total){lut_place(edge,top+34,240,24);nk_label(ctx,"暂无风格",NK_TEXT_LEFT);}
-        /* Tune trigger under the active card only. "原厂关" has no tunables, so
-         * it never offers the pill. */
-        if(selected>0&&lut_in_group(selected)){
-            int slot=-1;
-            for(int i=0;i<NX_HUD_CARDS&&lut_hud_scroll+i<total;i++)
-                if(lut_hud_cards[lut_hud_scroll+i]==selected){slot=i;break;}
-            if(slot>=0){
-                float cx=edge+slot*(NX_HUD_CARD_W+card_gap);
-                lut_place(cx,top+30+NX_HUD_CARD_H+4,NX_HUD_CARD_W,22);
-                struct nk_style_button pill=ctx->style.button;
-                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgb(52,56,64));
-                ctx->style.button.text_normal=nk_rgb(214,222,232);
-                snprintf(line,sizeof line,"••• %s",lut_current_dirty()?"已微调":"微调");
-                if(nk_button_label(ctx,line))lut_hud_toggle_drawer();
-                ctx->style.button=pill;
+            /* Three-cell footer: MENU 返回 / OK 保存 / CUSTOM 重置. */
+            float cell_w=((right-edge)-2*8)/3;
+            const char *foot_labels[3]={"MENU 返回","OK 保存设置","CUSTOM 重置"};
+            for(int cell=0;cell<3;cell++){
+                lut_place(edge+cell*(cell_w+8),(float)height-52,cell_w,52);
+                struct nk_style_button foot=ctx->style.button;
+                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(bar);
+                ctx->style.button.text_normal=nk_rgb(226,232,240);
+                int hit=nk_button_label(ctx,foot_labels[cell]);
+                ctx->style.button=foot;
+                if(hit){
+                    if(cell==0)lut_hud_toggle_drawer();
+                    else if(cell==1)lut_toolbar_activate(3);
+                    else {memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;
+                          lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();}
+                }
+            }
+        } else {
+            /* ---------------- state 1: official-style floating translucent HUD ---------------- */
+            /* Top floating capsule (y 4..40): single unified group picker on the
+             * left, clean live actions on the right. No redundant scroll chips
+             * competing with the footer. */
+            struct nk_rect top_bar=nk_layout_space_rect_to_screen(ctx,nk_rect(edge,4,right-edge,36));
+            nk_fill_rect(canvas,top_bar,10,pane);
+            nk_stroke_rect(canvas,top_bar,10,1,edge_line);
+            lut_hud_build_cards();
+            int total=lut_hud_count;
+            int group_items=total>0?total-1:0;
+            snprintf(line,sizeof line,"[▲] 分组: %s (%d) %s",lut_category_label(lut_category),group_items,
+                     lut_hud_group_menu?"▲":"▼");
+            float group_w=lut_text_width(hud_font,line,(int)strlen(line))+28;
+            if(group_w<180)group_w=180;
+            if(group_w>310)group_w=310;
+            {
+                struct nk_style_button grp=ctx->style.button;
+                if(lut_hud_group_menu){
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(35,111,188,215));
+                    ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=nk_rgb(255,255,255);
+                }else{
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(32,39,49,170));
+                    ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=nk_rgb(236,242,250);
+                }
+                lut_place(edge+6,8,group_w,28);
+                if(nk_button_label(ctx,line)){lut_hud_group_menu=!lut_hud_group_menu;resize_panel();dirty=1;}
+                ctx->style.button=grp;
+            }
+            const char *action_labels[3]={
+                (child&&busy_kind==6)?"预览同步中":nx_preview_label(lut_preview_shown),
+                selected?(lut_favorite[selected]?"★ 已藏":"★ 收藏"):"★ 收藏",
+                selected?"关闭 LUT":"已关"
+            };
+            float action_w[3],action_x[3],action_gap=8;
+            {
+                float cursor=right-6;
+                for(int i=2;i>=0;i--){
+                    float measured=lut_text_width(hud_font,action_labels[i],(int)strlen(action_labels[i]));
+                    action_w[i]=measured+24<78?78:measured+24;
+                    cursor-=action_w[i];
+                    action_x[i]=cursor;
+                    if(i)cursor-=action_gap;
+                }
+            }
+            {
+                struct nk_style_button pv_style=ctx->style.button;
+                if(lut_preview_shown==NX_PREVIEW_ON){
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(28,126,86,215));
+                    ctx->style.button.text_normal=nk_rgb(255,255,255);
+                }else{
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(36,42,52,175));
+                    ctx->style.button.text_normal=nk_rgb(220,228,238);
+                }
+                lut_place(action_x[0],8,action_w[0],28);
+                if(nk_button_label(ctx,action_labels[0]))lut_toolbar_activate(1);
+                ctx->style.button=pv_style;
+            }
+            lut_place(action_x[1],8,action_w[1],28);
+            if(nk_button_label(ctx,action_labels[1]))lut_toggle_favorite();
+            lut_place(action_x[2],8,action_w[2],28);
+            {
+                struct nk_style_button danger=ctx->style.button;
+                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(
+                    selected?nk_rgba(132,46,46,205):nk_rgba(44,48,56,170));
+                ctx->style.button.text_normal=nk_rgb(245,248,252);
+                if(nk_button_label(ctx,action_labels[2]))lut_toolbar_activate(0);
+                ctx->style.button=danger;
+            }
+            if(lut_hud_group_menu){
+                /* Expanded 344 px tall large 4-column translucent group picker
+                 * with chunky 42 px touch/D-pad cells using the main face. */
+                float gbox_h=(float)height-106.0f;
+                struct nk_rect gbox=nk_layout_space_rect_to_screen(ctx,nk_rect(edge,46,right-edge,gbox_h));
+                nk_fill_rect(canvas,gbox,10,nk_rgba(14,18,24,175));
+                nk_stroke_rect(canvas,gbox,10,1,nk_rgba(56,182,255,180));
+                int groups[NX_LUT_CATEGORY_COUNT],ng=0;
+                for(int g=0;g<NX_LUT_CATEGORY_COUNT;g++)if(lut_category_available(g))groups[ng++]=g;
+                int cols=4;
+                float ggap=8.0f,gpad=10.0f;
+                float gw=((right-edge)-2*gpad-(cols-1)*ggap)/cols;
+                float gh=40.0f,rgap=6.0f;
+                nk_style_set_font(ctx,saved_font);
+                for(int j=0;j<ng&&j<20;j++){
+                    int r=j/cols,c=j%cols;
+                    float gx=edge+gpad+c*(gw+ggap),gy=54.0f+r*(gh+rgap);
+                    lut_place(gx,gy,gw,gh);
+                    struct nk_style_button cell=ctx->style.button;
+                    if(lut_category==groups[j]){
+                        ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(35,111,188,225));
+                        ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=nk_rgb(255,255,255);
+                        nk_stroke_rect(canvas,nk_layout_space_rect_to_screen(ctx,nk_rect(gx-1,gy-1,gw+2,gh+2)),4,2,nk_rgba(245,248,252,240));
+                    }else{
+                        ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(28,34,44,155));
+                        ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=nk_rgb(232,238,246);
+                    }
+                    snprintf(line,sizeof line,"%s",lut_category_label(groups[j]));
+                    if(nk_button_label(ctx,line)){
+                        lut_set_category(groups[j]);lut_hud_scroll=0;
+                        lut_hud_group_menu=0;resize_panel();lut_hud_schedule_preview();dirty=1;
+                    }
+                    ctx->style.button=cell;
+                }
+                nk_style_set_font(ctx,hint_font);
+            }else{
+                /* Three 250x114 single-layer translucent cards directly over transparent ground. */
+                lut_hud_follow();
+                for(int slot=0;slot<NX_HUD_CARDS&&lut_hud_scroll+slot<total;slot++){
+                    int index=lut_hud_cards[lut_hud_scroll+slot];
+                    float cx=edge+slot*(NX_HUD_CARD_W+NX_HUD_CARD_GAP),cy=52.0f;
+                    struct nk_rect card=nk_layout_space_rect_to_screen(ctx,nk_rect(cx,cy,NX_HUD_CARD_W,NX_HUD_CARD_H));
+                    int active=selected==index;
+                    int saved_now=lut_origin_selected==index;
+                    nk_fill_rect(canvas,card,8,active?card_on:card_idle);
+                    if(active){
+                        /* The stock guide marks the chosen card with a white outer
+                         * frame around a cyan inner frame; keeping both rings is
+                         * what makes the selection readable over a bright scene. */
+                        nk_stroke_rect(canvas,card,8,3,nk_rgba(245,248,252,255));
+                        nk_stroke_rect(canvas,nk_rect(card.x+4,card.y+4,card.w-8,card.h-8),6,2,accent);
+                    }else{
+                        nk_stroke_rect(canvas,card,8,1,edge_line);
+                    }
+                    if(saved_now){
+                        lut_place(cx+NX_HUD_CARD_W-34,cy+8,24,22);
+                        nk_label_colored(ctx,"✓",NK_TEXT_CENTERED,accent);
+                    }
+                    snprintf(line,sizeof line,"%s%s",lut_favorite[index]?"★ ":"",recipes[index].label);
+                    /* Card titles use the main 28 px face, centred like the stock
+                     * guide's strip so a long look name reads as one block. */
+                    nk_style_set_font(ctx,saved_font);
+                    lut_hud_split_name(line,NX_HUD_CARD_W-28,ctx->style.font,name1,sizeof name1,name2,sizeof name2);
+                    struct nk_color title=active?nk_rgb(255,255,255):nk_rgb(232,238,246);
+                    if(name2[0]){
+                        lut_place(cx+14,cy+14,NX_HUD_CARD_W-28,32);
+                        nk_label_colored(ctx,name1,NK_TEXT_CENTERED,title);
+                        lut_place(cx+14,cy+48,NX_HUD_CARD_W-28,32);
+                        nk_label_colored(ctx,name2,NK_TEXT_CENTERED,title);
+                    }else{
+                        lut_place(cx+14,cy+30,NX_HUD_CARD_W-28,34);
+                        nk_label_colored(ctx,name1,NK_TEXT_CENTERED,title);
+                    }
+                    nk_style_set_font(ctx,hint_font);
+                    if(index==0)snprintf(line,sizeof line,"原厂直出");
+                    else if(active)snprintf(line,sizeof line,"%s · 强度 %d%%%s",
+                            lut_category_label(lut_brand[index]),lut_strength,
+                            lut_current_dirty()?" · 已微调":"");
+                    else snprintf(line,sizeof line,"%s",lut_category_label(lut_brand[index]));
+                    lut_place(cx+10,cy+NX_HUD_CARD_H-32,NX_HUD_CARD_W-20,24);
+                    nk_label_colored(ctx,line,NK_TEXT_CENTERED,active?accent:text_dim);
+                    if(nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,card,1)&&
+                       (!child||busy_kind==6||busy_kind==7)&&!queue.commit_requested&&!queue.close_requested){
+                        if(index!=selected)choose(index);
+                        lut_hud_schedule_preview();
+                        dirty=1;
+                    }
+                }
+                if(!total){lut_place(edge,70,240,24);nk_label(ctx,"暂无风格",NK_TEXT_LEFT);}
+            }
+            /* Clean three-cell action bar anchored to the bottom of the window
+             * (y=174..220 in 224 px cards, y=294..340 in 344 px group menu). */
+            float foot_y=(float)height-50.0f;
+            struct nk_rect foot_bg=nk_layout_space_rect_to_screen(ctx,nk_rect(edge,foot_y,right-edge,46));
+            nk_fill_rect(canvas,foot_bg,8,bar);
+            nk_stroke_rect(canvas,foot_bg,8,1,edge_line);
+            float cell_w=((right-edge)-2*2)/3;
+            int can_tune=(selected>0&&lut_in_group(selected));
+            const char *foot_labels[3]={
+                lut_hud_group_menu?"[MENU] 返回卡片":"[MENU] 返回",
+                lut_hud_group_menu?"[OK] 确认分组":"[OK] 应用保存",
+                lut_hud_group_menu?"[▲▼◄►] 选分组":(can_tune?"[Fn] 微调":"[Fn] 无微调")
+            };
+            for(int cell=0;cell<3;cell++){
+                float cxp=edge+cell*(cell_w+2);
+                if(cell)nk_fill_rect(canvas,nk_layout_space_rect_to_screen(
+                    ctx,nk_rect(cxp-1,foot_y+8,1,30)),0,nk_rgba(120,132,148,110));
+                lut_place(cxp+2,foot_y+1,cell_w-4,44);
+                struct nk_style_button foot=ctx->style.button;
+                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(0,0,0,0));
+                ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=
+                    (!lut_hud_group_menu&&cell==2&&!can_tune)?text_dim:nk_rgb(236,242,250);
+                int hit=nk_button_label(ctx,foot_labels[cell]);
+                ctx->style.button=foot;
+                if(hit){
+                    if(lut_hud_group_menu){
+                        if(cell!=2){lut_hud_group_menu=0;resize_panel();if(cell==1)lut_hud_schedule_preview();dirty=1;}
+                    }else if(cell==0)lut_toolbar_activate(2);
+                    else if(cell==1)lut_toolbar_activate(3);
+                    else if(selected>0&&lut_in_group(selected)){lut_hud_group_menu=0;lut_hud_toggle_drawer();}
+                    else message("原厂直出无微调项");
+                }
             }
         }
         nk_layout_space_end(ctx);
@@ -808,17 +1113,24 @@ static void draw_lut_hud(void) {
     }
     nk_end(ctx);
     if(lut_leave_dialog){
+        struct nk_style_item saved_bg=ctx->style.window.fixed_background;
+        ctx->style.window.fixed_background=nk_style_item_color(nk_rgba(18,22,30,228));
         if(nk_begin(ctx,"LUT-save-question",nk_rect(90,50,620,120),NK_WINDOW_NO_SCROLLBAR)){
             nk_layout_row_dynamic(ctx,34,1);nk_label(ctx,"保存当前 LUT 调整？",NK_TEXT_LEFT);
             nk_layout_row_dynamic(ctx,40,3);
             const char *choices[]={"保存并退出","放弃修改","继续编辑"};
             for(int i=0;i<3;i++)if(lut_button(choices[i],lut_leave_option==i)){lut_leave_pick(i);break;}
         }nk_end(ctx);
+        ctx->style.window.fixed_background=saved_bg;
     }
     ctx->style.button=saved_button;
+    nk_style_set_font(ctx,saved_font);
     ctx->style.window.padding=saved_padding;
     ctx->style.window.group_padding=saved_group_padding;
-    nk_xlib_render(window,nk_rgb(23,24,26));nx_cpu_flush(display);
+    /* The HUD is the translucent surface: clear to premultiplied transparent
+     * so every damage box drops the old frame instead of stacking another
+     * layer of blended black on it. */
+    nk_xlib_render(window,nk_rgba(0,0,0,0));nx_cpu_flush(display);
 }
 static void draw_lut_panel(void) {
     if(lut_hud){draw_lut_hud();return;}
@@ -922,5 +1234,5 @@ static void draw_lut_panel(void) {
             for(int i=0;i<3;i++)if(lut_button(choices[i],lut_leave_option==i)){lut_leave_pick(i);break;}
         }nk_end(ctx);
     }
-    ctx->style.button=saved_button;nk_xlib_render(window,nk_rgb(23,24,26));nx_cpu_flush(display);
+    ctx->style.button=saved_button;nk_xlib_render(window,nk_rgba(0,0,0,0));nx_cpu_flush(display);
 }

@@ -20,7 +20,7 @@ static int nx_atomic_text_write(const char *directory,const char *name,const cha
     for(attempt=0;attempt<4&&fd<0;attempt++) {
         int temp_n=snprintf(temp,sizeof temp,"%s/.%s.nx-new-%ld-%d",directory,name,(long)getpid(),attempt);
         if(temp_n<0||temp_n>=(int)sizeof temp)return 0;
-        fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
         if(fd<0&&(errno!=EEXIST&&errno!=EINTR))return 0;
     }
     if(fd<0)return 0;
@@ -37,7 +37,7 @@ static int nx_atomic_text_write(const char *directory,const char *name,const cha
     if(rename(temp,final_file)){unlink(temp);return 0;}
     /* After rename the new content is live. A failed directory sync leaves it
      * published but not durable; report that instead of claiming a rollback. */
-    int dir=open(directory,O_RDONLY|O_DIRECTORY);
+    int dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if(dir<0)return -1;
     int confirmed=!fsync(dir);
     if(close(dir)&&confirmed)return -1;
