@@ -72,12 +72,22 @@ stock_font=/usr/share/fonts/SDIC_GP_US_20120720.ttf
 [ -s "$stock_font" ] || fail 'original firmware font unavailable'
 panel_stage resources
 ram_tmp=$(CDPATH= cd -P /tmp && pwd -P) || fail '/tmp unavailable'
-awk -v path="$ram_tmp" '
+# One pass answers both questions: is /tmp a writable executable tmpfs, and
+# which filesystem holds the code directory. The second answer decides between
+# a private hard link and the verified copy, and reading it here avoids a
+# separate stat process on every open.
+code_mount=$(awk -v path="$ram_tmp" -v codepath="$CODE" '
     $2=="/" || path==$2 || index(path,$2 "/")==1 {
-        if (length($2)>best) {best=length($2); type=$3; options=$4}
+        if (length($2)>tmp_len) {tmp_len=length($2); tmp_type=$3; tmp_options=$4}
     }
-    END {exit !(type=="tmpfs" && options ~ /(^|,)rw(,|$)/ && options !~ /(^|,)noexec(,|$)/)}
-' /proc/mounts || fail '/tmp must resolve to writable executable tmpfs'
+    codepath=="/" || $2==codepath || index(codepath,$2 "/")==1 {
+        if (length($2)>=code_len) {code_len=length($2); code_type=$3}
+    }
+    END {
+        if (!(tmp_type=="tmpfs" && tmp_options ~ /(^|,)rw(,|$)/ && tmp_options !~ /(^|,)noexec(,|$)/)) exit 1
+        print (code_type=="" ? "none" : code_type)
+    }
+' /proc/mounts) || fail '/tmp must resolve to writable executable tmpfs'
 # The cycle flash runs with NXUI_LOCK_TAG=-flash so it never blocks the real
 # panel a user may open while the flash is still on screen.
 exec 8>"$ram_tmp/nx300m-panel-launch${NXUI_LOCK_TAG:-}.lock"
@@ -87,61 +97,65 @@ flock -n 8 || fail 'a native panel is already open'
 # other untagged panel is running and existing runtime directories are stale.
 # Only the whitelisted prefix, only plain directories (symlinks never match),
 # only older than ten minutes; younger crash leftovers wait for a later sweep.
-# Two guards close the tagged-launcher blind spot: a cycle-flash launcher (its
-# own -flash lock) skips sweeping entirely, and the untagged launcher first
-# try-locks the flash lock the same way the launcher itself holds it (exec
-# opened fd + fd-form flock — the file argument form uses fcntl and does not
-# interoperate with it). A live tagged panel still holds that lock, so the
-# sweep is skipped for this run instead of pulling its runtime directory away.
+# The sweep stamp is checked before the flash lock: when no sweep is due there
+# is nothing to protect, so the common open takes no extra lock process. A
+# cycle-flash launcher holds its own -flash lock; the untagged launcher
+# try-locks that same lock (exec opened fd + fd-form flock — the file argument
+# form uses fcntl and does not interoperate with it) only when it is about to
+# sweep, and skips that sweep while the tagged panel is alive.
 if [ -z "${NXUI_LOCK_TAG:-}" ]; then
-    exec 9>"$ram_tmp/nx300m-panel-launch-flash.lock"
-    if flock -n 9; then
-        sweep_stamp=$ram_tmp/nx300m-panel-sweep.stamp
-        sweep_due=1
-        if [ -f "$sweep_stamp" ] && [ ! -L "$sweep_stamp" ]; then
-            sweep_last=
-            IFS= read -r sweep_last < "$sweep_stamp" || :
-            case $sweep_last in
-                ''|*[!0-9]*) sweep_last=0 ;;
-            esac
-            IFS=' ' read -r sweep_uptime _ < /proc/uptime || sweep_uptime=0
-            sweep_now=${sweep_uptime%.*}
-            case $sweep_now in
-                ''|*[!0-9]*) sweep_now=0 ;;
-            esac
-            if [ "$sweep_now" -ge "$sweep_last" ] &&
-               [ $((sweep_now-sweep_last)) -lt 600 ]; then
-                sweep_due=0
-            fi
+    sweep_stamp=$ram_tmp/nx300m-panel-sweep.stamp
+    sweep_due=1
+    if [ -f "$sweep_stamp" ] && [ ! -L "$sweep_stamp" ]; then
+        sweep_last=
+        IFS= read -r sweep_last < "$sweep_stamp" || :
+        case $sweep_last in
+            ''|*[!0-9]*) sweep_last=0 ;;
+        esac
+        IFS=' ' read -r sweep_uptime _ < /proc/uptime || sweep_uptime=0
+        sweep_now=${sweep_uptime%.*}
+        case $sweep_now in
+            ''|*[!0-9]*) sweep_now=0 ;;
+        esac
+        if [ "$sweep_now" -ge "$sweep_last" ] &&
+           [ $((sweep_now-sweep_last)) -lt 600 ]; then
+            sweep_due=0
         fi
-        if [ "$sweep_due" = 1 ]; then
+    fi
+    if [ "$sweep_due" = 1 ]; then
+        exec 9>"$ram_tmp/nx300m-panel-launch-flash.lock"
+        if flock -n 9; then
             find "$ram_tmp" -maxdepth 1 -type d -name 'nx300m-lut-panel.*' -mmin +10 \
                 -exec rm -rf '{}' \; 2>/dev/null || :
             IFS=' ' read -r sweep_uptime _ < /proc/uptime || sweep_uptime=0
             printf '%s\n' "${sweep_uptime%.*}" > "$sweep_stamp" 2>/dev/null || :
+        else
+            journal "panel sweep skipped: cycle-flash launcher alive"
         fi
-        flock -u 9 2>/dev/null || :
-    else
-        journal "panel sweep skipped: cycle-flash launcher alive"
+        exec 9>&-
     fi
-    exec 9>&-
 fi
 runtime=$(mktemp -d "$ram_tmp/nx300m-lut-panel.XXXXXX") || fail 'cannot allocate RAM panel directory'
 ram_assets=0
 if [ -n "${NX300M_MFW_RAM_BASE:-}" ] && [ "$CODE" = "$NX300M_MFW_RAM_BASE/runtime" ]; then
-    case $(stat -f -c '%T' "$CODE") in tmpfs|ramfs) ram_assets=1 ;; esac
+    case $code_mount in tmpfs|ramfs) ram_assets=1 ;; esac
 fi
-for asset in nxui.arm lut_engine.arm; do
-    # Staged generations are published read-only and replaced by rename, never
-    # edited in place. A private hard link pins the same inode across service
-    # replacement, without copying and rereading the executable on every open.
-    if [ "$ram_assets" = 1 ] && [ -x "$CODE/bin/$asset" ] && ln "$CODE/bin/$asset" "$runtime/$asset"; then
-        :
-    else
+# Staged generations are published read-only and replaced by rename, never
+# edited in place. A private hard link pins the same inode across service
+# replacement, without copying and rereading the executable on every open.
+# One ln call covers both assets; on any failure the partial links are removed
+# before the copy path, because a copy onto an existing link would write
+# through it into the published generation.
+if [ "$ram_assets" = 1 ] && [ -x "$CODE/bin/nxui.arm" ] && [ -x "$CODE/bin/lut_engine.arm" ] &&
+   ln "$CODE/bin/nxui.arm" "$CODE/bin/lut_engine.arm" "$runtime/"; then
+    :
+else
+    rm -f "$runtime/nxui.arm" "$runtime/lut_engine.arm"
+    for asset in nxui.arm lut_engine.arm; do
         cp "$CODE/bin/$asset" "$runtime/$asset" && cmp -s "$CODE/bin/$asset" "$runtime/$asset" || fail "RAM copy differs: $asset"
         chmod 500 "$runtime/$asset"
-    fi
-done
+    done
+fi
 panel_stage pinned
 export DISPLAY=${DISPLAY:-:0}
 export NX300M_MOD_ROOT="$ROOT" NX300M_MOD_SOURCE_ROOT="$ROOT" NX300M_MOD_SOURCE_ID="$source_id"

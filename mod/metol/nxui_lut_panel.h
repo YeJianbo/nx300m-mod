@@ -7,6 +7,10 @@ static void lut_hud_toggle_drawer(void);
 static void lut_hud_step(int delta);
 static void lut_hud_group(int delta);
 static void lut_hud_value_changed(void);
+static void lut_prefetch_schedule(void);
+static void lut_prefetch_cancel(void);
+static void lut_prefetch_tick(long long now);
+static void lut_prefetch_summary(void);
 static uint32_t lut_reference_pixels[NX_REF_W*NX_REF_H];
 static struct nx_cpu_image lut_reference={NX_REF_W,NX_REF_H,lut_reference_pixels,0};
 static uint16_t lut_reference_table[2190];
@@ -60,6 +64,7 @@ static void lut_save_navigation(void) {
     if(nx_ui_pref_write("lut-category",value))lut_nav_dirty=0;
 }
 static void lut_request_leave(int target) {
+    lut_prefetch_cancel();
     /* Exit intent follows the request snapshot that owns the transaction.
      * With a queued or in-flight LUT request, a MENU leave (target 1/2) also
      * schedules the remaining per-look drafts: after the current task
@@ -81,8 +86,13 @@ static void lut_request_leave(int target) {
      * back before leaving, otherwise the viewfinder keeps the transient
      * compose after the panel is gone. A confirmed save has already replaced
      * the selection, so the flag is cleared on submit and this is a no-op. */
-    if(lut_hud&&lut_hud_preview_used&&!child)lut_hud_start_restore();
-    if(target==2)mfw_return_requested=dirty=1;else queue.close_requested=1;
+    if(target==2){
+        lut_hud_request_menu_restore();
+        mfw_return_requested=dirty=1;
+    }else{
+        if(lut_hud&&lut_hud_preview_used&&!child)lut_hud_start_restore();
+        queue.close_requested=1;
+    }
 }
 static void lut_leave_pick(int option) {
     if(option==0){
@@ -104,7 +114,10 @@ static void lut_leave_pick(int option) {
         lut_leave_dialog=0;lut_look_draft_count=0;
         lut_load_tune();lut_baseline_load(selected);lut_draft=0;
         lut_save_navigation();
-        if(lut_leave_target==2)mfw_return_requested=dirty=1;else queue.close_requested=1;
+        if(lut_leave_target==2){
+            lut_hud_request_menu_restore();
+            mfw_return_requested=dirty=1;
+        }else queue.close_requested=1;
     }
     else {lut_leave_dialog=0;dirty=1;}
 }
@@ -131,6 +144,7 @@ static void lut_toggle_view(void) {
         lut_list_open=0;lut_edit=selected!=0;lut_field=0;
     }
     lut_list_cursor=0;for(int i=1;i<selected;i++)if(lut_in_group(i))lut_list_cursor++;
+    lut_prefetch_schedule();
     fprintf(stderr,"LUT_VIEW list=%d key=%s saving=%d\n",lut_list_open,recipes[selected].key,queue.commit_requested);
     dirty=1;
 }
@@ -249,6 +263,7 @@ static void lut_step(int delta) {
 static void lut_set_category(int group) {
     if(child||queue.commit_requested||queue.close_requested)return;
     if(group!=lut_category&&!lut_draft_stash())return;
+    if(group!=lut_category)lut_prefetch_cancel();
     lut_category=group;lut_category_focus=0;lut_toolbar_focus=-1;lut_edit=0;lut_tab_start=-1;lut_nav_dirty=dirty=1;
     /* Changing a group is local navigation, not a confirmed LUT request. */
     if(!lut_in_group(selected))for(int i=group>=2?1:0;i<count;i++)if(lut_in_group(i)) {
@@ -260,7 +275,7 @@ static void lut_next_category(int delta) {
     int next=lut_category;
     for(int i=0;i<NX_LUT_CATEGORY_COUNT;i++) {
         next=(next+delta+NX_LUT_CATEGORY_COUNT)%NX_LUT_CATEGORY_COUNT;
-        if(lut_category_available(next)){lut_set_category(next);lut_category_focus=1;fprintf(stderr,"LUT_GROUP focus=1 group=%d\n",lut_category);return;}
+        if(lut_category_available(next)){lut_set_category(next);lut_category_focus=1;nx_ui_log("LUT_GROUP focus=1 group=%d",lut_category);return;}
     }
 }
 static void lut_adjust(int delta) {
@@ -372,13 +387,13 @@ static void lut_key(KeySym key) {
     if(lut_category_focus){
         if(left||right)lut_next_category(right?1:-1);
         if(up){lut_category_focus=0;lut_toolbar_focus=1;}
-        if(down||ok){lut_category_focus=0;fprintf(stderr,"LUT_GROUP focus=0 group=%d\n",lut_category);}
+        if(down||ok){lut_category_focus=0;nx_ui_log("LUT_GROUP focus=0 group=%d",lut_category);}
         if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
         dirty=1;return;
     }
     if(lut_list_open){
         lut_ensure_filtered();int n=lut_filtered_count;
-        if(up&&lut_list_cursor==0){lut_category_focus=1;fprintf(stderr,"LUT_GROUP focus=1 group=%d\n",lut_category);}
+        if(up&&lut_list_cursor==0){lut_category_focus=1;nx_ui_log("LUT_GROUP focus=1 group=%d",lut_category);}
         else if(n&&(left||right||up||down)){lut_list_cursor=(lut_list_cursor+(right||down?1:n-1))%n;choose(lut_filtered[lut_list_cursor]);}
         if(ok&&n){choose(lut_filtered[lut_list_cursor%n]);confirm_lut(1);}
         if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
@@ -649,6 +664,110 @@ static void lut_hud_step(int delta) {
     /* Keep the selected card inside the five-card window. */
     lut_hud_follow();
 }
+/* Read neighbouring looks only after browsing settles. A separate, low
+ * priority process warms the shared cache so even a blocked card read cannot
+ * delay the panel's input loop. A new selection cancels the previous window. */
+#define NX_LUT_PREFETCH_RADIUS 8
+#define NX_LUT_PREFETCH_IDLE_MS 250
+#define NX_LUT_PREFETCH_RETRY_MS 40
+static pid_t lut_prefetch_worker;
+static int lut_prefetch_worker_cancelled;
+static long long lut_prefetch_due;
+static unsigned lut_prefetch_plans,lut_prefetch_done,lut_prefetch_cancels;
+static int lut_prefetch_enabled=-1;
+static int lut_prefetch_ready(void) {
+    if(lut_prefetch_enabled<0){
+        const char *value=getenv("NX_LUT_PREFETCH");
+        lut_prefetch_enabled=!(value&&value[0]=='0'&&!value[1]);
+    }
+    return lut_prefetch_enabled&&lut_hud&&lut_mode&&live;
+}
+static void lut_prefetch_cancel(void) {
+    lut_prefetch_due=0;
+    if(lut_prefetch_worker>0&&!lut_prefetch_worker_cancelled){
+        lut_prefetch_worker_cancelled=1;
+        if(kill(lut_prefetch_worker,SIGTERM)==0)lut_prefetch_cancels++;
+    }
+}
+static void lut_prefetch_schedule(void) {
+    if(!lut_prefetch_ready()||lut_preview_shown!=NX_PREVIEW_ON)return;
+    lut_prefetch_cancel();
+    lut_prefetch_due=now_ms()+NX_LUT_PREFETCH_IDLE_MS;
+}
+static void lut_prefetch_load(const char *key,const char *name) {
+    char path[NXUI_PATH];
+    uint16_t table[2190];
+    int length=snprintf(path,sizeof path,"%s/looks/%s/%s",root,key,name);
+    if(length<0||length>=(int)sizeof path)return;
+    if(nx_table_cache_load(path,table,sizeof table)==0&&!nx_table_cache_bytes_valid(table,sizeof table))
+        nx_table_cache_invalidate(path);
+}
+static void lut_prefetch_tick(long long now) {
+    if(lut_prefetch_worker>0){
+        int status;
+        pid_t finished=waitpid(lut_prefetch_worker,&status,WNOHANG);
+        if(finished==lut_prefetch_worker){
+            if(WIFEXITED(status)&&WEXITSTATUS(status)==0)lut_prefetch_done++;
+            lut_prefetch_worker=0;
+        }else if(finished<0&&errno==ECHILD)lut_prefetch_worker=0;
+    }
+    if(!lut_prefetch_ready()||queue.close_requested||panel_input.unmapped||lut_preview_shown!=NX_PREVIEW_ON){
+        lut_prefetch_cancel();return;
+    }
+    if(!lut_prefetch_due||now<lut_prefetch_due)return;
+    if(lut_prefetch_worker||lut_hud_preview_due||child||queue.commit_requested||lut_leave_dialog||XPending(display)){
+        lut_prefetch_due=now+NX_LUT_PREFETCH_RETRY_MS;return;
+    }
+    lut_prefetch_due=0;
+    lut_ensure_filtered();
+    int center=-1;
+    for(int i=0;i<lut_filtered_count;i++)if(lut_filtered[i]==selected){center=i;break;}
+    int first=center>NX_LUT_PREFETCH_RADIUS?center-NX_LUT_PREFETCH_RADIUS:0;
+    int last=center<0?2*NX_LUT_PREFETCH_RADIUS:center+NX_LUT_PREFETCH_RADIUS+1;
+    if(last>lut_filtered_count)last=lut_filtered_count;
+    if(last-first<=(center>=0))return;
+    pid_t parent=getpid(),pid=fork();
+    if(pid<0)return;
+    if(pid==0){
+        signal(SIGTERM,SIG_DFL);
+        if(prctl(PR_SET_PDEATHSIG,SIGTERM)||getppid()!=parent)_exit(1);
+        (void)setpriority(PRIO_PROCESS,0,19);
+#ifdef SYS_ioprio_set
+        extern long syscall(long,...);
+        (void)syscall(SYS_ioprio_set,IOPRIO_WHO_PROCESS,0,IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE,0));
+#endif
+        nx_table_cache_after_fork();
+        /* A slow read must not keep the launcher lock or X socket open. */
+        DIR *fds=opendir("/proc/self/fd");
+        if(!fds)_exit(1);
+        int scan_fd=dirfd(fds);
+        struct dirent *entry;
+        while((entry=readdir(fds))){
+            int fd=atoi(entry->d_name);
+            if(fd>2&&fd!=scan_fd)close(fd);
+        }
+        closedir(fds);
+        if(nx_table_shared_fd()<0)_exit(1);
+        for(int i=first;i<last;i++){
+            if(i==center)continue;
+            const char *key=recipes[lut_filtered[i]].key;
+            lut_prefetch_load(key,"table.d4lut");
+            lut_prefetch_load(key,"table-stock3d.d4lut");
+            const struct timespec pause={0,20*1000*1000};
+            nanosleep(&pause,NULL);
+        }
+        _exit(0);
+    }
+    lut_prefetch_worker=pid;lut_prefetch_worker_cancelled=0;lut_prefetch_plans++;
+    nx_ui_log("LUT_PREFETCH group=%d center=%d count=%d worker=%ld",
+              lut_category,center,last-first-(center>=0),(long)pid);
+}
+static void lut_prefetch_summary(void) {
+    lut_prefetch_cancel();
+    if(lut_prefetch_plans)
+        fprintf(stderr,"LUT_PREFETCH_SUMMARY plans=%u done=%u cancels=%u\n",
+                lut_prefetch_plans,lut_prefetch_done,lut_prefetch_cancels);
+}
 /* The drawer edits go through lut_adjust and the reset button; both call this
  * so a running preview follows the wheel without a second code path. */
 static void lut_hud_value_changed(void) {
@@ -706,9 +825,19 @@ static void lut_hud_split_name(const char *src,int budget,const struct nk_user_f
         }else break;
         pos=next;
     }
-    if(best<=0)best=1;
+    if(best<=0){
+        /* Not even the first rune fits the budget. Copying one byte would leave
+         * a truncated multi-byte UTF-8 lead byte on line 1; leave it empty and
+         * let line 2 carry the whole label with the usual fitting. */
+        snprintf(line2,line2_cap,"%s",src);
+        lut_label_fit(line2,budget,(int)strlen(line2),font);
+        return;
+    }
     int cut=(space_cut>best/2)?space_cut:best;
     int copy1=cut<(int)line1_cap-1?cut:(int)line1_cap-1;
+    /* When the buffer, not the budget, limits line 1, step back to a rune start
+     * so the truncated tail is never half a character. */
+    while(copy1>0&&((unsigned char)src[copy1]&0xc0)==0x80)copy1--;
     memcpy(line1,src,(size_t)copy1);line1[copy1]=0;
     while(copy1>0&&line1[copy1-1]==' ')line1[--copy1]=0;
     const char *rest=src+cut;

@@ -243,6 +243,16 @@ if [ "$deferred" -eq 1 ]; then
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    # F2: this worker reads the card after the service is already serving, so
+    # it usually competes with the camera and with a panel the user just
+    # opened. Idle I/O class yields the device to those readers. Kernels and
+    # schedulers without I/O priorities reject or ignore the request; the
+    # worker then keeps its default class instead of failing the staging.
+    if ionice -c 3 -p $$ 2>/dev/null; then
+        fn_note 'deferred staging: idle I/O class requested'
+    else
+        fn_note 'deferred staging: default I/O priority retained'
+    fi
     printf 'loading\n' > "$STATE/deferred-assets.state"
     cp "$ROOT/runtime-files.list" "$stage/runtime-files.list" || fail 'cannot snapshot deferred manifest'
     file_list=$ROOT/.runtime-deferred.list

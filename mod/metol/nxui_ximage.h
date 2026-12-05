@@ -336,31 +336,35 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
     int top = NK_MAX(y, s->top), bottom = NK_MIN(y+h, s->bottom);
     int left = NK_MAX(x, s->left), right = NK_MIN(x+w, s->right);
     if (left >= right || top >= bottom) return;
+    unsigned a=c.a, inv=255u-a;
+    unsigned src_r=c.r*a, src_g=c.g*a, src_b=c.b*a;
     uint32_t opaque_color = 0xff000000u|((uint32_t)c.r<<16)|((uint32_t)c.g<<8)|c.b;
-    /* The opaque fast paths write 0xff alpha directly. They are only valid on
-     * the opaque surface; a translucent surface must blend every pixel so the
-     * destination alpha stays correct. */
-    int fast = !s->translucent;
+    int radius_squared=r*r;
     for (int j=top; j<bottom; j++) {
         int dy = j < y+r ? y+r-1-j : (j >= y+h-r ? j-(y+h-r) : 0);
+        int first=left, last=right;
+        if (dy) {
+            /* Find the span that passes the same strict circle test as the
+             * old per-pixel corner check. The interior is one contiguous run. */
+            int dx=r-1, dy_squared=dy*dy;
+            while (dx*dx+dy_squared>=radius_squared) --dx;
+            int inset=r-1-dx;
+            first=NK_MAX(first,x+inset);
+            last=NK_MIN(last,x+w-inset);
+        }
         uint32_t *row = s->pixels + (size_t)j*s->w;
-        /* The interior and straight edges cover almost the entire menu.
-         * Clip once per row and blend only its translucent/rounded pixels. */
-        if (fast && c.a == 255 && (!r || !dy)) {
-            for (int i=left; i<right; i++) row[i]=opaque_color;
+        /* Fully covered opaque pixels replace the destination on both surfaces. */
+        if (a==255u) {
+            for (int i=first; i<last; i++) row[i]=opaque_color;
             continue;
         }
-        int r2 = r*r, dy2 = dy*dy;
-        if (fast && c.a == 255) {
-            for (int i=left; i<right; i++) {
-                int dx = i < x+r ? x+r-1-i : (i >= x+w-r ? i-(x+w-r) : 0);
-                if (dx*dx+dy2 < r2) row[i]=opaque_color;
-            }
-            continue;
-        }
-        for (int i=left; i<right; i++) {
-            int dx = i < x+r ? x+r-1-i : (i >= x+w-r ? i-(x+w-r) : 0);
-            if (!r || dx*dx+dy2 < r2) nx_cpu_pixel(s,i,j,c,255);
+        for (int i=first; i<last; i++) {
+            uint32_t px=row[i];
+            unsigned out_a=s->translucent ? a+nx_div255_round((px>>24)*inv) : 255u;
+            unsigned out_r=nx_div255_round(src_r+((px>>16)&255u)*inv);
+            unsigned out_g=nx_div255_round(src_g+((px>>8)&255u)*inv);
+            unsigned out_b=nx_div255_round(src_b+(px&255u)*inv);
+            row[i]=(out_a<<24)|(out_r<<16)|(out_g<<8)|out_b;
         }
     }
 }
@@ -415,12 +419,12 @@ static void nx_cpu_text(XSurface *s, const struct nk_command_text *t) {
                             prow[x]=0xff000000u|(r<<16)|(g<<8)|b;
                         }
                     } else if (opaque) {
-                        /* Opaque glyph colour on a translucent surface: the
-                         * coverage still modulates alpha, so the result is a
-                         * premultiplied blend rather than a hard 0xff write. */
+                        /* Full coverage replaces the destination. Blend only
+                         * the antialiased edge into the premultiplied surface. */
                         for(int x=x0;x<x1;x++) {
                             unsigned cover=crow[x];
                             if(!cover)continue;
+                            if(cover==255){prow[x]=fg;continue;}
                             uint32_t px=prow[x];
                             unsigned inv=255u-cover;
                             unsigned da=px>>24, dr=(px>>16)&255u, dg=(px>>8)&255u, db=px&255u;

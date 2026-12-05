@@ -540,6 +540,19 @@ static int session_export(const struct nx_sfr_config *c,const struct nx_sfr_runt
  * preview, strength/topology changes, faults, uncertain session state and
  * mismatched residents return -1, and the caller falls through to the full
  * stop-based transaction with all of its guards. */
+/* True when the table maps every axis sample to itself: r=g=b=索引值.
+ * The HUD publishes this as its "原厂色彩直出" card so the S2 topology can
+ * stay up (refresh_goal()==1) while the pixels pass through untouched. */
+static int table_is_identity(const unsigned short *t) {
+    for(unsigned channel=0;channel<3;++channel) {
+        const unsigned short *grid=t+channel*NX_SF_CHANNEL_WORDS;
+        for(unsigned a=0;a<9;++a)for(unsigned b=0;b<9;++b)for(unsigned c=0;c<9;++c) {
+            unsigned sample=channel==0?a:channel==1?b:c;
+            if(grid[a*81u+b*9u+c]!=(unsigned short)(sample*1023u/8u)) return 0;
+        }
+    }
+    return 1;
+}
 static int hot_transaction(unsigned pid,struct target *t,const char *path,
                            const struct nx_sfr_header *h,const unsigned char *blob,
                            const char *look,unsigned strength,const unsigned short *table_words,
@@ -551,8 +564,14 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
         fprintf(stderr,"Hot transaction: resident not verifiable stop-free; full transaction follows.\n");
         return -1;
     }
-    if(cfg->profile!=NX_SFR_S2||!cfg->enabled||!cfg->strength||!strength||cfg->probe_once||
-       !id_valid(look)) {
+    /* A strength-100 identity table is the HUD's "原厂色彩直出" card: the S2
+     * topology stays up and the stock source passes through unchanged. It is
+     * published stop-free like any other table. A strength-0 request is a real
+     * disable (顶部预览关 / pause / stop) and must keep the full guarded
+     * transaction, so the strength checks below stay strict for it. */
+    int passthrough=strength==100&&table_is_identity(table_words);
+    if(cfg->profile!=NX_SFR_S2||!cfg->enabled||
+       ((!cfg->strength||!strength)&&!passthrough)||cfg->probe_once||!id_valid(look)) {
         fprintf(stderr,"Hot transaction: resident state not hot-eligible (profile/enabled/strength); full transaction follows.\n");
         return -1;
     }

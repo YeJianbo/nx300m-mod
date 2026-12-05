@@ -498,13 +498,13 @@ static int sync_run(const char *program,char **args,const char *outjson,const ch
     }
     return 124;
 }
-static int sync_lock(const char *path,int operation) {
+static int sync_lock(const char *path,int operation,const char *busy) {
     int fd=open(path,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     struct stat s;
     if (fd<0||fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()||
         flock(fd,operation|LOCK_NB)) {
         if (fd>=0) close(fd);
-        die("sync lock");
+        die(busy);
     }
     return fd;
 }
@@ -607,7 +607,7 @@ static int sync_log_open(const char *path) {
     return fd;
 }
 static int sync_result(int rc,const char *job,pid_t camera,unsigned long long started,
-                       const char *source,int fixture) {
+                       const char *source,int fixture,const char *command) {
     char json[1200],error[1200];
     if (snprintf(json,sizeof json,"%s/control.json",job)>=(int)sizeof json||
         snprintf(error,sizeof error,"%s/control.stderr",job)>=(int)sizeof error) {
@@ -638,8 +638,8 @@ static int sync_result(int rc,const char *job,pid_t camera,unsigned long long st
             if (fd>=0&&!block) close(fd);
         }
         FILE *out=block?block:stderr;
-        fprintf(out,"NX_PREVIEW_FAILURE command=sync rc=%d pid=%ld start=%llu ram=%s\n",
-                rc,(long)camera,started,job);
+        fprintf(out,"NX_PREVIEW_FAILURE command=%s rc=%d pid=%ld start=%llu ram=%s\n",
+                command,rc,(long)camera,started,job);
         sync_dump(out,error);sync_dump(out,json);
         fputs("NX_PREVIEW_FAILURE_END\n",out);
         if (block) {
@@ -656,8 +656,8 @@ static int sync_result(int rc,const char *job,pid_t camera,unsigned long long st
                 if (log) {
                     if (block) sync_dump(log,failure);
                     else {
-                        fprintf(log,"NX_PREVIEW_FAILURE command=sync rc=%d pid=%ld start=%llu ram=%s\n",
-                                rc,(long)camera,started,job);
+                        fprintf(log,"NX_PREVIEW_FAILURE command=%s rc=%d pid=%ld start=%llu ram=%s\n",
+                                command,rc,(long)camera,started,job);
                         sync_dump(log,error);sync_dump(log,json);
                         fputs("NX_PREVIEW_FAILURE_END\n",log);
                     }
@@ -673,11 +673,19 @@ static int sync_result(int rc,const char *job,pid_t camera,unsigned long long st
     sync_echo(error,0);sync_echo(json,1);
     return 0;
 }
-static void sync_selection(const char *source,char *table,size_t table_size,
-                           char *look,size_t look_size,unsigned *strength_out,
-                           unsigned *generation_out) {
+static int sync_selection(const char *source,char *table,size_t table_size,
+                          char *look,size_t look_size,unsigned *strength_out,
+                          unsigned *generation_out) {
     char text[256],selected[512];
     unsigned generation,strength;int used=0;
+    struct stat sel;
+    if (lstat("/var/run/nx300m-lut-selection",&sel)<0) {
+        if (errno==ENOENT) return 0;
+        die("invalid current selection");
+    }
+    if (S_ISLNK(sel.st_mode)||!S_ISREG(sel.st_mode)||sel.st_uid!=geteuid()) {
+        errno=EINVAL;die("invalid current selection");
+    }
     if (read_line("/var/run/nx300m-lut-selection",text,sizeof text)!=1) {
         errno=EINVAL;die("invalid current selection");
     }
@@ -705,91 +713,123 @@ static void sync_selection(const char *source,char *table,size_t table_size,
     if (strlen(selected)>=table_size) {errno=ENAMETOOLONG;die("sync table path");}
     strcpy(table,selected);
     *strength_out=strength;*generation_out=generation;
+    return 1;
 }
-static int sync_mode(int argc,char **argv) {
-    const char *runtime,*job,*source,*source_id,*state,*guard,*fixture_text;
-    char table[512],look[64],strength_text[8],fps_text[8];
-    char tool[1200],loader[1200],blob[1200],table_path[1200],json_path[1200],error_path[1200];
-    char identity[1200],identity_text[128],ipcm[160],media_lock[1200],pid_text[32];
-    unsigned strength=0,generation=0,fps;int fixture,diag,session;pid_t camera;
-    unsigned long long started;struct stat root,info;
-    char *args[40];unsigned n=0;
+struct sync_env {
+    const char *runtime,*job,*source,*source_id,*state,*guard;
+    int fixture,diag,session;
+    unsigned fps;
+};
+static void sync_stage(const char *name) {
+    char buffer[64]="0",value[32]="0";
+    int fd=open("/proc/uptime",O_RDONLY|O_CLOEXEC);
+    if (fd>=0) {
+        ssize_t n=read(fd,buffer,sizeof buffer-1);
+        close(fd);
+        if (n>0) {
+            size_t used=0;buffer[n]=0;
+            while (used<sizeof value-1&&buffer[used]&&buffer[used]!=' '&&buffer[used]!='\n') {
+                value[used]=buffer[used];++used;
+            }
+            value[used]=0;
+        }
+    }
+    fprintf(stderr,"SF_STAGE script=smartfilter-live-preview.sh stage=%s uptime=%s\n",name,value);
+}
+/* Shared preconditions for the two native sync entries. The card path keeps
+ * its historical messages; the RAM path uses the wrapper's wording so a panel
+ * or log reader sees the same rejection text as the shell it replaces. */
+static void sync_begin(int argc,char **argv,struct sync_env *e,int ram_messages) {
+    const char *fixture_text;
+    char media_lock[1200];
+    struct stat root,info;
     if (argc!=9) {errno=EINVAL;die("invalid sync arguments");}
     if (geteuid()) {errno=EPERM;die("root required");}
-    runtime=argv[2];job=argv[3];source=argv[4];source_id=argv[5];state=argv[6];
-    guard=argv[7];fixture_text=argv[8];
-    if (runtime[0]!='/'||source[0]!='/'||state[0]!='/'||guard[0]!='/') {
+    e->runtime=argv[2];e->job=argv[3];e->source=argv[4];e->source_id=argv[5];
+    e->state=argv[6];e->guard=argv[7];fixture_text=argv[8];
+    if (e->runtime[0]!='/'||e->source[0]!='/'||e->state[0]!='/'||e->guard[0]!='/') {
         errno=EINVAL;die("sync absolute path");
     }
-    if (!sync_prefix(job)||(strcmp(fixture_text,"0")&&strcmp(fixture_text,"1"))) {
+    if (!sync_prefix(e->job)||(strcmp(fixture_text,"0")&&strcmp(fixture_text,"1"))) {
         errno=EINVAL;die("sync arguments");
     }
-    fixture=fixture_text[0]-'0';
-    if (fixture?strcmp(source,"/perf"):strcmp(source,"/mnt/mmc/nx300m-mod")) {
+    e->fixture=fixture_text[0]-'0';
+    if (e->fixture?strcmp(e->source,"/perf"):strcmp(e->source,"/mnt/mmc/nx300m-mod")) {
         errno=EINVAL;die("sync source path");
     }
     unsetenv("LD_PRELOAD");unsetenv("LD_AUDIT");unsetenv("LD_LIBRARY_PATH");
     unsetenv("ENV");unsetenv("BASH_ENV");
-    sync_ram_dir(runtime);sync_ram_dir(state);
-    diag=sync_marker(runtime,"IPCS_OPEN_DIAGNOSTIC");
-    session=sync_marker(runtime,"IPCS_SESSION_PREVIEW");
-    if (session&&!diag) {errno=EINVAL;die("invalid Session preview marker");}
-    if (lstat(source,&root)||!S_ISDIR(root.st_mode)||S_ISLNK(root.st_mode)) {
+    sync_ram_dir(e->runtime);sync_ram_dir(e->state);
+    e->diag=sync_marker(e->runtime,"IPCS_OPEN_DIAGNOSTIC");
+    e->session=sync_marker(e->runtime,"IPCS_SESSION_PREVIEW");
+    if (e->session&&!e->diag) {errno=EINVAL;die("invalid Session preview marker");}
+    if (lstat(e->source,&root)||!S_ISDIR(root.st_mode)||S_ISLNK(root.st_mode)) {
         errno=EINVAL;die("sync source changed");
     }
     {
         unsigned long long dev=0,ino=0;char tail;
-        if (sscanf(source_id,"%llu:%llu%c",&dev,&ino,&tail)!=2||
+        if (sscanf(e->source_id,"%llu:%llu%c",&dev,&ino,&tail)!=2||
             root.st_dev!=(dev_t)dev||root.st_ino!=(ino_t)ino) {
             errno=EINVAL;die("source identity changed");
         }
     }
-    if (!lstat(guard,&info)||errno!=ENOENT) {
+    if (!lstat(e->guard,&info)||errno!=ENOENT) {
         errno=EBUSY;die("上次操作未解决；保留 RAM 现场，禁止重武装");
     }
     sync_backend();
-    if (snprintf(media_lock,sizeof media_lock,"%s/media-io.lock",state)>=(int)sizeof media_lock) {
+    if (snprintf(media_lock,sizeof media_lock,"%s/media-io.lock",e->state)>=(int)sizeof media_lock) {
         errno=ENAMETOOLONG;die("sync media lock path");
     }
-    (void)sync_lock(media_lock,LOCK_SH);
-    if (!lstat(state,&info)) {
+    (void)sync_lock(media_lock,LOCK_SH,ram_messages?"media access is paused or draining":"sync lock");
+    if (!lstat(e->state,&info)) {
         char paused[1200];
-        if (snprintf(paused,sizeof paused,"%s/media-paused",state)<(int)sizeof paused&&!lstat(paused,&info)) {
+        if (snprintf(paused,sizeof paused,"%s/media-paused",e->state)<(int)sizeof paused&&!lstat(paused,&info)) {
             errno=EBUSY;die("media access is paused");
         }
     }
-    (void)sync_lock("/tmp/nx300m-smartfilter-preview.lock",LOCK_EX);
-    if (!lstat(guard,&info)||errno!=ENOENT) {
+    (void)sync_lock("/tmp/nx300m-smartfilter-preview.lock",LOCK_EX,
+                    ram_messages?"another preview operation is running":"sync lock");
+    if (!lstat(e->guard,&info)||errno!=ENOENT) {
         errno=EBUSY;die("上次操作未解决；保留 RAM 现场，禁止重武装");
     }
     sync_backend();
-    sync_selection(source,table,sizeof table,look,sizeof look,&strength,&generation);
-    fps=sync_fps(source);
+    e->fps=sync_fps(e->source);
+}
+static int sync_mode(int argc,char **argv) {
+    struct sync_env e;
+    char table[512],look[64],strength_text[8],fps_text[8];
+    char tool[1200],loader[1200],blob[1200],table_path[1200],json_path[1200],error_path[1200];
+    char identity[1200],identity_text[128],ipcm[160],pid_text[32];
+    unsigned strength=0,generation=0;pid_t camera;unsigned long long started;
+    char *args[40];unsigned n=0;
+    sync_begin(argc,argv,&e,0);
+    table[0]=0;look[0]=0;
+    int has_selection=sync_selection(e.source,table,sizeof table,look,sizeof look,&strength,&generation);
     snprintf(strength_text,sizeof strength_text,"%u",strength);
-    snprintf(fps_text,sizeof fps_text,"%u",fps);
-    sync_job(job);
-    if (snprintf(tool,sizeof tool,"%s/bin/ram_asset_verify.arm",runtime)>=(int)sizeof tool) {
+    snprintf(fps_text,sizeof fps_text,"%u",e.fps);
+    sync_job(e.job);
+    if (snprintf(tool,sizeof tool,"%s/bin/ram_asset_verify.arm",e.runtime)>=(int)sizeof tool) {
         errno=ENAMETOOLONG;die("sync tool path");
     }
-    if (diag) {
-        sync_asset(runtime,job,"ipcs-diagnostic/bin/smartfilter_loader.arm","loader.arm","500",tool);
-        sync_asset(runtime,job,"ipcs-diagnostic/lib/smartfilter_ram.bin","blob.bin","400",tool);
+    if (e.diag) {
+        sync_asset(e.runtime,e.job,"ipcs-diagnostic/bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(e.runtime,e.job,"ipcs-diagnostic/lib/smartfilter_ram.bin","blob.bin","400",tool);
     } else {
-        sync_asset(runtime,job,"bin/smartfilter_loader.arm","loader.arm","500",tool);
-        sync_asset(runtime,job,"lib/smartfilter_ram.bin","blob.bin","400",tool);
+        sync_asset(e.runtime,e.job,"bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(e.runtime,e.job,"lib/smartfilter_ram.bin","blob.bin","400",tool);
     }
-    sync_table(source,source_id,look,table,job);
-    if (!camera_lookup(fixture,&camera,&started,NULL)) {
+    if (has_selection) sync_table(e.source,e.source_id,look,table,e.job);
+    if (!camera_lookup(e.fixture,&camera,&started,NULL)) {
         errno=ESRCH;die("expected one live original camera process");
     }
     if (snprintf(ipcm,sizeof ipcm,"/var/run/nx300m-ipcm-preview-%ld.state",(long)camera)<(int)sizeof ipcm&&
         !access(ipcm,F_OK)) {errno=EBUSY;die("restore IPCM and restart camera before sync");}
-    if (snprintf(loader,sizeof loader,"%s/loader.arm",job)>=(int)sizeof loader||
-        snprintf(blob,sizeof blob,"%s/blob.bin",job)>=(int)sizeof blob||
-        snprintf(table_path,sizeof table_path,"%s/table.d4lut",job)>=(int)sizeof table_path||
-        snprintf(json_path,sizeof json_path,"%s/control.json",job)>=(int)sizeof json_path||
-        snprintf(error_path,sizeof error_path,"%s/control.stderr",job)>=(int)sizeof error_path||
-        snprintf(identity,sizeof identity,"%s/identity",job)>=(int)sizeof identity) {
+    if (snprintf(loader,sizeof loader,"%s/loader.arm",e.job)>=(int)sizeof loader||
+        snprintf(blob,sizeof blob,"%s/blob.bin",e.job)>=(int)sizeof blob||
+        snprintf(table_path,sizeof table_path,"%s/table.d4lut",e.job)>=(int)sizeof table_path||
+        snprintf(json_path,sizeof json_path,"%s/control.json",e.job)>=(int)sizeof json_path||
+        snprintf(error_path,sizeof error_path,"%s/control.stderr",e.job)>=(int)sizeof error_path||
+        snprintf(identity,sizeof identity,"%s/identity",e.job)>=(int)sizeof identity) {
         errno=ENAMETOOLONG;die("sync job path");
     }
     snprintf(identity_text,sizeof identity_text,"%ld %llu\n",(long)camera,started);
@@ -797,17 +837,170 @@ static int sync_mode(int argc,char **argv) {
     if (unlink(json_path)&&errno!=ENOENT) die("sync output unlink");
     if (unlink(error_path)&&errno!=ENOENT) die("sync error unlink");
     snprintf(pid_text,sizeof pid_text,"%ld",(long)camera);
+    args[n++]=loader;args[n++]=has_selection?"hot-apply":"stock";args[n++]="--pid";args[n++]=pid_text;
+    args[n++]="--blob";args[n++]=blob;
+    if (has_selection) {
+        args[n++]="--table";args[n++]=table_path;
+        args[n++]="--look";args[n++]=look;args[n++]="--strength";args[n++]=strength_text;
+    }
+    args[n++]="--s2";args[n++]="--fps-limit";args[n++]=fps_text;
+    args[n++]="--timing";args[n++]="0";
+    if (e.diag) {args[n++]="--session";args[n++]=e.session?"1":"0";args[n++]="--calltrace";args[n++]="0";}
+    if (e.fixture) args[n++]="--fixture";
+    args[n]=NULL;
+    {
+        int rc=sync_run(loader,args,json_path,error_path,e.guard);
+        return sync_result(rc,e.job,camera,started,e.source,e.fixture,"sync");
+    }
+}
+/* HUD sync-ram: the engine already wrote the composed table, the look id and
+ * the RAM selection. The wrapper used a fresh mktemp job and a BusyBox fork
+ * for every check on every viewfinder step; this entry validates the same
+ * three RAM files, keeps the same preview/media serialization, stages only
+ * the loader and blob into a persistent private job, and hands the RAM table
+ * straight to the loader. Errors keep the previous applied image: nothing here
+ * writes the target until the loader's own hot path commits a frame. */
+#define NX_SYNC_RAM_TABLE "/var/run/nx300m-lut-preview-table.d4lut"
+#define NX_SYNC_RAM_LOOK "/var/run/nx300m-lut-preview-look"
+#define NX_SYNC_RAM_SELECTION "/var/run/nx300m-lut-preview-selection"
+static void sync_ram_table(struct stat *before) {
+    struct stat s;
+    if (lstat(NX_SYNC_RAM_TABLE,&s)) {errno=EINVAL;die("HUD preview asset missing or linked");}
+    if (S_ISLNK(s.st_mode)||!S_ISREG(s.st_mode)) {errno=EINVAL;die("HUD preview asset missing or linked");}
+    if (s.st_uid!=geteuid()) {errno=EINVAL;die("HUD preview asset has a foreign owner");}
+    if (s.st_size<0||(unsigned long long)s.st_size!=4380) {
+        errno=EINVAL;die("HUD preview table size is invalid");
+    }
+    *before=s;
+}
+static void sync_ram_look(char *look,size_t size) {
+    struct stat s;char text[256];ssize_t n;int fd;size_t length;
+    if (lstat(NX_SYNC_RAM_LOOK,&s)) {errno=EINVAL;die("HUD preview asset missing or linked");}
+    if (S_ISLNK(s.st_mode)||!S_ISREG(s.st_mode)) {errno=EINVAL;die("HUD preview asset missing or linked");}
+    if (s.st_uid!=geteuid()) {errno=EINVAL;die("HUD preview asset has a foreign owner");}
+    fd=open(NX_SYNC_RAM_LOOK,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) {errno=EINVAL;die("HUD preview asset missing or linked");}
+    n=read(fd,text,sizeof text-1);close(fd);
+    if (n<=0) {errno=EINVAL;die("invalid HUD preview look");}
+    text[n]=0;length=(size_t)n;
+    /* Same grammar as the wrapper: exactly one LF-terminated line, 1..63
+     * chars of [a-z0-9_-], no second line and no path separator. */
+    if (text[length-1]!='\n'||memchr(text,'\n',length-1)) {
+        errno=EINVAL;die("invalid HUD preview look");
+    }
+    length--;
+    if (length>=size) {errno=EINVAL;die("HUD preview look too long");}
+    if (!length) {errno=EINVAL;die("invalid HUD preview look");}
+    memcpy(look,text,length);look[length]=0;
+    if (!sync_look(look)) {errno=EINVAL;die("invalid HUD preview look");}
+}
+static void sync_ram_selection(unsigned *strength_out) {
+    struct stat s;char text[256];ssize_t n;int fd;char *p,*token[3];unsigned count=0,value=0;
+    size_t length;
+    if (lstat(NX_SYNC_RAM_SELECTION,&s)) {errno=EINVAL;die("invalid current selection");}
+    if (S_ISLNK(s.st_mode)||!S_ISREG(s.st_mode)||s.st_uid!=geteuid()) {
+        errno=EINVAL;die("invalid current selection");
+    }
+    fd=open(NX_SYNC_RAM_SELECTION,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) {errno=EINVAL;die("invalid current selection");}
+    n=read(fd,text,sizeof text-1);close(fd);
+    if (n<=0) {errno=EINVAL;die("invalid current selection");}
+    /* A selection line never approaches the buffer; treating a full read as
+     * malformed keeps a truncated field from passing as a shorter number. */
+    if ((size_t)n>=sizeof text-1) {errno=EINVAL;die("invalid current selection");}
+    text[n]=0;
+    /* read -r generation selected strength extra: three whitespace-separated
+     * fields, and nothing but whitespace after the third. */
+    p=text;
+    for (;;) {
+        while (*p==' '||*p=='\t'||*p=='\r'||*p=='\n') ++p;
+        if (!*p) break;
+        if (count==3) {errno=EINVAL;die("unexpected selection fields");}
+        token[count++]=p;
+        while (*p&&*p!=' '&&*p!='\t'&&*p!='\r'&&*p!='\n') ++p;
+        if (*p) *p++=0;
+    }
+    if (count!=3) {errno=EINVAL;die("invalid current selection");}
+    if (strcmp(token[1],NX_SYNC_RAM_TABLE)) {
+        errno=EINVAL;die("HUD preview selection does not point at the RAM table");
+    }
+    length=strlen(token[2]);
+    if (!length||length>3) {errno=EINVAL;die("strength must be 0..100");}
+    for (size_t i=0;i<length;++i) {
+        if (token[2][i]<'0'||token[2][i]>'9') {errno=EINVAL;die("strength must be 0..100");}
+        value=value*10U+(unsigned)(token[2][i]-'0');
+    }
+    if (value>100) {errno=EINVAL;die("strength must be 0..100");}
+    *strength_out=value;
+}
+static int sync_ram_mode(int argc,char **argv) {
+    struct sync_env e;struct stat before,after;
+    char look[64],strength_text[8],fps_text[8];
+    char tool[1200],loader[1200],blob[1200],json_path[1200],error_path[1200],failure_path[1200];
+    char identity[1200],identity_text[128],pid_text[32];
+    unsigned strength=0;pid_t camera;unsigned long long started;char *args[40];unsigned n=0;
+    sync_stage("preamble");
+    sync_begin(argc,argv,&e,1);
+    if (!camera_lookup(e.fixture,&camera,&started,NULL)) {
+        errno=ESRCH;die("expected one live original camera process");
+    }
+    sync_stage("identity");
+    sync_ram_table(&before);
+    sync_ram_look(look,sizeof look);
+    sync_ram_selection(&strength);
+    snprintf(strength_text,sizeof strength_text,"%u",strength);
+    snprintf(fps_text,sizeof fps_text,"%u",e.fps);
+    sync_job(e.job);
+    if (snprintf(tool,sizeof tool,"%s/bin/ram_asset_verify.arm",e.runtime)>=(int)sizeof tool) {
+        errno=ENAMETOOLONG;die("sync tool path");
+    }
+    if (e.diag) {
+        sync_asset(e.runtime,e.job,"ipcs-diagnostic/bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(e.runtime,e.job,"ipcs-diagnostic/lib/smartfilter_ram.bin","blob.bin","400",tool);
+    } else {
+        sync_asset(e.runtime,e.job,"bin/smartfilter_loader.arm","loader.arm","500",tool);
+        sync_asset(e.runtime,e.job,"lib/smartfilter_ram.bin","blob.bin","400",tool);
+    }
+    sync_stage("job-ready");
+    /* Proving the RAM table did not change between validation and staging is
+     * the same-generation guard: a newer engine publish aborts this request
+     * before the loader can mix it with the older look/strength. */
+    if (lstat(NX_SYNC_RAM_TABLE,&after)||after.st_dev!=before.st_dev||
+        after.st_ino!=before.st_ino||after.st_size!=before.st_size||
+        after.st_mtime!=before.st_mtime) {
+        errno=EAGAIN;die("RAM table changed while preparing LUT");
+    }
+    sync_stage("table-ready");
+    if (snprintf(loader,sizeof loader,"%s/loader.arm",e.job)>=(int)sizeof loader||
+        snprintf(blob,sizeof blob,"%s/blob.bin",e.job)>=(int)sizeof blob||
+        snprintf(json_path,sizeof json_path,"%s/control.json",e.job)>=(int)sizeof json_path||
+        snprintf(error_path,sizeof error_path,"%s/control.stderr",e.job)>=(int)sizeof error_path||
+        snprintf(failure_path,sizeof failure_path,"%s/failure.log",e.job)>=(int)sizeof failure_path||
+        snprintf(identity,sizeof identity,"%s/identity",e.job)>=(int)sizeof identity) {
+        errno=ENAMETOOLONG;die("sync job path");
+    }
+    snprintf(identity_text,sizeof identity_text,"%ld %llu\n",(long)camera,started);
+    publish(identity,identity_text);
+    if (unlink(json_path)&&errno!=ENOENT) die("sync output unlink");
+    if (unlink(error_path)&&errno!=ENOENT) die("sync error unlink");
+    /* The persistent job replaces the wrapper's per-call mktemp; clear last
+     * call's failure summary so a fresh success cannot leave a stale reason. */
+    if (unlink(failure_path)&&errno!=ENOENT) die("sync failure unlink");
+    snprintf(pid_text,sizeof pid_text,"%ld",(long)camera);
     args[n++]=loader;args[n++]="hot-apply";args[n++]="--pid";args[n++]=pid_text;
-    args[n++]="--blob";args[n++]=blob;args[n++]="--table";args[n++]=table_path;
+    args[n++]="--blob";args[n++]=blob;args[n++]="--table";args[n++]=(char *)NX_SYNC_RAM_TABLE;
     args[n++]="--look";args[n++]=look;args[n++]="--strength";args[n++]=strength_text;
     args[n++]="--s2";args[n++]="--fps-limit";args[n++]=fps_text;
     args[n++]="--timing";args[n++]="0";
-    if (diag) {args[n++]="--session";args[n++]=session?"1":"0";args[n++]="--calltrace";args[n++]="0";}
-    if (fixture) args[n++]="--fixture";
+    if (e.diag) {args[n++]="--session";args[n++]=e.session?"1":"0";args[n++]="--calltrace";args[n++]="0";}
+    if (e.fixture) args[n++]="--fixture";
     args[n]=NULL;
     {
-        int rc=sync_run(loader,args,json_path,error_path,guard);
-        return sync_result(rc,job,camera,started,source,fixture);
+        int rc=sync_run(loader,args,json_path,error_path,e.guard);
+        sync_stage("launcher");
+        int result=sync_result(rc,e.job,camera,started,e.source,e.fixture,"sync-ram");
+        sync_stage("output");
+        return result;
     }
 }
 
@@ -853,6 +1046,7 @@ int main(int argc,char **argv) {
     if (argc==4 && !strcmp(argv[1],"--ready")) return ready(argv[2],argv[3]);
     if (argc>=7 && !strcmp(argv[1],"--run")) return run(argc,argv);
     if (argc==9 && !strcmp(argv[1],"--sync")) return sync_mode(argc,argv);
+    if (argc==9 && !strcmp(argv[1],"--sync-ram")) return sync_ram_mode(argc,argv);
     if (argc==5 && !strcmp(argv[1],"--prepare")) return prepare(argv[2],argv[3],argv[4]);
     errno=EINVAL; die("invalid launcher arguments"); return 64;
 }

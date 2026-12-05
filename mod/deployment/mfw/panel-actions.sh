@@ -293,12 +293,51 @@ case $action in
         esac ;;
 esac
 
+# A toggle's direction decides how it may wait for the boot-restore lock, so it
+# has to be resolved before the lock is taken. Closing the preview must behave
+# like an explicit stop (immediate); enabling may wait for the finite restore.
+# The result is reused for the actual call, so the marker is read once.
+preview_toggle_operation=
+case $action in
+    preview-toggle)
+        # Same acknowledged RAM marker used by LUT selection sync;
+        # no ptrace/status query belongs to a menu toggle.
+        preview_backend=
+        if [ -e /var/run/nx300m-preview-backend ]; then
+            [ -f /var/run/nx300m-preview-backend ] && [ ! -L /var/run/nx300m-preview-backend ] || fail 'invalid preview backend marker'
+            IFS= read -r preview_backend < /var/run/nx300m-preview-backend || fail 'invalid preview backend marker'
+        fi
+        case $preview_backend in
+            smartfilter) preview_toggle_operation=stop ;;
+            '') preview_toggle_operation=enable-s2 ;;
+            *) fail 'another preview backend is selected' ;;
+        esac ;;
+esac
+
 # Serialize explicit preview changes with the finite boot restore. Keep the
 # descriptor in this parent only: loader/engine descendants must not inherit it.
 case $action in
     preview-toggle|preview-s2-enable|preview-stop|preview-restore|preview-sync)
         exec 5>"$STATE/lut-boot.lock" || fail 'cannot open boot restore lock'
-        flock -n 5 || fail '预览正在开机恢复，请稍候再操作'
+        case $action in
+            preview-s2-enable|preview-toggle)
+                if [ "$preview_toggle_operation" = stop ]; then
+                    # Toggle-to-stop: no wait, exactly like `preview-stop`.
+                    flock -n 5 || fail '预览正在开机恢复，请稍候再操作'
+                else
+                    # The boot restore is finite, so the enable entries may wait
+                    # for it instead of reporting a menu failure the user cannot
+                    # explain. Stop/restore/sync keep the immediate failure:
+                    # closing the preview or powering off must never wait.
+                    preview_lock_try=0
+                    while ! flock -n 5; do
+                        preview_lock_try=$((preview_lock_try+1))
+                        [ "$preview_lock_try" -lt 32 ] || fail '预览正在开机恢复，请稍候再操作'
+                        sleep 0.25
+                    done
+                fi ;;
+            *) flock -n 5 || fail '预览正在开机恢复，请稍候再操作' ;;
+        esac
         ;;
 esac
 # Coordinate even read-only source status with the remote's media pause. The
@@ -324,18 +363,11 @@ case $action in
         [ -r "$script" ] && [ ! -L "$script" ] || fail 'preview script unavailable'
         case $action in
             preview-toggle)
-                # Same acknowledged RAM marker used by LUT selection sync;
-                # no ptrace/status query belongs to a menu toggle.
-                backend=
-                if [ -e /var/run/nx300m-preview-backend ]; then
-                    [ -f /var/run/nx300m-preview-backend ] && [ ! -L /var/run/nx300m-preview-backend ] || fail 'invalid preview backend marker'
-                    IFS= read -r backend < /var/run/nx300m-preview-backend || fail 'invalid preview backend marker'
-                fi
-                case $backend in
-                    smartfilter) operation=stop ;;
-                    '') operation=enable-s2 ;;
-                    *) fail 'another preview backend is selected' ;;
-                esac ;;
+                # The direction was resolved before the lock; reuse it rather
+                # than reading the marker a second time and risking a different
+                # answer mid-command.
+                [ -n "$preview_toggle_operation" ] || fail 'preview toggle direction unavailable'
+                operation=$preview_toggle_operation ;;
             preview-s2-enable)
                 operation=enable-s2-stock
                 [ "$continuous" != 1 ] || operation=enable-s2 ;;
@@ -406,7 +438,24 @@ case $action in
                 "$ROOT/bin/lut_engine.arm" sync-preview 5>&- 6>&-
             exit $?
         fi
-        /bin/sh "$script" "$operation" 5>&- 6>&-
+        # The first manual enable can land inside a transient liveview/admission
+        # window; the wrapper reports that as rc 6/75 instead of a hard failure.
+        # Retry those at most three times in total (two 1 s retries) and keep
+        # every other result immediate, so a real rejection is not hidden and
+        # stop/restore still return at once.
+        preview_enable_try=0
+        while :; do
+            rc=0
+            /bin/sh "$script" "$operation" 5>&- 6>&- || rc=$?
+            [ "$rc" -ne 0 ] || break
+            case $operation:$rc in
+                enable-s2:6|enable-s2:75|enable-s2-stock:6|enable-s2-stock:75) ;;
+                *) exit "$rc" ;;
+            esac
+            preview_enable_try=$((preview_enable_try+1))
+            [ "$preview_enable_try" -lt 3 ] || exit "$rc"
+            sleep 1
+        done
         case $operation in
             enable-s2-stock) printf 'S2 原样已请求；保持原厂滤镜关闭。单位表处理仅允许独立单帧探针。\n' ;;
             restore) printf '预览已关闭。S2 为软停，完全退出需正常关机重启。\n' ;;

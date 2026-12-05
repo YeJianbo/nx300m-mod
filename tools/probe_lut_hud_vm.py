@@ -1,18 +1,22 @@
 """Render and drive the floating LUT HUD in a private native ARM Xvfb VM.
 
-Six captures from the same guest and the same nxui.arm:
+Eight captures from the same guest and the same nxui.arm:
 
 * classic: .state/lut-hud-layout absent    -> 480 px full panel
-* hud:     layout "1\n", one card tapped   -> 144 px bottom strip
-* keys:    ◄► card steps and ▲▼ group step -> 204 px, all local
-* drawer:  Fn                                  -> 268 px, drawer above the strip
-* tune:    drawer open, ◄► value and ▲▼ field  -> 268 px, still local
+* hud:     layout "1\\n", one card tapped   -> 224 px two-state HUD, 3 cards
+* keys:    ◄► card steps and ▲▼ group step -> 224 px, all local
+* drawer:  Fn in the strip footer           -> 344 px tune window
+* tune:    tune open, ◄► value and ▲▼ field -> 344 px, still local
 * hot:     preview ON, two card steps          -> RAM-only hot preview calls
+* stock_back: preview ON, step out and back to card 0 -> off passthrough
+* shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
-204/268 heights and the x=0 bottom pinning are verified from X, not from the
+224/344 heights and the x=0 bottom pinning are verified from X, not from the
 image. The preview-off variants assert the engine was never called and no
 card state was written; the hot variant asserts the RAM-only path was used.
+The settled strip and tune frames are also checked for glyph pixels in the
+header row, the card row and the slider band.
 """
 from __future__ import annotations
 import argparse
@@ -46,6 +50,12 @@ TAP_DRIVER = r'''    if(argc==4 && !strcmp(argv[1],"tap")) {
         FILE *out=fopen(argv[2],"w");if(!out)return 7;
         fprintf(out,"%d %d %d %d\n",a.width,a.height,rx,ry);
         fclose(out);XCloseDisplay(d);return 0;
+    }
+    if(argc==2 && !strcmp(argv[1],"mapped")) {
+        XWindowAttributes a;
+        Window panel=find_panel(d,DefaultRootWindow(d),0);
+        int visible=panel && XGetWindowAttributes(d,panel,&a) && a.map_state==IsViewable;
+        XCloseDisplay(d);return visible?0:1;
     }
     if(argc==3 && !strcmp(argv[1],"key")) {
         KeySym symbol=XStringToKeysym(argv[2]);
@@ -106,6 +116,15 @@ cat > /perf/mod/looks.txt <<'CATALOGUE'
 CATALOGUE
 cat > /perf/engine.sh <<'ENGINE'
 #!/bin/sh
+case "$1:$#" in
+    preview-hot:10|preview-hot-off:1|preview-hot-restore:3) ;;
+    preview-hot*) printf 'bad HUD engine arguments: %s %s\n' "$1" "$#" >&2; exit 2 ;;
+esac
+if [ "$1" = apply ] && [ -f /perf/hold-apply ]; then
+    : > /perf/apply-started
+    while [ -f /perf/hold-apply ]; do /rescue/busybox usleep 100000; done
+    [ ! -e /perf/fail-apply ] || exit 4
+fi
 printf '%s %s\n' "$1" "${2:-}" >> /perf/actions.txt
 printf 'STAGED %s\n' "${2:-off}"
 ENGINE
@@ -116,11 +135,12 @@ run_variant() {
     label=$1 preview=$2
     shift 2
     : > /perf/actions.txt
+    : > /var/run/hud-$label.log
     rm -f /var/run/nx300m-preview-backend
     rm -f /perf/mod/.state/lut-choice
     rm -rf /perf/mod/looks/nx-tune-*
     [ "$preview" = off ] || printf 'smartfilter\n' > /var/run/nx300m-preview-backend
-    NX300M_MOD_ROOT=/perf/mod NX_STATE_DIR=/tmp/hud-$label /rescue/busybox timeout 30 \
+    NX300M_MOD_ROOT=/perf/mod NX_STATE_DIR=/tmp/hud-$label NX_LUT_UI_LOG=/var/run/hud-$label.log /rescue/busybox timeout 30 \
         /perf/mod/bin/nxui.arm --live --lut --root /perf/mod --recipes /perf/mod/looks.txt \
         --engine /perf/engine.sh --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf \
         --font-metadata /perf/mod/fonts/mfw-font.charset > /perf/$label.log 2>&1 &
@@ -137,13 +157,20 @@ run_variant() {
     "$@"
     /rescue/busybox usleep 600000
     /perf/close.arm geometry /perf/$label-after.geometry
-    /perf/close.arm snapshot /perf/$label-after.ppm
+    # Only the two frames used for the offline composite keep their alpha.
+    case $label in hud|drawer) /perf/close.arm snapshot /perf/$label-after.pam ;;
+        *) /perf/close.arm snapshot /perf/$label-after.ppm ;; esac
+    # MENU now mirrors the footer: in the 344 px tune state it returns to the
+    # 224 px card strip (keeping the draft), and only the strip exits. Send it
+    # twice so both states close the same way, then drain the save question.
+    /perf/close.arm key Menu
+    /rescue/busybox usleep 300000
     /perf/close.arm key Menu
     /rescue/busybox usleep 300000
     grep -q '^LUT_HUD ' /perf/$label.log || true
     # A variant that touched a tune value leaves the panel dirty: MENU opens
     # the save question, so discard explicitly to close. On a clean panel the
-    # first MENU already closed it and these extra edges are inert.
+    # extra edges are inert.
     /perf/close.arm key Left
     /perf/close.arm key Return
     attempt=0
@@ -153,24 +180,47 @@ run_variant() {
     done
     wait "$panel" || true
     cp /perf/actions.txt /perf/$label-actions.txt
+    cp /var/run/hud-$label.log /perf/$label-ui.log
     [ ! -e /perf/mod/.state/lut-choice ] || echo "CHOICE-WRITTEN $label"
     set -- /perf/mod/looks/nx-tune-*
     [ ! -d "$1" ] || echo "TUNE-DIR $label"
-    gzip -f /perf/$label.ppm /perf/$label-after.ppm
+    case $label in hud|drawer) gzip -f /perf/$label.ppm /perf/$label-after.pam ;;
+        *) gzip -f /perf/$label.ppm /perf/$label-after.ppm ;; esac
 }
 noop() { :; }
 # Panel coordinates are Nuklear space: x runs along the 800 px axis, y is the
-# window height. Five 152 px cards start at x=8 and are 42 px tall, so slot 1
-# spans x 166..318 and y 30..72; its tune pill sits at y 76..98.
-pick_card() { /perf/close.arm tap 240 50; }
-# The tune pill only exists under the active card, so open the drawer from the
-# pill of the card this variant just selected.
-open_drawer() { pick_card; /rescue/busybox usleep 300000; /perf/close.arm tap 240 86; }
+# 224 px window height. Three 250 px cards start at x=13 and are 114 px tall
+# at y 52..166, so slot 1 spans x 275..525.
+pick_card() { /perf/close.arm tap 400 100; }
+# State 1 grows to state 2 from the [Fn] 微调 cell in the 176..224 footer.
+open_drawer() { pick_card; /rescue/busybox usleep 300000; /perf/close.arm tap 700 200; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
 browse() { step_card; step_card; step_group; /perf/close.arm key Left; }
 tune() { open_drawer; /perf/close.arm key Right; /perf/close.arm key Up; /perf/close.arm key Right; }
-hot() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000; }
+hot() {
+    trace=/var/run/hud-hot.log
+    previous=$(grep -c 'LUT_PREFETCH group=' "$trace" || true)
+    step_card
+    worker= attempt=0
+    while [ "$attempt" -lt 150 ]; do
+        if [ "$(grep -c 'LUT_PREFETCH group=' "$trace" || true)" -gt "$previous" ]; then
+            worker=$(sed -n 's/.* LUT_PREFETCH group=.* worker=\([0-9][0-9]*\)$/\1/p' "$trace" | tail -1)
+            if [ -n "$worker" ] && kill -STOP "$worker" 2>/dev/null; then break; fi
+        fi
+        attempt=$((attempt+1)); /rescue/busybox usleep 20000
+    done
+    [ -n "$worker" ] && [ "$attempt" -lt 150 ] || { echo 'prefetch worker not observed'; exit 1; }
+    step_card
+    attempt=0
+    while [ "$(grep -c '^preview-hot ' /perf/actions.txt || true)" -lt 2 ]; do
+        attempt=$((attempt+1)); [ "$attempt" -lt 150 ] || break
+        /rescue/busybox usleep 20000
+    done
+    kill -CONT "$worker" 2>/dev/null || true
+    [ "$attempt" -lt 150 ] || { echo 'preview blocked by the prefetch worker'; exit 1; }
+    echo 'HUD_PREFETCH_PAUSED_INPUT=PASS'
+}
 # Bug 1: preview on, step to a look, then step back to card 0. Steps are
 # sequential, so two lefts return to the stock card from slot 2.
 stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000;
@@ -179,6 +229,43 @@ stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/bus
 # session. /tmp/nxui-close is the production alternate path used when the
 # evdev node is unavailable; both routes call request_s1_close().
 shutter_restore() { step_card; /rescue/busybox usleep 1200000; : > /tmp/nxui-close; }
+run_confirm() {
+    expected=$1
+    rm -f /perf/apply-started /perf/fail-apply
+    [ "$expected" = 1 ] || : > /perf/fail-apply
+    : > /perf/hold-apply
+    NX300M_MOD_ROOT=/perf/mod NX_STATE_DIR=/tmp/hud-confirm-$expected /rescue/busybox timeout 20 \
+        /perf/mod/bin/nxui.arm --live --lut --root /perf/mod --recipes /perf/mod/looks.txt \
+        --engine /perf/engine.sh --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf \
+        --font-metadata /perf/mod/fonts/mfw-font.charset > /perf/confirm-$expected.log 2>&1 &
+    panel=$!
+    n=0
+    until grep -q '^FIRST_FRAME ' /perf/confirm-$expected.log; do
+        n=$((n+1)); [ "$n" -lt 100 ] || { cat /perf/confirm-$expected.log; exit 1; }
+        /rescue/busybox usleep 100000
+    done
+    step_card
+    /perf/close.arm key Return
+    n=0
+    until [ -e /perf/apply-started ]; do
+        n=$((n+1)); [ "$n" -lt 60 ] || { cat /perf/confirm-$expected.log; exit 1; }
+        /rescue/busybox usleep 100000
+    done
+    if /perf/close.arm mapped; then echo 'Confirm still covers liveview'; exit 1; fi
+    rm -f /perf/hold-apply
+    n=0
+    until grep -q "^BACKEND kind=1 ok=$expected " /perf/confirm-$expected.log; do
+        n=$((n+1)); [ "$n" -lt 60 ] || { cat /perf/confirm-$expected.log; exit 1; }
+        /rescue/busybox usleep 100000
+    done
+    if [ "$expected" = 0 ]; then
+        /rescue/busybox usleep 400000
+        /perf/close.arm mapped || { echo 'Failed confirm did not restore panel'; exit 1; }
+        : > /tmp/nxui-close
+    fi
+    wait "$panel"
+    echo "HUD_CONFIRM_$expected=PASS"
+}
 
 rm -f /perf/mod/.state/lut-hud-layout
 run_variant classic off noop
@@ -190,6 +277,9 @@ run_variant tune off tune
 run_variant hot on hot
 run_variant stock_back on stock_back
 run_variant shutter_restore on shutter_restore
+rm -f /var/run/nx300m-preview-backend
+run_confirm 1
+run_confirm 0
 rm -f /perf/mod/.state/lut-hud-layout /var/run/nx300m-preview-backend
 printf 'HUD_PROBE_DONE\n'
 '''
@@ -200,13 +290,41 @@ VARIANTS = ('classic', 'hud', 'keys', 'drawer', 'tune', 'hot', 'stock_back', 'sh
 def collect(out, name):
     # A full-frame PPM is ~1 MB and serial base64 is slow; the shared helper's
     # 120 s budget is too short for the screenshots.
-    timeout = 600 if name.endswith('.ppm.gz') else 180
+    timeout = 900 if name.endswith(('.ppm.gz', '.pam.gz')) else 180
     command = 'printf "DATA_START\\n"; /rescue/busybox base64 /perf/' + name + '; printf "DATA_END\\n"'
     result = vm.call('exec', command, timeout=timeout)
     match = re.search(r'\r?\nDATA_START\r?\n([A-Za-z0-9+/=\r\n]*)DATA_END', result['output'])
     if not match:
         raise RuntimeError('Cannot collect ' + name)
     (out / name).write_bytes(base64.b64decode(match[1]))
+
+
+def load_frame(path):
+    """Return a PIL-readable path for either a PPM or a Netpbm PAM (P7).
+
+    Pillow has no PAM reader and the HUD frame needs its alpha channel, so the
+    P7 header is parsed here and the RGB payload is handed to Pillow through a
+    temporary PPM. The composite reads the original .pam for alpha.
+    """
+    raw = path.read_bytes()
+    if not raw.startswith(b'P7' + bytes((10,))):
+        return path
+    marker = b'ENDHDR' + bytes((10,))
+    end = raw.index(marker) + len(marker)
+    header = raw[:end].decode('ascii')
+    fields = dict(line.split(' ', 1) for line in header.splitlines()[1:]
+                  if ' ' in line)
+    width, height = int(fields['WIDTH']), int(fields['HEIGHT'])
+    depth = int(fields['DEPTH'])
+    body = raw[end:]
+    rgb = bytearray(width * height * 3)
+    for i in range(width * height):
+        rgb[i * 3:i * 3 + 3] = body[i * depth:i * depth + 3]
+    from PIL import Image as _Image
+    image = _Image.frombytes('RGB', (width, height), bytes(rgb))
+    target = path.with_suffix('.ppm')
+    image.save(target)
+    return target
 
 
 def main():
@@ -251,7 +369,7 @@ def main():
     vm.prepare()
     nxui = ROOT / 'outputs/metol/nxui.arm'
     report = dict(passed=False,
-                  scope='Native ARM nxui + ARM Xvfb: classic 480, HUD 108, drawer 168 window geometry; real key/tap input; preview-off zero-submit, RAM-only hot preview, stock-card return and shutter undo',
+                  scope='Native ARM nxui + ARM Xvfb: classic 480, HUD 224, tune 344 geometry with 3 wide cards; real key/tap input; preview-off zero-submit, RAM-only hot preview, stock-card return and shutter undo',
                   candidate_sha256=hashlib.sha256(nxui.read_bytes()).hexdigest(),
                   captures={})
     started = False
@@ -270,23 +388,31 @@ def main():
         arm_vm.write_json(out / 'execution.json', execution)
         if execution['exit_code']:
             raise RuntimeError('HUD probe failed: ' + execution['output'])
+        report['confirm_hidden_until_back_end_result'] = all(
+            f'HUD_CONFIRM_{expected}=PASS' in execution['output'] for expected in (0, 1))
+        if not report['confirm_hidden_until_back_end_result']:
+            raise RuntimeError('Confirm success/failure checks did not run')
         # Full-frame PPMs are ~0.5-1.1 MB and the serial channel is the slow
         # part of this probe. Keep one capture per layout that the task asks
         # about (classic / HUD strip / open drawer) instead of all twelve.
         images = {('classic', ''), ('hud', ''), ('hud', '-after'), ('drawer', '-after')}
         for label in VARIANTS:
-            for name in (f'{label}.log', f'{label}.geometry',
+            for name in (f'{label}.log', f'{label}-ui.log', f'{label}.geometry',
                          f'{label}-after.geometry', f'{label}-actions.txt'):
                 collect(out, name)
             for suffix in ('', '-after'):
                 if (label, suffix) not in images:
                     continue
-                collect(out, f'{label}{suffix}.ppm.gz')
-                path = out / f'{label}{suffix}.ppm.gz'
-                path.write_bytes(gzip.decompress(path.read_bytes()))
+                # `hud`/`drawer` keep ARGB32 in the settled frame; the rest stay PPM.
+                ext = '.pam' if (suffix == '-after' and label in ('hud', 'drawer')) else '.ppm'
+                collect(out, f'{label}{suffix}{ext}.gz')
+                path = out / f'{label}{suffix}{ext}.gz'
+                (out / f'{label}{suffix}{ext}').write_bytes(gzip.decompress(path.read_bytes()))
+                path.unlink()
             before = (out / f'{label}.geometry').read_text().split()
             after = (out / f'{label}-after.geometry').read_text().split()
             log = (out / f'{label}.log').read_text(errors='replace')
+            ui_log = re.sub(r'^\d+ \d+ ', '', (out / f'{label}-ui.log').read_text(errors='replace'), flags=re.M)
             frame = re.search(r'^FIRST_FRAME process_ms=(\d+)', log, re.M)
             report['captures'][label] = dict(
                 width=int(before[0]), height=int(before[1]),
@@ -295,9 +421,9 @@ def main():
                 first_frame_ms=int(frame.group(1)) if frame else None,
                 key_events=len(re.findall(r'^PANEL_KEY ', log, re.M)),
                 confirm_events=len(re.findall(r'^LUT_CHOICE event=confirm', log, re.M)),
-                hot_preview=len(re.findall(r'^LUT_HUD_PREVIEW_HOT ok', log, re.M)),
-                hot_off=len(re.findall(r'^LUT_HUD_PREVIEW_HOT_OFF', log, re.M)),
-                drawer_open=bool(re.search(r'^LUT_HUD drawer=1 height=168$', log, re.M)),
+                hot_preview=len(re.findall(r'^LUT_HUD_PREVIEW_HOT ok', ui_log, re.M)),
+                hot_off=len(re.findall(r'^LUT_HUD_PREVIEW_HOT_OFF ok', ui_log, re.M)),
+                drawer_open=bool(re.search(r'^LUT_HUD drawer=1 height=344$', log, re.M)),
                 shutter_restore=len(re.findall(r'^LUT_HUD shutter_restore started', log, re.M)),
                 engine_calls=len((out / f'{label}-actions.txt').read_text().splitlines()),
                 tune_dirs=f'TUNE-DIR {label}' in execution['output'],
@@ -315,32 +441,43 @@ def main():
             capture = report['captures'][label]
             if capture['height'] != 800 or capture['x']:
                 raise RuntimeError(f'{label} strip is not a full-width bottom window')
-        if hud['width'] != 108:
-            raise RuntimeError('HUD strip is not 108 px')
+        if hud['width'] != 224:
+            raise RuntimeError('HUD strip is not 224 px')
         for label in ('drawer', 'tune'):
-            if report['captures'][label]['after_height'] != 168:
-                raise RuntimeError(f'{label} drawer did not expand to 168 px')
+            if report['captures'][label]['after_height'] != 344:
+                raise RuntimeError(f'{label} tune window did not expand to 344 px')
         if report['captures']['hot']['hot_preview'] == 0:
             raise RuntimeError('preview ON did not take the RAM-only hot path')
+        report['input_while_prefetch_paused'] = 'HUD_PREFETCH_PAUSED_INPUT=PASS' in execution['output']
+        if not report['input_while_prefetch_paused']:
+            raise RuntimeError('prefetch pause did not exercise the hot input path')
         # Bug 1: stepping back to card 0 must publish the stock passthrough.
-        # The strip counts five cards including the stock one, so two lefts from
-        # slot 2 land on slot 0 rather than wrapping into the last look.
-        stock_log = (out / 'stock_back.log').read_text(errors='replace')
-        if not re.search(r'^LUT_CHOICE event=select index=0 ', stock_log, re.M):
+        # The strip shows three cards per page out of the full list, so two
+        # lefts from slot 2 land on slot 0 rather than wrapping into the last
+        # look.
+        stock_log = (out / 'stock_back-ui.log').read_text(errors='replace')
+        if not re.search(r'^\d+ \d+ LUT_CHOICE event=select index=0 ', stock_log, re.M):
             raise RuntimeError('stock_back never returned to the stock card')
         if report['captures']['stock_back']['hot_off'] == 0:
             raise RuntimeError('stock card did not publish the off passthrough')
         # Bug 3: a shutter exit must spawn the undo.
         if report['captures']['shutter_restore']['shutter_restore'] == 0:
             raise RuntimeError('shutter exit did not schedule the preview undo')
+        restore_log = (out / 'shutter_restore-ui.log').read_text(errors='replace')
+        if 'LUT_HUD_PREVIEW_RESTORE ok=1' not in restore_log:
+            raise RuntimeError('shutter exit did not complete the preview undo')
         # A strip capture that caught the first partial upload would have no
         # glyphs in the action row even though the geometry is correct. Check
         # the settled frame: the pre-tap snapshot still shows the first draw,
         # which Nuklear emits as a damaged sliver before the full strip exists.
+        # The footer band (y 176..224) carries the four action labels and the
+        # tune frame's slider band (y 50..286) carries eight label glyphs.
         from PIL import Image
-        for source, bands in (('hud-after.ppm.gz', ((0, 0, 800, 30), (0, 30, 800, 74))),
-                              ('drawer-after.ppm.gz', ((0, 0, 800, 30), (0, 60, 800, 90)))):
-            with Image.open(out / source) as raw:
+        for source, bands in (('hud-after.pam', ((0, 0, 800, 36), (0, 52, 800, 166),
+                                                    (0, 176, 800, 224))),
+                              ('drawer-after.pam', ((0, 0, 800, 44), (0, 50, 800, 286),
+                                                       (0, 292, 800, 344)))):
+            with Image.open(load_frame(out / source)) as raw:
                 image = raw.rotate(90, expand=True).convert('RGB')
             for box in bands:
                 bright = sum(1 for pixel in image.crop(box).get_flattened_data()

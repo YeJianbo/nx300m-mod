@@ -24,4 +24,24 @@ struct nx_lut_ram_config {
  * stride; recovery is header-driven, so older resident images stay
  * recoverable. */
 #define NX_LUT_RAM_CONTEXT_STRIDE_DUAL_V4 9120U
+
+/* Optional tmpfs mirror of the currently staged card LUTs written by control
+ * operations (boot/apply/restore-selection/blend). The capture callback still
+ * checks the live card file's stat64 identity, 2190-word bounds and FNV-1a
+ * checksum before accepting these bytes, falling back to direct card read on
+ * any mismatch. */
+#define NX_LUT_RAM_STAGE_PATH "/var/run/nx300m-lut-ram-table.bin"
+#define NX_LUT_RAM_STAGE_MAGIC 0x4d52544cU
+#define NX_LUT_RAM_STAGE_ABI 1U
+struct nx_lut_ram_stage_entry {
+    unsigned present, mode, mtime, mtime_ns, ctime, ctime_ns, checksum, pad;
+    unsigned long long device, inode, size;
+    char path[272];
+    unsigned short words[2190];
+    unsigned pad_tail;
+};
+struct nx_lut_ram_stage {
+    unsigned magic, abi, reserved0, reserved1;
+    struct nx_lut_ram_stage_entry entries[2];
+};
 #endif

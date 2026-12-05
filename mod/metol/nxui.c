@@ -15,6 +15,7 @@
 #include "nxui_ximage.h"
 #include <X11/keysym.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -24,7 +25,9 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <linux/ioprio.h>
 #include "nxui_model.h"
 #include "panel_input.h"
 #include "nxui_services.h"
@@ -90,6 +93,7 @@ static int mfw_fw_slot(const char *action) {
 static int lut_strength = 100;
 static int lut_draft;
 static int lut_leave_dialog,lut_leave_target,lut_leave_option,lut_submit_failed,lut_saved_config;
+static int lut_confirm_durable;
 static int lut_exit_after_save;
 /* Leave intent scheduled behind a queued/in-flight request: after the current
  * task completes, all remaining drafts flush and only full success honors
@@ -123,7 +127,7 @@ static int lut_hud_restore_pending;
  * needs the current table path and strength; the engine keeps the strict
  * copy. Missing, truncated and malformed files all read as "no selection",
  * which the caller treats as a stock start. */
-static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
+static int lut_hud_read_runtime_ex(char *path,size_t size,int *strength,unsigned *generation) {
     FILE *in=fopen("/var/run/nx300m-lut-selection","r");
     if(!in)return 0;
     char body[512];size_t bytes=fread(body,1,sizeof body-1,in);
@@ -141,7 +145,11 @@ static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
         if(*p)*p++=0;
     }
     if(count<2)return 0;
-    for(const char *d=fields[0];*d;d++)if(*d<'0'||*d>'9')return 0;
+    unsigned long parsed_generation=0;
+    for(const char *d=fields[0];*d;d++){
+        if(*d<'0'||*d>'9'||parsed_generation>429496729UL)return 0;
+        parsed_generation=parsed_generation*10+(*d-'0');
+    }
     size_t length=strlen(fields[1]);
     if(length<2||length>=size)return 0;
     memcpy(path,fields[1],length+1);
@@ -155,7 +163,11 @@ static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
         if(parsed>100)return 0;
     }
     *strength=parsed;
+    if(generation)*generation=(unsigned)parsed_generation;
     return 1;
+}
+static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
+    return lut_hud_read_runtime_ex(path,size,strength,NULL);
 }
 static long long lut_hud_preview_last;
 static char lut_hud_restore_path[512];
@@ -164,6 +176,13 @@ static void lut_hud_schedule_preview(void);
 static void lut_hud_preview_tick(void);
 static int lut_hud_start_preview(void);
 static int lut_hud_start_restore(void);
+static void lut_hud_request_menu_restore(void);
+/* 16-slot group-local source-table prefetch, implemented in nxui_lut_panel.h
+ * after the HUD helpers it needs. */
+static void lut_prefetch_schedule(void);
+static void lut_prefetch_cancel(void);
+static void lut_prefetch_tick(long long now);
+static void lut_prefetch_summary(void);
 static int lut_tab_start=-1;
 static long long lut_reference_pressed_at;
 static void resize_panel(void);
@@ -193,6 +212,7 @@ static int lut_category_count[NX_LUT_CATEGORY_COUNT];
 struct nx_lut_look_draft { char key[64]; struct nx_lut_tune tune; int strength,durability_pending; };
 static struct nx_lut_look_draft lut_look_drafts[NX_LUT_DRAFT_MAX];
 static int lut_look_draft_count;
+static pid_t child;
 static struct nx_lut_tune lut_base_tune;  /* persisted baseline of the selected look */
 static int lut_base_strength;
 /* Confirmed LUT requests are immutable snapshots: pending = confirmed and
@@ -230,6 +250,39 @@ static int lut_has_changes(void) {
 static int lut_matches_applied(void) {
     return selected==lut_origin_selected&&(!selected||
         (lut_strength==lut_origin_strength&&!memcmp(&lut_tune,&lut_origin_tune,sizeof lut_tune)));
+}
+static int lut_runtime_matches_recipe(const char *path,const char *key) {
+    const char *looks=strstr(path,"/looks/");
+    if(!looks||!key||!*key)return 0;
+    looks+=sizeof "/looks/"-1;
+    size_t length=strlen(key);
+    return !strncmp(looks,key,length)&&looks[length]=='/';
+}
+/* A repeated OK/Fn with no edits used to stage the same selection, rewrite the
+ * same tune and choice slots, and sync the directory again. When the runtime
+ * selection, the card choice and this session's applied state all describe the
+ * same generation, that transaction has no observable effect. Keep the full
+ * path for any draft, failed/unconfirmed save, running child, changed card or
+ * changed runtime; only the confirmed-equivalent case becomes a no-op. */
+static int lut_confirm_dedupe(int target) {
+    const char *off=getenv("NX_LUT_CONFIRM_DEDUPE");
+    if(off&&off[0]=='0'&&!off[1])return 0;
+    if(!lut_mode||!lut_hud||target<0||target>2)return 0;
+    if(child||queue.commit_requested||queue.close_requested||lut_leave_dialog)return 0;
+    if(target&&lut_look_draft_count)return 0;
+    if(!lut_confirm_durable||lut_submit_failed||lut_has_changes()||selected<=0)return 0;
+    if(lut_preview_shown!=NX_PREVIEW_ON||!lut_matches_applied())return 0;
+    if(!strcmp(recipes[selected].key,"__off"))return 0;
+    struct nx_lut_choice saved;memset(&saved,0,sizeof saved);
+    if(!nx_lut_choice_read_root(root,&saved)||!saved.valid||saved.off)return 0;
+    char runtime[512];int strength=100;unsigned generation=0;
+    if(!lut_hud_read_runtime_ex(runtime,sizeof runtime,&strength,&generation))return 0;
+    if(saved.generation!=generation||saved.strength!=(unsigned)strength)return 0;
+    if(strength!=lut_strength||strcmp(saved.table,runtime))return 0;
+    if(!lut_runtime_matches_recipe(runtime,recipes[selected].key))return 0;
+    fprintf(stderr,"LUT_CONFIRM noop=1 reason=persisted-equivalent key=%s strength=%d target=%d\n",
+        recipes[selected].key,lut_strength,target);
+    return 1;
 }
 static void close_choice(void) {
     if (lut_mode && lut_has_changes() && !queue.close_requested) lut_request_leave(1);
@@ -349,7 +402,6 @@ static int touch_x, touch_active;
 static long long close_flag_check;
 static struct nx_panel_input panel_input = {.ev_fd = -1};
 static int busy_kind, child_fd = -1, output_len, child_timed_out, child_slow;
-static pid_t child;
 static pid_t mfw_retired_child;
 static int mfw_child_readonly, mfw_child_preview, mfw_child_wireless;
 static long long mfw_cancel_started;
@@ -395,6 +447,7 @@ static void request_s1_close(void) {
      * The discard scope is explicit: every per-look draft, not just the
      * displayed one. */
     panel_yielded = 1;
+    lut_prefetch_cancel();
     lut_leave_dialog=lut_draft=0;lut_look_draft_count=0;
     queue.close_requested=1;
     nx_panel_input_hide(&panel_input);
@@ -404,6 +457,63 @@ static long long now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* High-frequency browsing state (selection steps, group focus, successful hot
+ * previews) belongs to a bounded tmpfs log. fn-panel.sh redirects this
+ * process's stderr to logs/fn-key.log, so an unconditional line per wheel step
+ * is an SD write. Failures and explicit commits stay on stderr. Setting
+ * NX_LUT_UI_LOG=0 keeps the old stderr behavior for a same-binary A/B. */
+#define NX_LUT_UI_LOG_PATH "/var/run/nx300m-lut-ui.log"
+#define NX_LUT_UI_LOG_MAX 32768
+static int nx_ui_log_fd=-2;
+static unsigned long nx_ui_log_bytes,nx_ui_log_lines;
+static int nx_ui_log_open(void) {
+    if(nx_ui_log_fd!=-2)return nx_ui_log_fd>=0;
+    const char *configured=getenv("NX_LUT_UI_LOG");
+    if(configured&&configured[0]=='0'&&!configured[1]){nx_ui_log_fd=-1;return 0;}
+    const char *path=configured&&*configured?configured:NX_LUT_UI_LOG_PATH;
+    nx_ui_log_fd=open(path,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(nx_ui_log_fd<0){nx_ui_log_fd=-1;return 0;}
+    struct stat64 st;
+    if(__fxstat64(3,nx_ui_log_fd,&st)||!S_ISREG(st.st_mode)||st.st_size>NX_LUT_UI_LOG_MAX){
+        if(ftruncate(nx_ui_log_fd,0)){close(nx_ui_log_fd);nx_ui_log_fd=-1;return 0;}
+        nx_ui_log_bytes=0;
+    }else nx_ui_log_bytes=(unsigned long)st.st_size;
+    return 1;
+}
+static void nx_ui_log(const char *fmt,...) {
+    if(!nx_ui_log_open()){
+        const char *configured=getenv("NX_LUT_UI_LOG");
+        if(!configured||strcmp(configured,"0"))return;
+        va_list ap;va_start(ap,fmt);
+        vfprintf(stderr,fmt,ap);fputc('\n',stderr);
+        va_end(ap);return;
+    }
+    char line[640];
+    int prefix=snprintf(line,sizeof line,"%lld %ld ",now_ms(),(long)getpid());
+    if(prefix<0||prefix>=(int)sizeof line)return;
+    va_list ap;va_start(ap,fmt);
+    int body=vsnprintf(line+prefix,sizeof line-(size_t)prefix,fmt,ap);
+    va_end(ap);
+    if(body<0)return;
+    size_t length=(size_t)prefix+(size_t)body;
+    if(length>sizeof line-2)length=sizeof line-2;
+    line[length++]='\n';
+    if(nx_ui_log_bytes+length>NX_LUT_UI_LOG_MAX){
+        if(ftruncate(nx_ui_log_fd,0)){close(nx_ui_log_fd);nx_ui_log_fd=-1;return;}
+        nx_ui_log_bytes=0;
+        static const char rotated[]="# LUT UI RAM log rotated\n";
+        ssize_t n=write(nx_ui_log_fd,rotated,sizeof rotated-1);
+        if(n>0)nx_ui_log_bytes+=(unsigned long)n;
+    }
+    ssize_t written=write(nx_ui_log_fd,line,length);
+    if(written>0){nx_ui_log_bytes+=(unsigned long)written;nx_ui_log_lines++;}
+    else {close(nx_ui_log_fd);nx_ui_log_fd=-1;}
+}
+static void nx_ui_log_summary(void) {
+    if(nx_ui_log_fd<0)return;
+    fprintf(stderr,"LUT_UI_LOG highfreq=ram bytes=%lu lines=%lu\n",nx_ui_log_bytes,nx_ui_log_lines);
+    close(nx_ui_log_fd);nx_ui_log_fd=-2;
 }
 static void panel_stage(const char *stage) {
     fprintf(stderr, "PANEL_STAGE pid=%ld name=%s at_ms=%lld\n", (long)getpid(), stage, now_ms());
@@ -417,6 +527,7 @@ static int lut_refresh_preview(void) {
     lut_preview_reads++;
     if(changed)fprintf(stderr,"LUT_PREVIEW_STATE state=%d label=%s\n",observed,nx_preview_label(observed));
     lut_preview_shown=observed;lut_preview_due=tick+500;
+    if(changed&&observed==NX_PREVIEW_ON)lut_prefetch_schedule();
     if(live&&(observed==NX_PREVIEW_WAIT||observed==NX_PREVIEW_BUSY)) {
         if(!lut_preview_until)lut_preview_until=tick+60000;
     } else lut_preview_until=0;
@@ -840,6 +951,7 @@ static void preview_status(void) {
     else if (child && busy_kind == 1 && busy_recipe >= 0)
         snprintf(status, sizeof status, "%s：%s", backend_phase == 2 ? "正在确认预览" : "正在应用", recipes[busy_recipe].label);
     else snprintf(status, sizeof status, "%s：%s", live ? "准备预览" : "演示选择", recipes[selected].label);
+    if(lut_hud&&lut_preview_shown==NX_PREVIEW_ON)lut_prefetch_schedule();
     dirty = 1;
 }
 static int checked(const char *name) {
@@ -1040,17 +1152,8 @@ static int load_lut_choices(const char *path) {
     lut_tab_start=-1;
     lut_draft=lut_current_dirty();
     lut_leave_dialog=lut_submit_failed=0;lut_list_open=1;lut_saved_config=saved;
+    lut_confirm_durable=0;
     lut_list_cursor=0;for(int i=1;i<selected;i++)if(lut_in_group(i))lut_list_cursor++;
-    if(!saved){char runtime_path[256];unsigned rg,rs;
-        FILE *rf=fopen("/var/run/nx300m-lut-selection","r");
-        struct nx_lut_choice applied_choice;
-        int ram_ok=rf&&fscanf(rf,"%u %255s %u",&rg,runtime_path,&rs)==3;
-        if(rf)fclose(rf);
-        lut_saved_config=ram_ok&&nx_lut_choice_read_root(root,&applied_choice)&&
-            applied_choice.valid&&!applied_choice.off&&
-            rg==applied_choice.generation&&rs==applied_choice.strength&&
-            !strcmp(runtime_path,applied_choice.table);
-    }
     lut_reference_dirty=1;
     const char *notice = getenv("NXUI_LUT_NOTICE");
     if (notice && *notice) snprintf(status, sizeof status, "%s", notice);
@@ -1085,6 +1188,7 @@ static void open_mfw_lut(void) {
     lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
     mfw_lut_quick = mfw_quick; mfw_services = mfw_quick = menu = 0;
     touch_active = 0; nx_apply_hud_surface_style(); resize_panel();
+    lut_prefetch_schedule();
 }
 static void return_mfw_menu(void) {
     if (!mfw_menu_root || child || queue.close_requested) return;
@@ -1110,7 +1214,7 @@ static void choose(int index) {
         if (queue.commit_requested || (child && busy_kind != 6 && busy_kind != 7)) return;
         int next=(index+count)%count;
         if(next!=selected&&!lut_select_look(next))return;
-        fprintf(stderr, "LUT_CHOICE event=select index=%d key=%s running=%d\n",
+        nx_ui_log("LUT_CHOICE event=select index=%d key=%s running=%d",
                           selected, recipes[selected].key, queue.running);
         /* Browsing is local: drafts move with their own look and nothing is
          * committed here. */
@@ -1127,6 +1231,26 @@ static void choose(int index) {
 }
 static void confirm_lut(int target) {
     if (count <= 0 || queue.close_requested) return;
+    /* An explicit commit or save owns the card and the preview now. */
+    lut_prefetch_cancel();
+    if(lut_confirm_dedupe(target)){
+        lut_request_pending_valid=0;
+        lut_exit_after_save=0;lut_leave_flush_after=0;
+        lut_draft=0;lut_submit_failed=0;lut_saved_config=1;
+        queue.applied=selected;queue.desired=-1;queue.commit_requested=0;
+        if(target==1){
+            /* Let the normal close path hide the panel and undo the hot
+             * preview (kind 7) before exiting. */
+            queue.close_requested=1;
+        }else if(target==2){
+            lut_hud_request_menu_restore();
+            mfw_return_requested=dirty=1;
+        }else{
+            message("已保存");dirty=1;
+        }
+        return;
+    }
+    lut_confirm_durable=0;
     if(!lut_draft_stash())return;
     /* H1: every exit-intent confirmation (OK/top save, close-LUT, return to
      * menu) first persists ALL unsaved drafts; only the displayed request is
@@ -1338,7 +1462,8 @@ static void lut_hud_schedule_preview(void) {
         if(lut_hud_read_runtime(path,sizeof path,&strength)){
             /* accept only a plausible d4lut path from our own data root */
             size_t length=strlen(path);
-            if(length>11&&!strcmp(path+length-11,"/table.d4lut")){
+            size_t suffix_len=sizeof "/table.d4lut"-1;
+            if(length>suffix_len&&!strcmp(path+length-suffix_len,"/table.d4lut")){
                 snprintf(lut_hud_restore_path,sizeof lut_hud_restore_path,"%s",path);
                 lut_hud_restore_strength=(int)strength;
                 lut_hud_restore_off=0;
@@ -1430,6 +1555,22 @@ static int lut_hud_start_restore(void) {
     lut_hud_preview_used=0;
     return lut_hud_spawn(7,(char *const[]){
         (char *)"preview-hot-restore",lut_hud_restore_path,strength,NULL});
+}
+/* Ensure any RAM-only hot preview is restored before returning to the MFW menu.
+ * Mirrors the shutter-close defer logic when a kind-6 hot update still owns
+ * the mailbox, so the viewfinder never keeps an unsaved preview. */
+static void lut_hud_request_menu_restore(void) {
+    if(!lut_mode||!lut_hud||!lut_hud_preview_used)return;
+    if(child&&busy_kind==6){
+        lut_hud_restore_pending=1;
+        fprintf(stderr,"LUT_HUD menu_restore deferred busy=6\n");
+    }else if(!child){
+        if(lut_hud_start_restore()){
+            lut_hud_restore_pending=1;
+            fprintf(stderr,"LUT_HUD menu_restore started\n");
+        }else
+            fprintf(stderr,"LUT_HUD menu_restore skipped engine=unavailable\n");
+    }
 }
 static int mfw_action_allowed(const char *action) {
     const char *allowed[] = {"status", "network-info", "lut", "menu", "gallery", "disable-autostart", "enable-autostart", "close",
@@ -1671,6 +1812,8 @@ static void poll_child(void) {
      if (((busy_kind == 1 && lut_mode) || (busy_kind == 5 && mfw_child_preview)) && out > 160)
          fprintf(stderr, "BACKEND kind=%d ok=%d elapsed_ms=%lld output_streamed=%zu\n",
                  busy_kind, success, now_ms()-child_started, out);
+     else if(success&&(busy_kind==6||busy_kind==7))
+         nx_ui_log("BACKEND kind=%d ok=1 elapsed_ms=%lld",busy_kind,now_ms()-child_started);
      else
          fprintf(stderr, "BACKEND kind=%d ok=%d elapsed_ms=%lld output=%s\n",
                  busy_kind, success, now_ms()-child_started, log_output);}
@@ -1809,8 +1952,35 @@ static void poll_child(void) {
          * passthrough, so its result is logged under its own name. */
         int hot_off=busy_recipe<=0;
         const char *tag=hot_off?"LUT_HUD_PREVIEW_HOT_OFF":"LUT_HUD_PREVIEW_HOT";
-        fprintf(stderr,"%s %s elapsed_ms=%lld\n",tag,success?"ok":"failed",now_ms()-child_started);
-        lut_hud_preview_last=now_ms();
+        /* Successful hot updates are browsing state, not commit evidence:
+         * keep them in the bounded RAM log. A repeated identical failure
+         * keeps the first full stderr record and only reports changes (new
+         * recipe, recovery, or a power-of-two repeat count). */
+        static int hot_fail_recipe=-2;
+        static unsigned hot_fail_count;
+        static long long hot_fail_at;
+        long long hot_now=now_ms();
+        if(success){
+            nx_ui_log("%s ok elapsed_ms=%lld",tag,hot_now-child_started);
+            if(hot_fail_count){
+                fprintf(stderr,"%s recovered repeats=%u\n",tag,hot_fail_count);
+                hot_fail_count=0;hot_fail_recipe=-2;
+            }
+        }else if(hot_fail_recipe!=busy_recipe||hot_now-hot_fail_at>5000){
+            hot_fail_recipe=busy_recipe;hot_fail_count=1;hot_fail_at=hot_now;
+            char detail[192];size_t used=0;
+            for(const char *p=output;*p&&used<sizeof detail-1;p++)
+                detail[used++]=(*p=='\n'||*p=='\r')?' ':*p;
+            detail[used]=0;
+            fprintf(stderr,"%s failed elapsed_ms=%lld recipe=%d detail=%.160s\n",
+                tag,hot_now-child_started,busy_recipe,detail);
+        }else{
+            hot_fail_count++;hot_fail_at=hot_now;
+            if(!(hot_fail_count&(hot_fail_count-1)))
+                nx_ui_log("%s failed repeat=%u recipe=%d elapsed_ms=%lld",
+                    tag,hot_fail_count,busy_recipe,hot_now-child_started);
+        }
+        lut_hud_preview_last=hot_now;
         if(lut_hud_restore_pending) {
             /* The shutter asked for the undo while this hot update still owned
              * the mailbox. Now that it is reaped, publish it and let the loop
@@ -1823,7 +1993,8 @@ static void poll_child(void) {
         } else if(lut_hud_preview_again){lut_hud_preview_again=0;lut_hud_schedule_preview();}
         dirty=1;
     } else if (busy_kind == 7) {
-        fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE ok=%d\n",success);
+        if(success)nx_ui_log("LUT_HUD_PREVIEW_RESTORE ok=1");
+        else fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE ok=0\n");
         lut_hud_restore_pending=0;
         dirty=1;
     } else if (busy_kind == 1) {
@@ -1867,6 +2038,7 @@ static void poll_child(void) {
             lut_hud_preview_used=0;
             lut_origin_selected=request_index;lut_origin_strength=lut_request_inflight.strength;
             lut_origin_tune=lut_request_inflight.tune;
+            lut_confirm_durable=1;
             lut_draft=lut_current_dirty();lut_submit_failed=0;lut_saved_config=1;dirty=1;
             /* A MENU leave scheduled during this task flushes the remaining
              * drafts first; only full success honors the exit target. */
@@ -2141,7 +2313,7 @@ static void draw(void) {
                          NK_TEXT_LEFT, accent);
         nk_layout_row_push(ctx, 104);
         if (nk_button_label(ctx, mfw_menu_root ? "返回" : menu ? "胶片" : "设置")) {
-            if (mfw_menu_root) { mfw_return_requested = dirty = 1; }
+            if (mfw_menu_root) { lut_hud_request_menu_restore(); mfw_return_requested = dirty = 1; }
             else if (menu) { menu = 0; resize_panel(); }
             else { char p[64]; snprintf(p, sizeof p, "gui_ini.NX300M"); load_menu(p); }
         }
@@ -2745,11 +2917,12 @@ int main(int argc, char **argv) {
           }
         }
         if(lut_mode&&lut_reference_press&&!lut_reference_original&&now_ms()-lut_reference_pressed_at>=300){lut_reference_original=1;lut_reference_dirty=dirty=1;}
-        if (mfw_return_requested) { mfw_return_requested = 0; return_mfw_menu(); }
+        if (mfw_return_requested && !child && !lut_hud_restore_pending) { mfw_return_requested = 0; return_mfw_menu(); }
         if (mfw_open_lut && !queue.close_requested) open_mfw_lut();
         panel_check_visibility();
         poll_child();
         lut_hud_preview_tick();
+        lut_prefetch_tick(tick);
         refresh_services(0);
         service_power_update(tick);
         /* Animate only an active control transaction, never the idle panel.
@@ -2926,6 +3099,10 @@ int main(int argc, char **argv) {
              * the loop to run lut_hud_preview_tick(). */
             if (lut_mode && lut_hud_preview_due > tick && lut_hud_preview_due - tick < delay)
                 { delay = lut_hud_preview_due - tick; delay_reason = "hud_preview_due"; }
+            /* The 16-slot prefetch cadence is also a real timer: a wheel burst
+             * may end with no further X event. */
+            if (lut_mode && lut_hud && lut_prefetch_due > tick && lut_prefetch_due - tick < delay)
+                { delay = lut_prefetch_due - tick; delay_reason = "lut_prefetch_due"; }
         }
         if (delay < 0) delay = 0;
         if (!delay) {
@@ -2973,6 +3150,8 @@ int main(int argc, char **argv) {
     alarm(0);
     nx_panel_input_close_evdev(&panel_input);
     alarm(5);
+    lut_prefetch_summary();
+    nx_ui_log_summary();
     XDestroyWindow(display, window); XSync(display, False);
     lut_save_navigation();
     if (mfw_stock_key) {

@@ -6,6 +6,7 @@ screenshot cannot show: the strict layout preference fallback, the panel height
 per drawer state, the text-only card strip, the key map, the "preview off means
 zero submits" rule, and the three behaviour bugs fixed in v2.
 """
+
 from pathlib import Path
 import unittest
 
@@ -50,8 +51,8 @@ class LayoutPreference(unittest.TestCase):
     def test_settings_row_and_action(self):
         pages = text(PAGES)
         self.assertIn('LUT 界面布局', pages)
-        self.assertIn('悬浮横向卡片（实验）', pages)
-        self.assertIn('经典全屏', pages)
+        self.assertIn('feature_popup_add("悬浮","lut-hud-layout-1")', pages)
+        self.assertIn('feature_popup_add("全屏","lut-hud-layout-0")', pages)
         self.assertIn('if(!strcmp(action,"lut-hud-layout"))', pages)
         self.assertIn('截图模式不保存设置', pages)
         self.assertIn('保存失败 · 请重试', pages)
@@ -59,24 +60,25 @@ class LayoutPreference(unittest.TestCase):
 
 
 class PanelGeometry(unittest.TestCase):
-    def test_heights_are_108_and_168(self):
+    def test_heights_are_224_and_344(self):
         resize = block(text(NXUI), 'static void resize_panel(void) {')
-        self.assertIn('lut_hud ? (lut_hud_drawer ? 168 : 108) : 480', resize)
+        self.assertIn('lut_hud ? ((lut_hud_drawer || lut_hud_group_menu) ? 344 : 224) : 480', resize)
         self.assertIn('mfw_quick ? (DisplayWidth(display,screen)-height)/2 : 0', resize)
         self.assertIn('?480', resize)
 
     def test_initial_height_matches_the_sampled_layout(self):
         body = text(NXUI)
         self.assertIn('lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;', body)
-        self.assertIn('(lut_mode ? (lut_hud ? 108 : 480) : 216)', body)
+        self.assertIn('(lut_mode ? (lut_hud ? 224 : 480) : 216)', body)
 
-    def test_drawer_opens_above_the_unchanged_strip(self):
+    def test_tune_state_grows_upward_from_the_strip_height(self):
         panel = text(PANEL)
-        self.assertIn('float top=lut_hud_drawer?60.0f:0.0f;', panel)
-        self.assertIn('float cx=edge+slot*(NX_HUD_CARD_W+card_gap),cy=top+30;', panel)
-        self.assertIn('(float)width,60)),0,nk_rgb(30,33,39)', panel)
-        # The drawer fields share the padded [8,792] band, not [0,800].
-        self.assertIn('float field_w=((right-edge)-7*field_gap)/8;', panel)
+        # 224 px is 47% of 480 and 344 px is 72%; the drawer adds exactly the
+        # 120 px the four slider rows need.
+        self.assertIn('#define NX_HUD_H 224', panel)
+        self.assertIn('#define NX_HUD_TUNE_H 344', panel)
+        self.assertIn('const float rows_y=50.0f,row_h=56.0f;', panel)
+        self.assertIn('lut_place(edge+cell*(cell_w+8),(float)height-52,cell_w,52);', panel)
 
     def test_hud_strips_window_padding(self):
         # The window padding used to shrink the usable width to 776 px and clip
@@ -91,24 +93,43 @@ class PanelGeometry(unittest.TestCase):
 class TextOnlyCards(unittest.TestCase):
     def test_no_thumbnail_sampling(self):
         panel = text(PANEL)
-        hud = panel[panel.index('text-only card HUD'):panel.index('static void draw_lut_panel')]
+        hud = panel[panel.index('floating translucent card HUD'):panel.index('static void draw_lut_panel')]
         self.assertNotIn('lut_hud_thumb', hud)
         self.assertNotIn('NX_HUD_THUMB', panel)
         self.assertNotIn('nx_reference_rgb', hud)
 
-    def test_five_cards_fit_the_window(self):
+    def test_three_wide_cards_fit_the_window(self):
         panel = text(PANEL)
-        self.assertIn('#define NX_HUD_CARDS 5', panel)
-        self.assertIn('#define NX_HUD_CARD_W 152', panel)
-        self.assertIn('#define NX_HUD_CARD_H 42', panel)
-        self.assertIn('#define NX_HUD_EDGE 8', panel)
-        # 5*152 + 4*6 + 2*8 = 800 exactly.
-        self.assertIn('float card_gap=6;', panel)
+        self.assertIn('#define NX_HUD_CARDS 3', panel)
+        self.assertIn('#define NX_HUD_CARD_W 250', panel)
+        self.assertIn('#define NX_HUD_CARD_H 114', panel)
+        self.assertIn('#define NX_HUD_EDGE 13', panel)
+        self.assertIn('#define NX_HUD_CARD_GAP 12', panel)
+        # 13+250+12+250+12+250+13 = 800 exactly.
+        self.assertIn('float cx=edge+slot*(NX_HUD_CARD_W+NX_HUD_CARD_GAP),cy=52.0f;', panel)
+        self.assertIn('lut_hud_split_name(', panel)
+        # Card titles use the main 28 px face, the sub-line the hint face.
+        self.assertIn('lut_hud_split_name(line,NX_HUD_CARD_W-28,ctx->style.font,', panel)
 
-    def test_scroll_window_matches_five_cards(self):
+    def test_hud_preview_child_does_not_cover_panel(self):
+        draw = block(text(PANEL), 'static void draw_lut_hud(void) {')
+        self.assertIn('if(queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7)){', draw)
+        self.assertNotIn('if(child||queue.commit_requested){', draw)
+
+    def test_scroll_window_matches_cards(self):
         follow = block(text(PANEL), 'static void lut_hud_follow(void) {')
         self.assertIn('position>=lut_hud_scroll+NX_HUD_CARDS', follow)
         self.assertIn('position-(NX_HUD_CARDS-1)', follow)
+
+    def test_classic_touch_zones_disabled_in_hud_and_swipe_routes_to_hud(self):
+        body = text(NXUI)
+        self.assertIn('!lut_hud && lut_mode && selected', body)
+        self.assertIn('!lut_hud&&lut_mode&&!lut_leave_dialog', body)
+        self.assertIn('if(lut_hud)lut_hud_step(dx<0?1:-1);', body)
+        panel = text(PANEL)
+        split = block(panel, 'static void lut_hud_split_name(')
+        self.assertIn('((unsigned char)src[next]&0xc0)==0x80', split)
+        self.assertIn('nx_preview_label(lut_preview_shown)', panel)
 
     def test_card_strip_starts_with_the_stock_card(self):
         panel = text(PANEL)
@@ -145,8 +166,19 @@ class TextOnlyCards(unittest.TestCase):
 
     def test_off_card_still_draws_the_active_frame(self):
         panel = text(PANEL)
-        self.assertIn('nk_stroke_rect(canvas,card,5,active?3:1', panel)
-        self.assertIn('active?nk_rgb(255,150,40)', panel)
+        # Stock guide look: a white outer frame wrapping a cyan inner frame.
+        self.assertIn('nk_stroke_rect(canvas,card,8,3,nk_rgba(245,248,252,255));', panel)
+        self.assertIn(
+            'nk_stroke_rect(canvas,nk_rect(card.x+4,card.y+4,card.w-8,card.h-8),6,2,accent);',
+            panel)
+        self.assertIn('const struct nk_color accent=nk_rgba(56,182,255,255);', panel)
+
+    def test_engine_look_write_includes_newline(self):
+        body = text(ENGINE)
+        hot = body[body.index('static int preview_hot('):body.index('\nstatic int preview_hot_off')]
+        off = body[body.index('static int preview_hot_off(void)'):body.index('\n/* Undo a transient')]
+        self.assertIn('"%s\\n"', hot)
+        self.assertIn('"off\\n"', off)
 
 
 class KeyMap(unittest.TestCase):
@@ -156,9 +188,54 @@ class KeyMap(unittest.TestCase):
         classic = panel.index('if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}')
         self.assertLess(hud, classic)
         branch = panel[hud:classic]
-        for call in ('lut_hud_toggle_drawer()', 'lut_hud_group(-1)', 'lut_hud_group(1)',
+        for call in ('lut_hud_toggle_drawer()', 'lut_hud_group_menu=1', 'lut_hud_group(1)',
                      'lut_hud_step(right?1:-1)', 'lut_adjust(right?1:-1)', 'confirm_lut(1)'):
             self.assertIn(call, branch)
+
+    def test_custom_key_resets_in_tune_and_toggles_preview_on_cards(self):
+        panel = text(PANEL)
+        branch = panel[panel.index('    if(lut_hud){'):panel.index(
+            'if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}')]
+        # CUSTOM (XK_KP_Delete) has one meaning per state.
+        self.assertEqual(branch.count('XK_KP_Delete'), 2)
+        tune = branch[branch.index('if(lut_hud_drawer){'):branch.index('if(up){lut_hud_group_menu=1;')]
+        self.assertIn('memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;', tune)
+        self.assertIn('lut_hud_value_changed();', tune)
+        cards = branch[branch.index('if(up){lut_hud_group_menu=1;'):]
+        self.assertIn('if(key==XK_KP_Delete)lut_toolbar_activate(1);', cards)
+
+    def test_menu_key_mirrors_the_footer_in_both_states(self):
+        panel = text(PANEL)
+        branch = panel[panel.index('    if(lut_hud){'):panel.index(
+            'if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}')]
+        menu = branch[branch.index('if(key==XK_Menu||key==XK_Escape){'):]
+        # Tune state collapses to the card strip; only the strip exits.
+        self.assertIn('if(lut_hud_drawer)lut_hud_toggle_drawer();', menu)
+        self.assertIn('else lut_request_leave(mfw_menu_root?2:1);', menu)
+
+    def test_tune_tracks_carry_a_colour_ramp(self):
+        panel = text(PANEL)
+        for label, comment in (('色调', 'green - magenta'), ('色温', 'amber - blue'),
+                               ('饱和度', 'grey - saturated red')):
+            self.assertIn(label, panel)
+        self.assertIn('static int track_hue_band(int field,struct nk_command_buffer *canvas,struct nk_rect track) {', panel)
+        # The CPU rasterizer has no multi-colour rect path, so the ramp is
+        # four solid slabs; adding the missing command would be a renderer change.
+        self.assertNotIn('nk_fill_rect_multi_color(', panel)
+        self.assertIn('w*0.25f,12),0,left)', panel)
+        self.assertIn('if(track_hue_band(field,canvas,track)){', panel)
+        # Brightness/contrast/shadow/highlight keep the neutral rail.
+        self.assertIn('}else nk_fill_rect(canvas,nk_rect(track.x,track.y+12,track.w,4),2,nk_rgb(69,75,84));', panel)
+
+    def test_vertical_walk_reaches_fields_on_the_second_page(self):
+        panel = text(PANEL)
+        branch = panel[panel.index('    if(lut_hud){'):panel.index(
+            'if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_toggle_view();return;}')]
+        walk = branch[branch.index('if(up||down){int step=up?7:1;'):
+                      branch.index('if(left||right){lut_adjust')]
+        # ±1 modulo 8 reaches every field, so rows 5-8 need no tab switch.
+        self.assertIn('%8', walk)
+        self.assertIn('lut_field_supported(lut_field)', walk)
 
     def test_touch_card_selection_is_local(self):
         panel = text(PANEL)
@@ -213,19 +290,21 @@ class StockCardPreviewSwitch(unittest.TestCase):
         self.assertIn('if(selected<=0)', spawn)
         self.assertIn('preview-hot-off', spawn)
 
-    def test_engine_off_command_publishes_strength_zero(self):
+    def test_engine_off_command_publishes_identity_at_full_strength(self):
         body = text(ENGINE)
         off = body[body.index('static int preview_hot_off(void)'):body.index('\n/* Undo a transient')]
         self.assertIn('NX_HUD_RAM_TABLE', off)
         self.assertIn('sync-ram', off)
-        # strength 0 is what makes the camera-side node skip its table
-        self.assertRegex(off, r'NX_HUD_RAM_TABLE,\s*0\)')
+        # strength 100 with an identity table: the resident keeps
+        # refresh_goal()==1, so the S2 topology is not torn down and the
+        # 1.7 s stop window never opens.
+        self.assertRegex(off, r'NX_HUD_RAM_TABLE,\s*100\)')
         for forbidden in ('nx_tune_cache(', 'nx_tune_save(', 'nx_lut_persist_selection'):
             self.assertNotIn(forbidden, off)
         self.assertIn('if(!strcmp(argv[1],"preview-hot-off"))', body)
 
     def test_identity_table_matches_the_d4lut_layout(self):
-        off = block(text(ENGINE), 'static int preview_hot_off(void)', '\n/* Undo a transient')
+        off = block(text(ENGINE), 'static void nx_build_identity_d4lut(', '\n/* Undo a transient')
         # 3 channels x (729 grid samples + 1 pad word), 10-bit values.
         self.assertIn('uint16_t identity[2190]', off)
         self.assertIn('channel*730', off)
@@ -250,10 +329,26 @@ class RestoreTarget(unittest.TestCase):
         self.assertIn('preview-hot-off', restore)
 
     def test_runtime_reader_is_strict(self):
-        reader = block(text(NXUI), 'static int lut_hud_read_runtime(')
+        body = text(NXUI)
+        reader = block(body, 'static int lut_hud_read_runtime_ex(')
         self.assertIn('fopen("/var/run/nx300m-lut-selection","r")', reader)
         self.assertIn('parsed>100', reader)
         self.assertIn('length>=size', reader)
+        wrapper = block(body, 'static int lut_hud_read_runtime(')
+        self.assertIn('lut_hud_read_runtime_ex(', wrapper)
+
+    def test_menu_return_restores_hot_preview(self):
+        body = text(NXUI)
+        panel = text(PANEL)
+        helper = block(body, 'static void lut_hud_request_menu_restore(void) {')
+        self.assertIn('busy_kind==6', helper)
+        self.assertIn('lut_hud_restore_pending=1', helper)
+        self.assertIn('lut_hud_start_restore()', helper)
+        self.assertIn('!lut_hud_restore_pending', body)
+        self.assertIn('lut_hud_request_menu_restore();',
+                      block(panel, 'static void lut_request_leave(int target) {'))
+        self.assertIn('lut_hud_request_menu_restore();',
+                      block(panel, 'static void lut_leave_pick(int option) {'))
 
     def test_engine_restore_accepts_composed_directories(self):
         body = text(ENGINE)
@@ -305,9 +400,13 @@ class PreviewWrapperSyncRam(unittest.TestCase):
         start = body.index('    sync-ram)')
         block_text = body[start:body.index('esac', start)]
         for expected in ('nx300m-lut-preview-table.d4lut', 'nx300m-lut-preview-look',
-                         '4380', "stat -c '%u'"):
+                         '4380', "stat -c '%u:%s'"):
             self.assertIn(expected, block_text)
-        self.assertIn('table_root=/var/run', body)
+        # sync-ram now hands the loader the /var/run table directly instead of
+        # copying it, so the copy branch must be the non-sync-ram one.
+        self.assertIn('table_path=$table', body)
+        self.assertIn('table_path=$job/table.d4lut', body)
+        self.assertNotIn('table_root=/var/run', body)
 
     def test_sync_ram_cannot_skip_the_backend_gate(self):
         body = text(PREVIEW)
@@ -334,13 +433,30 @@ class HudSourceHygiene(unittest.TestCase):
         # The surface that panel_show() blits holds the previous session's
         # content. Keeping image_valid set makes the next render diff against
         # it and upload only changed boxes, which left the action row blank on
-        # a 108 px strip. Both the show path and resize must force a full frame.
+        # the early narrow strips. Both the show path and resize must force a
+        # full frame.
         body = text(NXUI)
         show = block(body, 'static int panel_show(void) {')
         self.assertIn('xlib.surf->image_valid = 0;', show)
         self.assertIn('xlib.surf->force_full = 1;', show)
         resize = block(body, 'static void resize_panel(void) {')
         self.assertIn('xlib.surf->force_full=1;', resize)
+
+    def test_button_text_box_is_not_eaten_by_rounding(self):
+        # Nuklear computes the label box as h - 2*(padding + border + rounding).
+        # A 24 px button with rounding 6 left 8 px for a 37 px face and pushed
+        # the centred label out of the strip, so every action label drew blank
+        # while its background still showed. The HUD paints its own rounded
+        # frames, so the widget inset has to stay zero.
+        hud = text(PANEL)
+        start = hud.index('static void draw_lut_hud(void) {')
+        style = hud[start:hud.index('const float edge=', start)]
+        self.assertIn('ctx->style.button.rounding=0;', style)
+        self.assertIn('ctx->style.button.padding=nk_vec2(4,1);', style)
+        self.assertIn('nk_style_set_font(ctx,hint_font);', style)
+        # The face is restored with the other HUD-scoped styles.
+        self.assertIn('nk_style_set_font(ctx,saved_font);', hud)
+        self.assertNotIn('ctx->style.button.rounding=6;', style)
 
 
 if __name__ == '__main__':

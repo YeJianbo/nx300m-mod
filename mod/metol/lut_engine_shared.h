@@ -21,6 +21,7 @@
 #include "lut_tune.h"
 #include "lut_choice_store.h"
 #include "lut_table_cache.h"
+#include "lut_common.h"
 #include "../../runtime/lut_ram_blob.h"
 #include "../../runtime/lut_ram_blob_build.h"
 
@@ -63,22 +64,48 @@ static inline __attribute__((unused)) void nx_lut_backoff(unsigned attempt) {
  * boot, panel entry). The capture-path hook in lut_ram_blob never writes here,
  * so the published-state throttling from the 2026-11-15 capture round keeps
  * its per-Update syscall budget. Failures must survive the panel's stderr
- * redirect so a failed apply can be triaged after the fact. */
+ * redirect so a failed apply can be triaged after the fact.
+ *
+ * O_RDWR is required: the rotation below pread()s the tail before truncating,
+ * and pread() on an O_WRONLY descriptor fails with EBADF, which silently kept
+ * the file unbounded. Rotation and append take one non-blocking exclusive
+ * flock; a busy lock means another instance is mid-rotation, so this call
+ * skips its single line rather than stalling a control path that sits in
+ * front of the loader handshake. */
 static inline void nx_lut_journal(const char *event,const char *detail) {
-    int fd=open(NX_LUT_JOURNAL,O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC,0600);
+    int fd=open(NX_LUT_JOURNAL,O_RDWR|O_APPEND|O_CREAT|O_CLOEXEC,0600);
     if (fd<0) return;
+    if (flock(fd,LOCK_EX|LOCK_NB)) {close(fd);return;}
     struct stat info;
     if (!fstat(fd,&info) && info.st_size>32768) {
         /* Keep the newest half so a long session cannot grow the file. */
         char tail[16384];
         off_t keep=info.st_size>(off_t)sizeof tail?(off_t)sizeof tail:info.st_size;
-        if (pread(fd,tail,(size_t)keep,info.st_size-keep)==keep &&
-            ftruncate(fd,0)==0 && pwrite(fd,tail,(size_t)keep,0)==keep)
-            fdatasync(fd);
+        ssize_t got=pread(fd,tail,(size_t)keep,info.st_size-keep);
+        if (got==keep && ftruncate(fd,0)==0) {
+            ssize_t done=0;
+            while (done<keep) {
+                ssize_t wrote=pwrite(fd,tail+done,(size_t)(keep-done),(off_t)done);
+                if (wrote<0) { if (errno==EINTR) continue; break; }
+                if (!wrote) break;
+                done+=wrote;
+            }
+            if (done==keep) fdatasync(fd);
+        }
     }
     char line[256];
     int len=snprintf(line,sizeof line,"%llu %s %s\n",nx_lut_control_ms(),event,detail?detail:"");
-    if (len>0) { ssize_t ignored=write(fd,line,(size_t)len);(void)ignored; }
+    if (len>0) {
+        if (len>=(int)sizeof line) {len=(int)sizeof line-1;line[len-1]='\n';}
+        ssize_t done=0;
+        while (done<len) {
+            ssize_t wrote=write(fd,line+done,(size_t)(len-done));
+            if (wrote<0) { if (errno==EINTR) continue; break; }
+            if (!wrote) break;
+            done+=wrote;
+        }
+    }
+    flock(fd,LOCK_UN);
     close(fd);
 }
 /* The RAM journal dies with the camera. A deferred preview sync ends after
@@ -127,12 +154,6 @@ static inline int nx_lut_preview_pending_read(unsigned *staged,char *state,size_
     return 1;
 }
 
-static inline int nx_lut_id_valid(const char *key) {
-    size_t length=strlen(key);
-    if (!length || length>63 || !((key[0]>='a' && key[0]<='z') || (key[0]>='0' && key[0]<='9'))) return 0;
-    for (size_t i=0;i<length;i++) if (!((key[i]>='a' && key[i]<='z') || (key[i]>='0' && key[i]<='9') || key[i]=='_' || key[i]=='-')) return 0;
-    return 1;
-}
 /* RAM deployment changes executable paths, but the already-running camera
  * hook still owns its original data root. Never substitute a different card. */
 static inline const char *nx_lut_data_root(void) {
@@ -159,14 +180,6 @@ static inline int nx_lut_file(const char *relative,char *path) {
     int m=snprintf(expected,sizeof expected,"%s/%s",root,relative);
     if (n<0 || n>=256 || m<0 || m>=(int)sizeof expected || !realpath(path,actual) || strcmp(actual,expected)) return 0;
     struct stat state;return !stat(actual,&state) && S_ISREG(state.st_mode) && !access(actual,R_OK);
-}
-static inline int nx_lut_table_valid(const char *path) {
-    FILE *in=fopen(path,"rb");if (!in) return 0;
-    uint16_t values[2190];size_t count=fread(values,sizeof(uint16_t),2190,in);
-    int extra=fgetc(in),failed=ferror(in);fclose(in);
-    if (count!=2190 || extra!=EOF || failed) return 0;
-    for (unsigned int i=0;i<2190;i++) if (values[i]>1023 || (i%730==729 && values[i])) return 0;
-    return 1;
 }
 static inline int nx_lut_validate_look(const char *id,char *path,int *composed_available) {
     char relative[128],variant[256];*composed_available=0;
@@ -212,7 +225,9 @@ static inline int nx_lut_selection_id(const char *selected,char id[64],struct nx
          * scan discovers the directory, so restart restores this table
          * instead of silently falling back to source A. */
         char relative[128],file[256],base[64];
-        snprintf(relative,sizeof relative,"looks/%.25s/blend.txt",id);
+        /* The id is already format-checked above; snprintf still bounds it
+         * so a future caller cannot overflow the relative path. */
+        if(snprintf(relative,sizeof relative,"looks/%s/blend.txt",id)>=(int)sizeof relative)return 0;
         if(!nx_lut_file(relative,file))return 0;
         if(!nx_blend_recipe_source(file,base,sizeof base))return 0;
         if(!nx_lut_id_valid(base)||!strncmp(base,"nx-blend-",9)||!strncmp(base,"nx-tune-",8))return 0;
@@ -308,8 +323,8 @@ static inline int nx_lut_blend_name(const char *name) {
 }
 static inline void nx_lut_blend_label(const char *id,char *label,size_t size) {
     char relative[128],file[256],a[64]="",b[64]="";unsigned percent=50;
-    snprintf(relative,sizeof relative,"looks/%.25s/blend.txt",id);
-    if (nx_lut_file(relative,file)) {
+    if(snprintf(relative,sizeof relative,"looks/%s/blend.txt",id)<(int)sizeof relative &&
+       nx_lut_file(relative,file)) {
         FILE *in=fopen(file,"r");
         if (in) {
             char line[256];
@@ -786,22 +801,31 @@ static inline int nx_lut_preview_pref_value(void) {
 static inline int nx_lut_lock(int nonblocking,int exclusive);
 static inline int nx_lut_deferred_sync_start(unsigned staged,const char *runtime,
     const char *state_dir,const char *script,const char *source_root,const char *source_id);
-/* The S1 native sync entry is safe to exec directly only from the verified
- * /tmp RAM runtime and with the private copy verifier present. Every preflight
- * check remains inside the launcher; this just removes the /bin/sh parser from
- * the engine's own sync path. */
-static inline __attribute__((unused)) void nx_lut_sync_exec(
+/* The S1 sync and S2 sync-ram entries are safe to exec directly only from the
+ * verified /tmp RAM runtime with the private copy verifier present (and for
+ * sync-ram, without diagnostic markers that route through shell). Every
+ * preflight check remains inside the launcher; this removes the /bin/sh
+ * parser from hot paths and falls back to sh whenever a condition differs. */
+static inline __attribute__((unused)) void nx_lut_sync_exec_op(
     const char *runtime,const char *script,const char *source,const char *source_id,
-    const char *state) {
+    const char *state,const char *operation) {
     char launcher[PATH_MAX],verify[PATH_MAX],default_state[PATH_MAX];
+    char diag_marker[PATH_MAX],session_marker[PATH_MAX];
     struct stat info;
-    if (runtime && source && source_id && !strncmp(runtime,"/tmp/",5) &&
+    int is_ram=!strcmp(operation,"sync-ram");
+    if ((is_ram||!strcmp(operation,"sync")) &&
+        runtime && source && source_id && !strncmp(runtime,"/tmp/",5) &&
         snprintf(launcher,sizeof launcher,"%s/bin/smartfilter_probe_launcher.arm",runtime)<(int)sizeof launcher &&
         snprintf(verify,sizeof verify,"%s/bin/ram_asset_verify.arm",runtime)<(int)sizeof verify &&
         !lstat(launcher,&info) && S_ISREG(info.st_mode) && info.st_uid==geteuid() &&
         !access(launcher,X_OK) &&
         !lstat(verify,&info) && S_ISREG(info.st_mode) && info.st_uid==geteuid() &&
-        !access(verify,X_OK)) {
+        !access(verify,X_OK) &&
+        (!is_ram ||
+         (snprintf(diag_marker,sizeof diag_marker,"%s/IPCS_OPEN_DIAGNOSTIC",runtime)<(int)sizeof diag_marker &&
+          snprintf(session_marker,sizeof session_marker,"%s/IPCS_SESSION_PREVIEW",runtime)<(int)sizeof session_marker &&
+          lstat(diag_marker,&info)<0 && errno==ENOENT &&
+          lstat(session_marker,&info)<0 && errno==ENOENT))) {
         if (!state||!*state) {
             if (snprintf(default_state,sizeof default_state,"/tmp/nx300m-mfw/state")>=(int)sizeof default_state)
                 _exit(126);
@@ -809,14 +833,27 @@ static inline __attribute__((unused)) void nx_lut_sync_exec(
         }
         const char *fixture=getenv("NX_SF_PROBE_FIXTURE");
         if (!fixture||!*fixture) fixture="0";
-        execl(launcher,launcher,"--sync",runtime,"/tmp/nx300m-sf-job.sync",
-              source,source_id,state,"/tmp/nx300m-smartfilter-preview.uncertain",
-              fixture,(char *)0);
+        if (is_ram) {
+            unsetenv("LD_PRELOAD"); unsetenv("LD_AUDIT"); unsetenv("LD_LIBRARY_PATH");
+            unsetenv("ENV"); unsetenv("BASH_ENV");
+            execl(launcher,launcher,"--sync-ram",runtime,"/tmp/nx300m-sf-job.syncram",
+                  source,source_id,state,"/tmp/nx300m-smartfilter-preview.uncertain",
+                  fixture,(char *)0);
+        } else {
+            execl(launcher,launcher,"--sync",runtime,"/tmp/nx300m-sf-job.sync",
+                  source,source_id,state,"/tmp/nx300m-smartfilter-preview.uncertain",
+                  fixture,(char *)0);
+        }
     }
-    char *const args[]={"sh",(char *)script,"sync",NULL};
+    char *const args[]={"sh",(char *)script,(char *)operation,NULL};
     extern char **environ;
     execve("/bin/sh",args,environ);
     _exit(127);
+}
+static inline __attribute__((unused)) void nx_lut_sync_exec(
+    const char *runtime,const char *script,const char *source,const char *source_id,
+    const char *state) {
+    nx_lut_sync_exec_op(runtime,script,source,source_id,state,"sync");
 }
 static inline int nx_lut_sync_preview_ex(int allow_defer) {
     const char *skip=getenv("NX300M_LUT_SKIP_PREVIEW_SYNC");
@@ -1016,6 +1053,79 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
 static inline int nx_lut_sync_preview(void) {
     return nx_lut_sync_preview_ex(0);
 }
+static inline void nx_lut_fill_ram_stage_entry(const char *path,struct nx_lut_ram_stage_entry *entry) {
+    memset(entry,0,sizeof *entry);
+    if (!path || strlen(path)>=sizeof entry->path) return;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return;
+    nx_table_stat_t st1,st2;
+    if (nx_table_fstat(fd,&st1) || !S_ISREG(st1.st_mode) ||
+        (long long)st1.st_size!=(long long)(NX_LUT_TABLE_WORDS*sizeof(uint16_t))) {
+        close(fd); return;
+    }
+    size_t want=NX_LUT_TABLE_WORDS*sizeof(uint16_t), got=0;
+    while (got<want) {
+        ssize_t n=read(fd,(char *)entry->words+got,want-got);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) { close(fd); memset(entry,0,sizeof *entry); return; }
+        got+=(size_t)n;
+    }
+    char extra=0; ssize_t tail=0;
+    do { tail=read(fd,&extra,1); } while (tail<0 && errno==EINTR);
+    int valid_meta=(tail==0 && !nx_table_fstat(fd,&st2) && nx_table_meta_equal(&st1,&st2));
+    close(fd);
+    if (!valid_meta) { memset(entry,0,sizeof *entry); return; }
+    for (unsigned i=0;i<NX_LUT_TABLE_WORDS;i++) {
+        if (entry->words[i]>1023 || (i%730==729 && entry->words[i])) {
+            memset(entry,0,sizeof *entry); return;
+        }
+    }
+    entry->present=1;
+    entry->mode=(unsigned)st1.st_mode;
+    entry->mtime=(unsigned)st1.st_mtim.tv_sec;
+    entry->mtime_ns=(unsigned)st1.st_mtim.tv_nsec;
+    entry->ctime=(unsigned)st1.st_ctim.tv_sec;
+    entry->ctime_ns=(unsigned)st1.st_ctim.tv_nsec;
+    entry->device=(unsigned long long)st1.st_dev;
+    entry->inode=(unsigned long long)st1.st_ino;
+    entry->size=(unsigned long long)st1.st_size;
+    snprintf(entry->path,sizeof entry->path,"%s",path);
+    entry->checksum=0; entry->pad=0; entry->pad_tail=0;
+    unsigned h=2166136261U;
+    const unsigned char *p=(const unsigned char *)entry;
+    for (size_t k=0;k<sizeof *entry;k++) { h^=p[k]; h*=16777619U; }
+    entry->checksum=h;
+}
+static inline void nx_lut_ram_stage_cache(const char *path) {
+    struct nx_lut_ram_stage stage;
+    memset(&stage,0,sizeof stage);
+    stage.magic=NX_LUT_RAM_STAGE_MAGIC;
+    stage.abi=NX_LUT_RAM_STAGE_ABI;
+    nx_lut_fill_ram_stage_entry(path,&stage.entries[0]);
+    if (!stage.entries[0].present) {
+        unlink(NX_LUT_RAM_STAGE_PATH);
+        return;
+    }
+    size_t n=path?strlen(path):0;
+    if (n>12 && n<sizeof stage.entries[1].path-8 && !strcmp(path+n-12,"/table.d4lut")) {
+        char stock[272];
+        memcpy(stock,path,n-12);
+        memcpy(stock+n-12,"/table-stock3d.d4lut",21);
+        nx_lut_fill_ram_stage_entry(stock,&stage.entries[1]);
+    }
+    int fd=open(NX_LUT_RAM_STAGE_PATH ".tmp",O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (fd<0) return;
+    size_t used=0; int ok=1;
+    while (used<sizeof stage) {
+        ssize_t w=write(fd,(const char *)&stage+used,sizeof stage-used);
+        if (w<0 && errno==EINTR) continue;
+        if (w<=0) { ok=0; break; }
+        used+=(size_t)w;
+    }
+    if (close(fd)) ok=0;
+    if (!ok || rename(NX_LUT_RAM_STAGE_PATH ".tmp",NX_LUT_RAM_STAGE_PATH))
+        unlink(NX_LUT_RAM_STAGE_PATH ".tmp");
+}
 static inline int nx_lut_stage_with_strength(const char *path,unsigned int strength,unsigned int *staged_generation) {
     unsigned long long started=nx_lut_control_ms();
     if (!nx_lut_selection_path(path) || strength>100) return 2;
@@ -1033,6 +1143,8 @@ static inline int nx_lut_stage_with_strength(const char *path,unsigned int stren
     if (fclose(out)) written=0;
     if (!written || rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
     if (!nx_lut_mark_session()) return 4;
+    if (strength>0) nx_lut_ram_stage_cache(path);
+    else unlink(NX_LUT_RAM_STAGE_PATH);
     fprintf(stderr,"LUT_CONTROL phase=ram-selection elapsed_ms=%llu\n",nx_lut_control_ms()-started);
     started=nx_lut_control_ms();
     if (!nx_lut_persist_selection()) fputs("PERSIST-WARNING selection staged but not saved to card\n",stderr);
@@ -1052,6 +1164,7 @@ static inline int nx_lut_stage(const char *path,unsigned int *staged_generation)
 /* Legacy stock keeps the adapters resident; disable restores native slots. */
 static inline int nx_lut_stock(void) {
     if (!nx_lut_mark_session()) return 4;
+    unlink(NX_LUT_RAM_STAGE_PATH);
     if (unlink(NX_LUT_SELECTION) && errno!=ENOENT) return 4;
     if (!nx_lut_persist_selection()) fputs("PERSIST-WARNING stock selected but not saved to card\n",stderr);
     return nx_lut_sync_preview();

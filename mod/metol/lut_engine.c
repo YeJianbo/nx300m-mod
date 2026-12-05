@@ -48,8 +48,8 @@ static int service_control(const char *name,const char *operation,int optional) 
             if(*entry->d_name&&!*end&&fd>2&&fd!=own) close((int)fd);
         }
         closedir(fds);
-        if (!strcmp(operation,"sync"))
-            nx_lut_sync_exec(runtime,script,data,identity,(base&&*base)?state_dir:getenv("NX_STATE_DIR"));
+        if (!strcmp(operation,"sync") || !strcmp(operation,"sync-ram"))
+            nx_lut_sync_exec_op(runtime,script,data,identity,(base&&*base)?state_dir:getenv("NX_STATE_DIR"),operation);
         char *const args[]={"sh",script,(char *)operation,NULL};
         extern char **environ;
         execve("/bin/sh",args,environ);_exit(127);
@@ -175,50 +175,100 @@ static int stage_state(void) {
  * the persisted choice stay untouched until the user presses OK. */
 #define NX_HUD_RAM_TABLE "/var/run/nx300m-lut-preview-table.d4lut"
 #define NX_HUD_RAM_LOOK "/var/run/nx300m-lut-preview-look"
-static int preview_hot(const char *look,unsigned int strength,const struct nx_lut_tune *tune) {
-    char path[256];int composed=0;
-    unsigned char source[4380],tuned[4380];
-    if(!nx_lut_id_valid(look)||strength>100) return 2;
-    if(!nx_lut_validate_look_memo(look,path,&composed)) {
-        fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
-    }
-    if(nx_table_cache_load(path,(uint16_t *)source,sizeof source)!=0) {
-        fputs("PREVIEW-HOT look table unreadable\n",stderr);return 4;
-    }
-    nx_tune_table((const uint16_t *)source,(uint16_t *)tuned,tune);
-    int fd=open(NX_HUD_RAM_TABLE,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0) {fputs("PREVIEW-HOT RAM table unavailable\n",stderr);return 4;}
+#define NX_HUD_RAM_SELECTION "/var/run/nx300m-lut-preview-selection"
+static int nx_write_ram_file(const char *path,const void *bytes,size_t size) {
+    char temp[128];
+    int len=snprintf(temp,sizeof temp,"%s.%ld",path,(long)getpid());
+    if(len<0||len>=(int)sizeof temp)return -1;
+    int fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    if(fd<0)return -1;
     size_t used=0;int ok=1;
-    while(used<sizeof tuned) {
-        ssize_t n=write(fd,tuned+used,sizeof tuned-used);
-        if(n<0&&errno==EINTR) continue;
-        if(n<=0) {ok=0;break;}
+    while(used<size){
+        ssize_t n=write(fd,(const char *)bytes+used,size-used);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){ok=0;break;}
         used+=(size_t)n;
     }
-    if(fsync(fd)) ok=0;
-    if(close(fd)) ok=0;
-    if(!ok) {unlink(NX_HUD_RAM_TABLE);fputs("PREVIEW-HOT RAM table write failed\n",stderr);return 4;}
-    fd=open(NX_HUD_RAM_LOOK,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0) {unlink(NX_HUD_RAM_TABLE);return 4;}
-    size_t length=strlen(look);
-    ok=write(fd,look,length)==(ssize_t)length&&!fsync(fd);
-    if(close(fd)) ok=0;
-    if(!ok) {unlink(NX_HUD_RAM_TABLE);unlink(NX_HUD_RAM_LOOK);return 4;}
-    unsigned int generation=0,old_strength=100;char old[256];
-    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
-    FILE *in=fopen(NX_LUT_COUNTER,"r");
-    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
+    if(close(fd))ok=0;
+    if(ok&&!rename(temp,path))return 0;
+    unlink(temp);
+    return -1;
+}
+/* Publish NX_HUD_RAM_SELECTION directly with O_NOFOLLOW + syscall write instead of
+ * allocating a stdio FILE buffer on every preview-hot dial step. */
+static int nx_publish_hud_ram_selection(unsigned int *out_gen,const char *table_path,unsigned int strength) {
+    unsigned int generation=0;char previous[256];
+    nx_lut_read_selection(NX_HUD_RAM_SELECTION,&generation,previous);
     if(++generation==0) generation=1;
-    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
-    if(!out) return 4;
-    ok=fprintf(out,"%u\n",generation)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
-    out=fopen(NX_LUT_SELECTION ".tmp","w");
-    if(!out) return 4;
-    ok=fprintf(out,"%u %s %u\n",generation,NX_HUD_RAM_TABLE,strength)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
+    char line[128];
+    int len=snprintf(line,sizeof line,"%u %s %u\n",generation,table_path,strength);
+    if(len<=0||len>=(int)sizeof line)return 4;
+    if(nx_write_ram_file(NX_HUD_RAM_SELECTION,line,(size_t)len)<0)return 4;
+    *out_gen=generation;
+    return 0;
+}
+static int preview_hot(const char *look,unsigned int strength,const struct nx_lut_tune *tune) {
+    char path[256];
+    unsigned char source[4380],tuned[4380];
+    if(!nx_lut_id_valid(look)||strength>100) return 2;
+    /* The memo validation used to read the direct table and then the cache read
+     * it again. Read it once through the cache, validate the bytes in hand, and
+     * keep its table-stock3d verdict: that variant is not an input to the hot
+     * preview, but a damaged one still makes the look invalid. The legacy
+     * switch keeps the old sequence available for a same-Image A/B. */
+    const char *legacy=getenv("NX_LUT_HOT_LEGACY");
+    if(legacy&&*legacy&&*legacy!='0') {
+        int composed=0;
+        if(!nx_lut_validate_look_memo(look,path,&composed)) {
+            fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
+        }
+        if(nx_table_cache_load(path,(uint16_t *)source,sizeof source)!=0) {
+            fputs("PREVIEW-HOT look table unreadable\n",stderr);return 4;
+        }
+    } else {
+        char relative[128];
+        if(nx_lut_id_valid(look)&&snprintf(relative,sizeof relative,"looks/%s/table.d4lut",look)<(int)sizeof relative&&
+           nx_lut_file(relative,path)) {
+            if(nx_table_cache_load(path,(uint16_t *)source,sizeof source)!=0) {
+                /* Keep the old 5/4 split: a table that is actually invalid is
+                 * reported as invalid even when the read failed first. */
+                if(!nx_lut_table_valid(path)) {fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;}
+                fputs("PREVIEW-HOT look table unreadable\n",stderr);return 4;
+            }
+            if(!nx_table_cache_bytes_valid(source,sizeof source)) {
+                nx_table_cache_invalidate(path);
+                fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
+            }
+        } else {
+            fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
+        }
+        snprintf(relative,sizeof relative,"looks/%s/table-stock3d.d4lut",look);
+        const char *root=nx_lut_data_root();
+        char variant[256];struct stat state;
+        if(!root||snprintf(variant,sizeof variant,"%s/%s",root,relative)>=(int)sizeof variant)
+            {fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;}
+        if(lstat(variant,&state)) {
+            if(errno!=ENOENT){fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;}
+        } else {
+            unsigned char variant_table[4380];
+            if(!nx_lut_file(relative,variant)||
+               nx_table_cache_load(variant,(uint16_t *)variant_table,sizeof variant_table)!=0||
+               !nx_table_cache_bytes_valid(variant_table,sizeof variant_table)) {
+                nx_table_cache_invalidate(variant);
+                fputs("PREVIEW-HOT look table invalid\n",stderr);return 5;
+            }
+        }
+    }
+    nx_tune_table((const uint16_t *)source,(uint16_t *)tuned,tune);
+    if(nx_write_ram_file(NX_HUD_RAM_TABLE,tuned,sizeof tuned)<0) {
+        fputs("PREVIEW-HOT RAM table write failed\n",stderr);return 4;
+    }
+    char look_line[256];
+    int line_len=snprintf(look_line,sizeof look_line,"%s\n",look);
+    if(line_len<=0||line_len>=(int)sizeof look_line||
+       nx_write_ram_file(NX_HUD_RAM_LOOK,look_line,(size_t)line_len)<0)return 4;
+    unsigned int generation=0;
+    if(nx_publish_hud_ram_selection(&generation,NX_HUD_RAM_TABLE,strength)) return 4;
     int result=service_control("smartfilter-preview.sh","sync-ram",0);
     printf("LUT_PREVIEW_HOT look=%s strength=%u generation=%u rc=%d\n",look,strength,generation,result);
     nx_lut_journal(result?"preview-hot-failed":"preview-hot",look);
@@ -229,19 +279,13 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
  *
  * Card 0 ("原厂关") and a discard from a stock start both need the S2 path to
  * stop applying a table without touching the user's saved choice. The
- * camera-side LUT nodes bypass their table whenever the published strength is
- * 0 (runtime/lut_port.c and runtime/lut_ram_blob.c both pass the stock source
- * straight through), so this writes a validated identity table plus a
- * strength-0 selection and asks the wrapper for the same RAM hot path.
+ * viewfinder uses a validated identity table in the dedicated RAM preview
+ * selection. The Still hook retains the committed selection.
  *
  * Nothing below writes .state/: the card records are untouched, which is the
  * whole point of this command. */
-static int preview_hot_off(void) {
-    /* d4lut: three channels of 730 16-bit words each (729 samples in a 9x9x9
-     * grid plus one zero pad), 10-bit values. Validation rejects anything
-     * else, so the table is built with the same layout the panel reads. */
-    uint16_t identity[2190];
-    memset(identity,0,sizeof identity);
+static void nx_build_identity_d4lut(uint16_t identity[2190]) {
+    memset(identity,0,2190u*sizeof *identity);
     for(unsigned channel=0;channel<3;channel++){
         uint16_t *grid=identity+channel*730;
         for(unsigned a=0;a<9;a++)for(unsigned b=0;b<9;b++)for(unsigned c=0;c<9;c++){
@@ -249,39 +293,47 @@ static int preview_hot_off(void) {
             grid[a*81u+b*9u+c]=(uint16_t)(sample*1023u/8u);
         }
     }
-    int fd=open(NX_HUD_RAM_TABLE,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0) {fputs("PREVIEW-HOT-OFF RAM table unavailable\n",stderr);return 4;}
+}
+static int write_identity_d4lut_file(const char *path) {
+    uint16_t identity[2190];
+    nx_build_identity_d4lut(identity);
+    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0)return 4;
     size_t used=0;int ok=1;
     while(used<sizeof identity){
         ssize_t n=write(fd,(const char *)identity+used,sizeof identity-used);
-        if(n<0&&errno==EINTR) continue;
-        if(n<=0) {ok=0;break;}
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0){ok=0;break;}
         used+=(size_t)n;
     }
-    if(fsync(fd)) ok=0;
-    if(close(fd)) ok=0;
-    if(!ok) {unlink(NX_HUD_RAM_TABLE);fputs("PREVIEW-HOT-OFF RAM table write failed\n",stderr);return 4;}
-    static const char look[]="off";
-    fd=open(NX_HUD_RAM_LOOK,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0) {unlink(NX_HUD_RAM_TABLE);return 4;}
-    ok=write(fd,look,sizeof look-1)==(ssize_t)(sizeof look-1)&&!fsync(fd);
-    if(close(fd)) ok=0;
-    if(!ok) {unlink(NX_HUD_RAM_TABLE);unlink(NX_HUD_RAM_LOOK);return 4;}
-    unsigned int generation=0,old_strength=100;char old[256];
-    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
-    FILE *in=fopen(NX_LUT_COUNTER,"r");
-    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
-    if(++generation==0) generation=1;
-    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
-    if(!out) return 4;
-    ok=fprintf(out,"%u\n",generation)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
-    out=fopen(NX_LUT_SELECTION ".tmp","w");
-    if(!out) return 4;
-    ok=fprintf(out,"%u %s %u\n",generation,NX_HUD_RAM_TABLE,0)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
+    /* The preview caller uses a private RAM job. Keep the CLI's durability
+     * guarantee when write-identity is given a path on persistent storage. */
+    struct statfs filesystem;
+    int ram=!fstatfs(fd,&filesystem)&&((unsigned long)filesystem.f_type==0x01021994UL||
+                                      (unsigned long)filesystem.f_type==0x858458f6UL);
+    if(!ram&&fsync(fd))ok=0;
+    if(close(fd))ok=0;
+    if(!ok)unlink(path);
+    return ok?0:4;
+}
+static int preview_hot_off(void) {
+    /* d4lut: three channels of 730 16-bit words each (729 samples in a 9x9x9
+     * grid plus one zero pad), 10-bit values. Validation rejects anything
+     * else, so the table is built with the same layout the panel reads. */
+    uint16_t identity[2190];
+    nx_build_identity_d4lut(identity);
+    if(nx_write_ram_file(NX_HUD_RAM_TABLE,identity,sizeof identity)<0) {
+        fputs("PREVIEW-HOT-OFF RAM table write failed\n",stderr);return 4;
+    }
+    static const char look[]="off\n";
+    if(nx_write_ram_file(NX_HUD_RAM_LOOK,look,sizeof look-1)<0)return 4;
+    unsigned int generation=0;
+    /* strength 100, not 0: the identity table already passes the stock source
+     * through, and keeping strength high is what keeps refresh_goal()==1 so
+     * the S2 topology is never torn down. A strength-0 selection would send the
+     * resident into the full stop-based disable path (the 1.7 s stop window).
+     * A real disable is the toolbar's 预览关, which uses `pause` instead. */
+    if(nx_publish_hud_ram_selection(&generation,NX_HUD_RAM_TABLE,100)) return 4;
     int result=service_control("smartfilter-preview.sh","sync-ram",0);
     printf("LUT_PREVIEW_HOT_OFF generation=%u rc=%d\n",generation,result);
     nx_lut_journal(result?"preview-hot-off-failed":"preview-hot-off","stock");
@@ -296,8 +348,7 @@ static int preview_hot_restore(const char *path,unsigned int strength) {
     if(!data||strength>100||!nx_lut_selection_path(path)) return 2;
     if(snprintf(prefix,sizeof prefix,"%s/looks/",data)>=(int)sizeof prefix) return 2;
     size_t length=strlen(prefix);
-    if(strncmp(path,prefix,length)||strlen(path)<=length+11||
-       strcmp(path+strlen(path)-11,"/table.d4lut")) return 2;
+    if(strncmp(path,prefix,length)) return 2;
     /* Only a plain directory component may follow looks/: a composed
      * nx-tune-* cache or a look id, never a traversal or an empty segment.
      * The wrapper re-checks regular-file, ownership and look grammar. */
@@ -309,22 +360,10 @@ static int preview_hot_restore(const char *path,unsigned int strength) {
         for(const char *p=component;p<slash;p++)
             if(!((*p>='a'&&*p<='z')||(*p>='0'&&*p<='9')||*p=='-'||*p=='_')) return 2;
     }
-    unsigned int generation=0,old_strength=100;char old[256];
-    nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,old,&old_strength);
-    FILE *in=fopen(NX_LUT_COUNTER,"r");
-    if(in) {unsigned int saved=0;if(fscanf(in,"%u",&saved)==1&&saved>generation) generation=saved;fclose(in);}
-    if(++generation==0) generation=1;
-    FILE *out=fopen(NX_LUT_COUNTER ".tmp","w");
-    if(!out) return 4;
-    int ok=fprintf(out,"%u\n",generation)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_COUNTER ".tmp",NX_LUT_COUNTER)) return 4;
-    out=fopen(NX_LUT_SELECTION ".tmp","w");
-    if(!out) return 4;
-    ok=fprintf(out,"%u %s %u\n",generation,path,strength)>=0;
-    if(fclose(out)) ok=0;
-    if(!ok||rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
-    int result=service_control("smartfilter-preview.sh","sync",0);
+    /* Hot browsing never changes the Still selection. Sync the latest
+     * committed selection, including an update made by NXConnect meanwhile. */
+    int result=access(NX_LUT_SELECTION,F_OK)==0 ?
+        service_control("smartfilter-preview.sh","sync",0) : preview_hot_off();
     printf("LUT_PREVIEW_HOT_RESTORE path=%s strength=%u rc=%d\n",path,strength,result);
     return result;
 }
@@ -345,12 +384,8 @@ static int action(int argc,char **argv) {
         }
         char path[256],id[64];unsigned gen,strength;struct nx_lut_tune tune;
         if(boot_choice.off) {
-            if(!access(NX_LUT_RAM_MARKER,F_OK)||!access("/var/run/nx300m-preview-backend",F_OK)||nx_lut_hook_ready()) {
-                char *off[]={argv[0],"disable",NULL};return action(2,off);
-            }
-            /* A stock boot is the LUT being off, not the user changing the
-             * preview preference; leave the saved preference untouched so a
-             * later apply restores preview per that preference. */
+            /* A stock boot means Still photos stay stock; preview state stays
+             * independent so enabling/keeping preview never requires applying a look. */
             return nx_lut_stock();
         }
         snprintf(path,sizeof path,"%s",boot_choice.table);
@@ -363,7 +398,8 @@ static int action(int argc,char **argv) {
         if(result) { nx_lut_journal("boot-failed","catalog unavailable");return result; }
         for(int i=0;i<count;i++)if(!strcmp(id,looks[i].id)) {
             result=nx_tune_cache(id,&tune,strength,path);
-            return result?result:stage(path,strength);
+            if(result) return result;
+            return stage(path,strength);
         }
         {
             char detail[96];
@@ -405,9 +441,7 @@ static int action(int argc,char **argv) {
         if(setenv("NX300M_LUT_SKIP_PREVIEW_SYNC","1",1)) return 4;
         int result=nx_lut_restore_selection();if(result) return result;
         unsigned int generation,strength;char path[256];
-        if(!nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,path,&strength)) {
-            fputs("LUT_OFF select a look before enabling its preview\n",stderr);return 3;
-        }
+        if(!nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,path,&strength)) return 0;
         if(!nx_lut_table_valid(path)) return 5;
         result=ensure_adapter();
         if(!result) printf("LUT_ACTIVATED generation=%u strength=%u path=%s\n",generation,strength,path);
@@ -436,18 +470,25 @@ static int action(int argc,char **argv) {
         if(setenv("NX300M_LUT_SKIP_PREVIEW_SYNC","1",1)) return 4;
         int result=nx_lut_stock();
         if(result) { nx_lut_journal("disable-failed","stock selection rc != 0");return result; }
-        /* Ordinary Off drains the same native preview session as restore,
-         * without attaching a second time just to export diagnostics. The
-         * wrapper's `pause` keeps the user's preview preference: suspending
-         * preview with the LUT is not the user turning preview off. */
-        result=service_control("smartfilter-preview.sh","pause",1);
-        if(result) { fputs("LUT_OFF_FAILED preview stop incomplete\n",stderr);nx_lut_journal("disable-failed","preview stop incomplete");return result; }
+        /* Saving LUT Off restores Still output without disabling live preview:
+         * if preview is currently running, switch S2 to the 1:1 identity
+         * passthrough instead of tearing down preview with pause. */
+        int preview_on=0;
+        {
+            char backend[64]="";
+            FILE *bf=fopen("/var/run/nx300m-preview-backend","r");
+            if(bf){if(fgets(backend,sizeof backend,bf))preview_on=!strcmp(backend,"smartfilter\n")||!strcmp(backend,"smartfilter");fclose(bf);}
+        }
+        if(preview_on) {
+            result=preview_hot_off();
+            if(result) { fputs("LUT_OFF_FAILED preview passthrough sync incomplete\n",stderr);nx_lut_journal("disable-failed","preview passthrough incomplete");return result; }
+        }
         if(!access(NX_LUT_RAM_MARKER,F_OK)||nx_lut_hook_ready()) {
             result=service_control("lut-load.sh","restore",0);
             if(result) { fputs("LUT_OFF_FAILED native Still restore incomplete\n",stderr);nx_lut_journal("disable-failed","still restore incomplete");return result; }
         }
-        nx_lut_journal("disable","native_still_restored=true preview_processing=false");
-        puts("LUT_DISABLED native_still_restored=true preview_processing=false");return 0;
+        nx_lut_journal("disable",preview_on?"native_still_restored=true preview_processing=passthrough":"native_still_restored=true preview_processing=false");
+        printf("LUT_DISABLED native_still_restored=true preview_processing=%s\n",preview_on?"passthrough":"false");return 0;
     }
     if (!strcmp(argv[1],"off") || !strcmp(argv[1],"stock")) {
         unsigned int generation,strength;char path[256];
@@ -568,6 +609,10 @@ int main(int argc,char **argv) {
     }
     if (argc>=2 && (!strcmp(argv[1],"ready") || !strcmp(argv[1],"liveview-ready"))) return action(argc,argv);
     if (argc>=2 && !strcmp(argv[1],"stage-state")) return stage_state();
+    /* The preview wrapper already owns its control lock. Generating a
+     * private identity table does not need the shared engine lock. */
+    if(argc>=2&&!strcmp(argv[1],"write-identity"))
+        return argc==3&&argv[2][0]?write_identity_d4lut_file(argv[2]):2;
     /* Panel and HTTP requests share the same private runtime state. */
     int lock=nx_lut_lock(0,1);if (lock<0) return 4;
     int result=action(argc,argv);close(lock);return result;

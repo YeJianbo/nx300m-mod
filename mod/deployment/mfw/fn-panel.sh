@@ -9,7 +9,12 @@ ROOT=$(CDPATH= cd -P "${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}" && pwd -P)
 # The RAM state log dies with the camera; this panel's stderr must survive on
 # the card so an unresponsive physical boot can still be diagnosed.
 if [ -n "${NX_FN_KEY_LOG:-}" ]; then
-    fn_log_dir=$(dirname "$NX_FN_KEY_LOG")
+    # Split the path in the shell: one less process on the key path.
+    case $NX_FN_KEY_LOG in
+        */*) fn_log_dir=${NX_FN_KEY_LOG%/*} ;;
+        *) fn_log_dir=. ;;
+    esac
+    [ -n "$fn_log_dir" ] || fn_log_dir=/
     if [ -d "$fn_log_dir" ] && [ -w "$fn_log_dir" ]; then
         exec >>"$NX_FN_KEY_LOG" 2>&1
         printf '%s fn panel launcher start root=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$ROOT"

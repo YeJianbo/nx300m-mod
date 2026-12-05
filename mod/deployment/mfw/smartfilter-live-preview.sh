@@ -41,6 +41,32 @@ if [ "$command" = sync ] &&
         /tmp/nx300m-smartfilter-preview.uncertain \
         "${NX_SF_PROBE_FIXTURE:-0}"
 fi
+# HUD sync-ram fast path: the resident preview is already valid and the engine
+# composed this table in RAM. The launcher repeats every check below natively
+# (RAM asset ownership/length/look/selection, source identity, media and
+# preview serialization, guard, fps preference) and reuses one private job, so
+# the per-step shell forks and the mktemp copy of four control assets vanish.
+# Diagnostic marker layouts keep the shell path authoritative.
+if [ "$command" = sync-ram ] &&
+   [ -f "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ ! -L "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ -x "$sync_here/bin/smartfilter_probe_launcher.arm" ] &&
+   [ -f "$sync_here/bin/ram_asset_verify.arm" ] &&
+   [ ! -L "$sync_here/bin/ram_asset_verify.arm" ] &&
+   [ -x "$sync_here/bin/ram_asset_verify.arm" ] &&
+   [ ! -e "$sync_here/IPCS_OPEN_DIAGNOSTIC" ] &&
+   [ ! -L "$sync_here/IPCS_OPEN_DIAGNOSTIC" ] &&
+   [ ! -e "$sync_here/IPCS_SESSION_PREVIEW" ] &&
+   [ ! -L "$sync_here/IPCS_SESSION_PREVIEW" ]; then
+    unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH ENV BASH_ENV
+    exec "$sync_here/bin/smartfilter_probe_launcher.arm" --sync-ram \
+        "$sync_here" /tmp/nx300m-sf-job.syncram \
+        "${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}" \
+        "${NX300M_MOD_SOURCE_ID:-}" \
+        "${NX_STATE_DIR:-/tmp/nx300m-mfw/state}" \
+        /tmp/nx300m-smartfilter-preview.uncertain \
+        "${NX_SF_PROBE_FIXTURE:-0}"
+fi
 uid=$(id -u)
 [ "$uid" = 0 ] || fail 'root required'
 [ "$(uname -m)" = armv7l ] || fail 'native ARMv7 required'
@@ -194,7 +220,13 @@ fi
 if [ "$command" = enable-s2 ]; then
     engine=$HERE/bin/lut_engine.arm
     [ -f "$engine" ] && [ ! -L "$engine" ] && [ -x "$engine" ] || fail 'LUT selection backend unavailable'
-    NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$engine" activate || fail 'selected photo LUT could not be activated'
+    activate_rc=0
+    NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$engine" activate || activate_rc=$?
+    case $activate_rc in
+        0) ;;
+        6|75) exit "$activate_rc" ;;
+        *) fail 'selected photo LUT could not be activated' ;;
+    esac
 fi
 [ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
 exec 9>/tmp/nx300m-smartfilter-preview.lock
@@ -249,6 +281,17 @@ case $command in
             # frame boundary. Anything else falls back to the full transaction
             # inside the loader, so first install and recovery stay guarded.
             [ "$command" != sync ] || operation=hot-apply
+        elif [ "$command" = enable-s2 ]; then
+            # No Look saved yet: arm S2 directly with an identity passthrough
+            # table (strength=100) so liveview preview works independently
+            # without requiring the user to apply a LUT first.
+            [ -x "$HERE/bin/lut_engine.arm" ] || fail 'lut engine unavailable for identity preview'
+            "$HERE/bin/lut_engine.arm" write-identity "$job/table.d4lut" || fail 'cannot generate identity LUT table'
+            chmod 400 "$job/table.d4lut" || fail 'cannot secure identity LUT table'
+            table=$job/table.d4lut
+            look=identity
+            strength=100
+            operation=apply
         fi ;;
     sync-ram)
         # HUD live preview: the engine composed this table in RAM. It must not
@@ -258,15 +301,23 @@ case $command in
         ram_look=/var/run/nx300m-lut-preview-look
         for ram_asset in "$ram_table" "$ram_look"; do
             [ -f "$ram_asset" ] && [ ! -L "$ram_asset" ] || fail 'HUD preview asset missing or linked'
-            [ "$(stat -c '%u' "$ram_asset")" = "$uid" ] || fail 'HUD preview asset has a foreign owner'
         done
-        [ "$(stat -c '%s' "$ram_table")" = 4380 ] || fail 'HUD preview table size is invalid'
+        # One stat for owner and size instead of two: this branch runs on every
+        # viewfinder step and each stat is a fork on the camera. Both values are
+        # still checked exactly.
+        ram_meta=$(stat -c '%u:%s' "$ram_table") || fail 'cannot inspect HUD preview table'
+        case $ram_meta in
+            "$uid":4380) ;;
+            "$uid":*) fail 'HUD preview table size is invalid' ;;
+            *) fail 'HUD preview asset has a foreign owner' ;;
+        esac
+        [ "$(stat -c '%u' "$ram_look")" = "$uid" ] || fail 'HUD preview asset has a foreign owner'
         IFS= read -r look < "$ram_look" || fail 'invalid HUD preview look'
         case $look in ''|*[!a-z0-9_-]*) fail 'invalid HUD preview look' ;; esac
         [ "${#look}" -le 63 ] || fail 'HUD preview look too long'
         [ "$(wc -l < "$ram_look")" -eq 1 ] || fail 'invalid HUD preview look'
         strength=
-        selection=/var/run/nx300m-lut-selection
+        selection=/var/run/nx300m-lut-preview-selection
         [ -f "$selection" ] && [ ! -L "$selection" ] || fail 'invalid current selection'
         read -r generation selected strength extra < "$selection" || fail 'invalid current selection'
         [ -z "${extra:-}" ] || fail 'unexpected selection fields'
@@ -280,18 +331,34 @@ esac
 if [ -n "$table" ]; then
     [ -f "$table" ] && [ ! -L "$table" ] || fail 'compiled LUT table is missing or linked; preview was not updated'
     before=$(stat -c '%d:%i:%s:%Y' "$table") || fail 'cannot inspect LUT table'
-    table_root=$source_root
-    case $command in
-        test-monochrome|test-monochrome-timing) table_root=$HERE ;;
-        sync-ram) table_root=/var/run ;;
-    esac
-    "$copy_tool" --copy "$table_root" "$job" 400 4380 "${table#"$table_root"/}" table.d4lut || fail 'RAM table copy differs or LUT size is invalid'
-    copied_identity=$(stat -c '%d:%i:%s:%Y' "$table" "$source_root") || fail 'cannot inspect copied LUT source'
-    set -- $copied_identity
-    [ "$#" -eq 2 ] || fail 'incomplete copied LUT identity'
-    copied_source_id=${2%:*}; copied_source_id=${copied_source_id%:*}
-    [ "$1" = "$before" ] && [ "$copied_source_id" = "$source_id" ] || fail 'source changed while copying LUT'
-    sf_stage table-ready
+    if [ "$command" = sync-ram ]; then
+        # The HUD composed this table in /var/run and already checked owner,
+        # type, 4380-byte size and the selection pointing at it. Copying those
+        # same bytes into the job dir cost one extra process and one 4380-byte
+        # memcpy per viewfinder step. The loader reads and validates the file
+        # itself (open + fstat + table_valid), so hand it the original path and
+        # keep the identity re-read below to prove nothing changed meanwhile.
+        table_path=$table
+        after=$(stat -c '%d:%i:%s:%Y' "$table") || fail 'cannot re-inspect LUT table'
+        [ "$before" = "$after" ] || fail 'RAM table changed while preparing LUT'
+        sf_stage table-ready
+    elif [ "$table" = "$job/table.d4lut" ]; then
+        table_path=$table
+        sf_stage table-ready
+    else
+        table_root=$source_root
+        case $command in
+            test-monochrome|test-monochrome-timing) table_root=$HERE ;;
+        esac
+        "$copy_tool" --copy "$table_root" "$job" 400 4380 "${table#"$table_root"/}" table.d4lut || fail 'RAM table copy differs or LUT size is invalid'
+        copied_identity=$(stat -c '%d:%i:%s:%Y' "$table" "$source_root") || fail 'cannot inspect copied LUT source'
+        set -- $copied_identity
+        [ "$#" -eq 2 ] || fail 'incomplete copied LUT identity'
+        copied_source_id=${2%:*}; copied_source_id=${copied_source_id%:*}
+        [ "$1" = "$before" ] && [ "$copied_source_id" = "$source_id" ] || fail 'source changed while copying LUT'
+        table_path=$job/table.d4lut
+        sf_stage table-ready
+    fi
 fi
 set -- "$operation" --pid "$camera_pid" --blob "$job/blob.bin"
 case $command in
@@ -305,7 +372,7 @@ if [ "$open_diagnostic" = 1 ]; then
         enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --session "$session_preview" --calltrace 0 ;;
     esac
 fi
-[ -z "$table" ] || set -- "$@" --table "$job/table.d4lut" --look "$look" --strength "$strength"
+[ -z "$table" ] || set -- "$@" --table "$table_path" --look "$look" --strength "$strength"
 [ "$fixture" != 1 ] || set -- "$@" --fixture
 if [ "$command" = diag-export ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
     [ "$NX_FN_KEY_LOG" = "$expected_diag_log" ] || fail 'diagnostic log belongs to another source'
@@ -359,6 +426,15 @@ if [ "$rc" -ne 0 ]; then
         else
             printf '失败原因仅保留 RAM=%s/failure.log。\n' "$job" >&2
         fi
+    fi
+    if [ "$command" = enable-s2 ] && [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        case $rc in 6|75) exit "$rc" ;; esac
+    fi
+    if [ "$command" = enable-s2-stock ] && [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        # Same transient window, other entry: the stock S2 path used to fold its
+        # rc 6/75 into 1, which made the boot/panel retry dead code for it. The
+        # guard check still blocks any retry past an uncertain tracer state.
+        case $rc in 6|75) exit "$rc" ;; esac
     fi
     fail "操作失败或超时 rc=$rc；未自动重试，RAM=$job"
 fi

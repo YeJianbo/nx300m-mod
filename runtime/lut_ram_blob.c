@@ -47,6 +47,8 @@ struct file_stamp {
 typedef char stamp_size_check[sizeof(struct file_stamp)==104?1:-1];
 typedef char stamp_size_offset_check[__builtin_offsetof(struct file_stamp,size)==48?1:-1];
 typedef char stamp_mtime_offset_check[__builtin_offsetof(struct file_stamp,mtime)==80?1:-1];
+typedef char stage_entry_size_check[sizeof(struct nx_lut_ram_stage_entry)==4712?1:-1];
+typedef char stage_hdr_size_check[sizeof(struct nx_lut_ram_stage)==16+2*4712?1:-1];
 struct table_cache {
     u32 valid, generation, branch, reads, hit;
     struct file_stamp stamp;
@@ -246,6 +248,57 @@ static void selection(struct context *s) {
 invalid:
     s->active=0;s->path[0]=0;s->generation=0;s->strength=100;
 }
+static int read_fd(int fd,void *dst,unsigned size) {
+    unsigned off=0;
+    while(off<size) {
+        int r=sys3(3,fd,(int)((char *)dst+off),(int)(size-off));
+        if(r==-4) continue;
+        if(r<=0) return 0;
+        off+=(unsigned)r;
+    }
+    return 1;
+}
+struct stage_meta {
+    u32 present, mode, mtime, mtime_ns, ctime, ctime_ns, checksum, pad;
+    unsigned long long device, inode, size;
+    char path[272];
+};
+typedef char meta_size_check[sizeof(struct stage_meta)==__builtin_offsetof(struct nx_lut_ram_stage_entry,words)?1:-1];
+static int load_staged_table(const char *path,const struct file_stamp *before,u16 *table) {
+    int fd=sys3(5,(int)NX_LUT_RAM_STAGE_PATH,0,0);
+    if(fd<0) return 0;
+    u32 hdr[4];
+    if(!read_fd(fd,hdr,sizeof hdr) || hdr[0]!=NX_LUT_RAM_STAGE_MAGIC ||
+       hdr[1]!=NX_LUT_RAM_STAGE_ABI || hdr[2] || hdr[3]) {
+        sys3(6,fd,0,0); return 0;
+    }
+    for(unsigned i=0;i<2;i++) {
+        if(i && sys3(19,fd,(int)(sizeof hdr+sizeof(struct nx_lut_ram_stage_entry)),0)<0) break;
+        struct stage_meta meta;
+        if(!read_fd(fd,&meta,sizeof meta)) break;
+        if(meta.present!=1 || meta.pad || meta.path[271]) continue;
+        if(meta.device!=before->device || meta.inode!=before->inode || meta.mode!=before->mode ||
+           meta.size!=(unsigned long long)before->size || meta.mtime!=before->mtime ||
+           meta.mtime_ns!=before->mtime_ns || meta.ctime!=before->ctime || meta.ctime_ns!=before->ctime_ns) continue;
+        if(!equal(meta.path,path)) continue;
+        unsigned table_bytes=TOTAL*(unsigned)sizeof(u16);
+        u32 pad_tail=1;
+        if(!read_fd(fd,table,table_bytes) || !read_fd(fd,&pad_tail,sizeof pad_tail) || pad_tail) break;
+        u32 expected=meta.checksum; meta.checksum=0;
+        u32 h=2166136261U;
+        const unsigned char *p=(const unsigned char *)&meta;
+        for(unsigned k=0;k<sizeof meta;k++) { h^=p[k]; h*=16777619U; }
+        p=(const unsigned char *)table;
+        for(unsigned k=0;k<table_bytes;k++) { h^=p[k]; h*=16777619U; }
+        p=(const unsigned char *)&pad_tail;
+        for(unsigned k=0;k<sizeof pad_tail;k++) { h^=p[k]; h*=16777619U; }
+        if(h!=expected) break;
+        sys3(6,fd,0,0);
+        return 1;
+    }
+    sys3(6,fd,0,0);
+    return 0;
+}
 static int load_table(struct context *s,int stock) {
     unsigned slot=stock?1:0;
     struct table_cache *cache=&table_caches[s-contexts][slot];
@@ -276,10 +329,11 @@ static int load_table(struct context *s,int stock) {
      * old table after a missing, replaced, edited or unreadable file. */
     if(!rc && before.size!=(long long)table_bytes) return 0;
     ++cache->reads;++s->stat_reads;
-    int got=read_file(path,table,table_bytes);
+    int got=(!rc && load_staged_table(path,&before,table))?(int)table_bytes:read_file(path,table,table_bytes);
     if(got==-2 && s->composed) {
         s->composed=0;append(path,s->path);rc=file_stamp(path,&before);
-        ++cache->reads;++s->stat_reads;got=read_file(path,table,table_bytes);
+        ++cache->reads;++s->stat_reads;
+        got=(!rc && load_staged_table(path,&before,table))?(int)table_bytes:read_file(path,table,table_bytes);
     }
     if(got!=(int)table_bytes) return 0;
     for(unsigned i=0;i<TOTAL;i++) if(table[i]>1023 || (i%WORDS==WORDS-1 && table[i])) return 0;
