@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Flat outline of a compact camera body, drawn from primitives so the home
+     header ships no third-party product imagery. Silhouette only: lens barrel,
+     top plate and shutter release. Fills use theme surface colors. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="156dp"
+    android:height="108dp"
+    android:viewportWidth="312"
+    android:viewportHeight="216">
+    <!-- Body -->
+    <path
+        android:fillColor="#E9E9EC"
+        android:pathData="M32,46 h248 a16,16 0 0 1 16,16 v92 a16,16 0 0 1 -16,16 h-248 a16,16 0 0 1 -16,-16 v-92 a16,16 0 0 1 16,-16 z" />
+    <!-- Top plate -->
+    <path
+        android:fillColor="#E2E2E5"
+        android:pathData="M44,46 h56 v-10 a8,8 0 0 1 8,-8 h28 a8,8 0 0 1 8,8 v10 h24 v-6 a6,6 0 0 1 6,-6 h18 a6,6 0 0 1 6,6 v6 z" />
+    <!-- Shutter release -->
+    <path
+        android:fillColor="#66666D"
+        android:pathData="M92,24 h28 a6,6 0 0 1 6,6 v4 h-40 v-4 a6,6 0 0 1 6,-6 z" />
+    <!-- Lens barrel -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#66666D"
+        android:strokeWidth="4"
+        android:pathData="M156,102 m-52,0 a52,52 0 1,0 104,0 a52,52 0 1,0 -104,0" />
+    <path
+        android:fillColor="#E2E2E5"
+        android:strokeColor="#66666D"
+        android:strokeWidth="3"
+        android:pathData="M156,102 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0" />
+    <path
+        android:fillColor="#17171A"
+        android:pathData="M156,102 m-20,0 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0" />
+    <!-- Grip -->
+    <path
+        android:fillColor="#387AFF"
+        android:pathData="M32,66 h30 a10,10 0 0 1 10,10 v58 a10,10 0 0 1 -10,10 h-30 a10,10 0 0 1 -10,-10 v-58 a10,10 0 0 1 10,-10 z" />
+    <!-- Mode dial -->
+    <path
+        android:fillColor="#66666D"
+        android:pathData="M244,46 m-12,0 a12,12 0 1,0 24,0 a12,12 0 1,0 -24,0" />
+</vector>

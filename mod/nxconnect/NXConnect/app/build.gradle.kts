@@ -25,8 +25,8 @@ android {
         targetSdk = 35
         testInstrumentationRunner = "com.nxwa.nxconnect.GalleryInteractionProbe"
         // 版本规则：<主>.<次>.<修订>；每加一次功能或修一批 bug 就把 versionCode +1
-        versionCode = 91
-        versionName = "0.23.0"
+        versionCode = 92
+        versionName = "0.23.1"
 
         externalNativeBuild {
             cmake {
@@ -142,4 +142,31 @@ dependencies {
     // 测试里用 JDK 内置 HttpServer 模拟相机端，被测对象是真实的 NxCamera 实现。
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.android)
+}
+
+/*
+ * CXO FilmPack 的 films.json 只有一份真源：vendored 上游
+ * third_party/cxo-filmpack/app/src/main/assets/。此前这里另存了一份手抄副本，
+ * 两份都是 54831 字节，任何一侧更新都会静默漂移。现在打包时从上游 stage 进来，
+ * 本地目录里不再保留副本；改胶片清单只改上游那一份。
+ *
+ * 走额外 assets 源目录，并给资源合并和 Lint 挂依赖：AGP 的
+ * addGeneratedSourceDirectory 会接管任务输出属性，任务自己的 into() 再读该属性
+ * 就报 "querying ... before task has completed"；而 srcDir(TaskProvider) 不会
+ * 把依赖带进 merge 任务图。
+ */
+val cxoFilmAssetsDir = layout.buildDirectory.dir("generated/cxo-film-assets")
+val stageCxoFilmCatalog = tasks.register<Sync>("stageCxoFilmCatalog") {
+    from(rootProject.layout.projectDirectory
+        .dir("../third_party/cxo-filmpack/app/src/main/assets/films.json")) {
+        into("cxo-filmpack")
+    }
+    into(cxoFilmAssetsDir)
+}
+android.sourceSets.getByName("main").assets.srcDir(cxoFilmAssetsDir)
+tasks.matching {
+    (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
+        it.name.contains("lint", ignoreCase = true)
+}.configureEach {
+    dependsOn(stageCxoFilmCatalog)
 }

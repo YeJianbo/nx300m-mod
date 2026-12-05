@@ -1,16 +1,10 @@
-# 首页设备照片
+# 首页设备示意图
 
-`app/src/main/res/drawable-nodpi/home_device_photo.jpg` 使用三星官方发布的 NX300 白色机身正面产品照片，保留原始 Samsung Electronics LiVE 水印。照片中的设备是 NX300；首页设备名称仍按实际连接或已保存的型号显示。
+首页标题区使用 `app/src/main/res/drawable/home_device_cutout.xml`，是一张由基本几何图形拼出的紧凑相机轮廓：机身、顶盖、快门、镜头、握把与模式转盘。它不含三星产品照片、Samsung 标识或任何第三方图像素材，以项目自身主题色绘制，按项目根许可证发布。
 
-- 来源：Samsung Newsroom Korea。
-- 文章：〈”모던한 감성의 레트로 디자인!” NX300 디자이너 스토리〉，2013-01-07。
-- 页面：https://news.samsung.com/kr/3848
-- 原图：https://img.kr.news.samsung.com/kr/wp-content/uploads/2013/01/NX300_14.jpg
-- 核对日期：2026-10-23。
+示意图只表达"这是一台相机"，不指认具体机型。首页设备名称按实际连接或已保存的型号显示。
 
-产品照片及 Samsung 标识的权利归三星电子及相关权利人。本项目未将该第三方照片标为原创或 AGPL 授权素材。Samsung、NX300 和 NX300M 名称用于说明兼容设备。
-
-首页实际使用 `home_device_cutout.png`：2026-10-23 通过内置 imagegen 编辑上述照片，去除白色背景、地面倒影及机身轮廓之外的水印，输出透明背景。编辑要求保留正面机身、镜头、材质与标记；该衍生图片不属于未修改的原始照片。原始 JPEG 保留供来源核对。
+此前的 `drawable-nodpi/home_device_photo.jpg`（Samsung Newsroom Korea 发布的 NX300 产品照，2013-01-07，https://news.samsung.com/kr/3848）及其去背衍生图 `home_device_cutout.png` 已于 2026-12-04 从仓库移除：产品照权利归三星电子及相关权利人，公开再分发缺少明确许可依据。
 
 # CXO FilmPack
 
