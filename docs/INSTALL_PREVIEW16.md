@@ -24,7 +24,7 @@
 powershell -ExecutionPolicy Bypass -File .\update-card.ps1 -CardPath H:\
 ```
 
-升级入口支持 `preview.15` 和 12 月 5 日靠右浮层测试版。更早版本请先升级到 `preview.15`。
+从 `preview.15` 可直接升级。更早版本请先升级到 `preview.15`。
 
 ## 已装 MFW，新卡第一次装 MOD
 
