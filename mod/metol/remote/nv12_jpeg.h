@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "jpeg8/jpeglib.h"
+/* jpeglib.h only pulls jerror.h under JPEG_INTERNALS, but the destination
+ * manager needs ERREXIT and JERR_OUT_OF_MEMORY. */
+#include "jpeg8/jerror.h"
 
 typedef char nv12_jpeg_version[JPEG_LIB_VERSION==80?1:-1];
 typedef char nv12_jpeg_compress_size[sizeof(struct jpeg_compress_struct)==432?1:-1];
@@ -54,9 +57,11 @@ static void nv12_jpeg_init_destination(j_compress_ptr cinfo) {
     }
     output->size=0;output->failed=0;
     if (!output->data) {
+        /* Returning a NULL next_output_byte lets libjpeg's ERREXIT-on-full
+         * macro write through the null pointer. Fail through the normal error
+         * path so setjmp unwinds and the caller frees the context. */
         output->failed=1;
-        output->pub.next_output_byte=NULL;
-        output->pub.free_in_buffer=0;
+        ERREXIT(cinfo,JERR_OUT_OF_MEMORY);
         return;
     }
     output->pub.next_output_byte=output->data;
@@ -67,7 +72,11 @@ static boolean nv12_jpeg_empty_output(j_compress_ptr cinfo) {
     if (output->failed||!output->data||output->capacity>((size_t)-1)/2) return FALSE;
     size_t used=output->capacity,next=output->capacity*2;
     unsigned char *grown=realloc(output->data,next);
-    if (!grown) {output->failed=1;return FALSE;}
+    if (!grown) {
+        output->failed=1;
+        ERREXIT(cinfo,JERR_OUT_OF_MEMORY);
+        return FALSE;
+    }
     output->data=grown;output->capacity=next;
     output->pub.next_output_byte=output->data+used;
     output->pub.free_in_buffer=next-used;
@@ -78,79 +87,121 @@ static void nv12_jpeg_term_destination(j_compress_ptr cinfo) {
     output->size=output->capacity-output->pub.free_in_buffer;
 }
 
+/* Persistent compression state and scratch planes reused across liveview frames
+ * so steady-state streaming pays zero heap churn and skips rebuilding DQT/DHT
+ * tables when dimensions and quality stay unchanged. */
+struct nv12_jpeg_encoder {
+    struct jpeg_compress_struct cinfo;
+    struct nv12_jpeg_error error;
+    struct nv12_jpeg_output output;
+    unsigned char *scaled;
+    size_t scaled_cap;
+    unsigned char *cb;
+    unsigned char *cr;
+    size_t chroma_cap;
+    int created;
+    int configured;
+    unsigned last_w;
+    unsigned last_h;
+    int last_quality;
+};
+
+static int nv12_jpeg_ensure(unsigned char **buf,size_t *cap,size_t need) {
+    if (need<=*cap) return 1;
+    unsigned char *grown=realloc(*buf,need);
+    if (!grown) return 0;
+    *buf=grown;*cap=need;return 1;
+}
+
+static void nv12_jpeg_encoder_free(struct nv12_jpeg_encoder *enc) {
+    if (!enc) return;
+    if (enc->created) jpeg_destroy_compress(&enc->cinfo);
+    free(enc->output.data);
+    free(enc->scaled);
+    free(enc->cb);
+    memset(enc,0,sizeof *enc);
+}
+
 /* 2x2 average: one output Y per four input Y, one output CbCr per four input
- * chroma samples.  Output is still tightly packed NV12. */
-static int nv12_downsample_2x2(const unsigned char *source,unsigned width,unsigned height,
-                               unsigned char **result,unsigned *out_width,unsigned *out_height) {
+ * chroma samples.  Output is still tightly packed NV12 in a reusable buffer. */
+static int nv12_downsample_2x2_into(const unsigned char *source,unsigned width,unsigned height,
+                                    unsigned char **buf,size_t *cap,unsigned *out_width,unsigned *out_height) {
     if ((width&1U)||(height&1U)||width<2||height<2) return 0;
     unsigned w=width/2,h=height/2;
     if ((w&1U)||(h&1U)) return 0;
     size_t luma=(size_t)w*h,chroma=(size_t)w*(h/2);
-    unsigned char *out=malloc(luma+chroma);
-    if (!out) return 0;
-    const unsigned char *y=source,*c=source+(size_t)width*height;
-    for (unsigned oy=0;oy<h;oy++) for (unsigned ox=0;ox<w;ox++) {
-        size_t at=(size_t)(oy*2)*width+ox*2;
-        unsigned sum=(unsigned)y[at]+y[at+1]+y[at+width]+y[at+width+1];
-        out[(size_t)oy*w+ox]=(unsigned char)((sum+2)/4);
+    if (!nv12_jpeg_ensure(buf,cap,luma+chroma)) return 0;
+    unsigned char *out=*buf;
+    const unsigned char *y0=source,*y1=source+width;
+    unsigned char *dy=out;
+    for (unsigned oy=0;oy<h;oy++) {
+        for (unsigned ox=0;ox<w;ox++,y0+=2,y1+=2) {
+            unsigned sum=(unsigned)y0[0]+y0[1]+y1[0]+y1[1];
+            *dy++=(unsigned char)((sum+2)>>2);
+        }
+        y0+=width;y1+=width;
     }
     unsigned cw=width/2;
-    for (unsigned oy=0;oy<h/2;oy++) for (unsigned ox=0;ox<w/2;ox++) {
-        size_t at=((size_t)(oy*2)*cw+ox*2)*2;
-        unsigned cb=(unsigned)c[at]+c[at+2]+c[at+cw*2]+c[at+cw*2+2];
-        unsigned cr=(unsigned)c[at+1]+c[at+3]+c[at+cw*2+1]+c[at+cw*2+3];
-        size_t target=luma+(size_t)oy*w+ox*2;
-        out[target]=(unsigned char)((cb+2)/4);
-        out[target+1]=(unsigned char)((cr+2)/4);
+    size_t c_stride=(size_t)cw*2;
+    const unsigned char *c0=source+(size_t)width*height,*c1=c0+c_stride;
+    unsigned char *dc=out+luma;
+    for (unsigned oy=0;oy<h/2;oy++) {
+        for (unsigned ox=0;ox<w/2;ox++,c0+=4,c1+=4) {
+            unsigned cb=(unsigned)c0[0]+c0[2]+c1[0]+c1[2];
+            unsigned cr=(unsigned)c0[1]+c0[3]+c1[1]+c1[3];
+            *dc++=(unsigned char)((cb+2)>>2);
+            *dc++=(unsigned char)((cr+2)>>2);
+        }
+        c0+=c_stride;c1+=c_stride;
     }
-    *result=out;*out_width=w;*out_height=h;return 1;
+    *out_width=w;*out_height=h;return 1;
 }
 
-/* Encode NV12 to a malloc'd JPEG.  Returns 1 on success; caller frees *data. */
-static int nv12_jpeg_encode(const unsigned char *source,unsigned width,unsigned height,
-                            int quality,int downsample,unsigned char **data,unsigned long *size) {
-    unsigned char *scaled=NULL;
-    const unsigned char *y=source;
-    unsigned w=width,h=height;
-    if (!data||!size) return 0;
-    *data=NULL;*size=0;
-    if (downsample) {
-        if (!nv12_downsample_2x2(source,width,height,&scaled,&w,&h)) return 0;
-        y=scaled;
-    }
-    if (!w||!h||(w&1U)||(h&1U)) {free(scaled);return 0;}
+/* Encode NV12 reusing encoder tables and buffers. On success, *data points to
+ * enc->output.data (valid until the next call or nv12_jpeg_encoder_free). */
+static int nv12_jpeg_run_cinfo(struct nv12_jpeg_encoder *enc,const unsigned char *y,
+                               unsigned w,unsigned h,int clamped_quality) {
     unsigned cw=w/2,ch=h/2;
-    const unsigned char *c=y+(size_t)w*h;
-    unsigned char *cb=malloc((size_t)cw*ch),*cr=malloc((size_t)cw*ch);
-    if (!cb||!cr) {free(scaled);free(cb);free(cr);return 0;}
-    for (unsigned row=0;row<ch;row++) for (unsigned column=0;column<cw;column++) {
-        size_t at=((size_t)row*cw+column)*2;
-        cb[(size_t)row*cw+column]=c[at];
-        cr[(size_t)row*cw+column]=c[at+1];
+    struct jpeg_compress_struct *cinfo=&enc->cinfo;
+    if (setjmp(enc->error.jump)) {
+        enc->configured=0;
+        if (enc->created) jpeg_abort_compress(cinfo);
+        return 0;
     }
-    struct nv12_jpeg_context *context=calloc(1,sizeof *context);
-    if (!context) {free(scaled);free(cb);free(cr);return 0;}
-    struct jpeg_compress_struct *cinfo=&context->cinfo;
-    cinfo->err=jpeg_std_error(&context->error.pub);
-    context->error.pub.error_exit=nv12_jpeg_error_exit;
-    context->error.pub.output_message=nv12_jpeg_silent;
-    context->output.pub.init_destination=nv12_jpeg_init_destination;
-    context->output.pub.empty_output_buffer=nv12_jpeg_empty_output;
-    context->output.pub.term_destination=nv12_jpeg_term_destination;
-    int ok=0;
-    if (setjmp(context->error.jump)) goto done;
-    jpeg_create_compress(cinfo);
-    context->created=1;
-    cinfo->dest=&context->output.pub;
-    cinfo->image_width=w;cinfo->image_height=h;cinfo->input_components=3;
-    cinfo->in_color_space=JCS_YCbCr;
-    jpeg_set_defaults(cinfo);
-    jpeg_set_quality(cinfo,quality<1?1:quality>100?100:quality,TRUE);
-    cinfo->raw_data_in=TRUE;
-    /* Chroma is already subsampled; fancy downsampling would make JPEG8
-     * request 16x16 chroma DCT blocks from raw_data_in. */
-    cinfo->do_fancy_downsampling=FALSE;
-    cinfo->dct_method=JDCT_ISLOW;
+    int need_setup=!enc->created||!enc->configured||enc->last_w!=w||enc->last_h!=h||
+                   enc->last_quality!=clamped_quality;
+    if (need_setup) {
+        if (enc->created) {
+            jpeg_destroy_compress(cinfo);
+            memset(cinfo,0,sizeof *cinfo);
+            enc->created=0;
+            enc->configured=0;
+        }
+        cinfo->err=jpeg_std_error(&enc->error.pub);
+        enc->error.pub.error_exit=nv12_jpeg_error_exit;
+        enc->error.pub.output_message=nv12_jpeg_silent;
+        enc->output.pub.init_destination=nv12_jpeg_init_destination;
+        enc->output.pub.empty_output_buffer=nv12_jpeg_empty_output;
+        enc->output.pub.term_destination=nv12_jpeg_term_destination;
+        jpeg_create_compress(cinfo);
+        enc->created=1;
+        cinfo->dest=&enc->output.pub;
+        cinfo->image_width=w;cinfo->image_height=h;cinfo->input_components=3;
+        cinfo->in_color_space=JCS_YCbCr;
+        jpeg_set_defaults(cinfo);
+        jpeg_set_quality(cinfo,clamped_quality,TRUE);
+        cinfo->raw_data_in=TRUE;
+        /* Chroma is already subsampled; fancy downsampling would make JPEG8
+         * request 16x16 chroma DCT blocks from raw_data_in. */
+        cinfo->do_fancy_downsampling=FALSE;
+        /* Live view is the only consumer: integer DCT is visually identical at
+         * these sizes and markedly cheaper on ARMv7 soft float. */
+        cinfo->dct_method=JDCT_IFAST;
+        enc->last_w=w;enc->last_h=h;enc->last_quality=clamped_quality;
+        enc->configured=1;
+    } else {
+        cinfo->dest=&enc->output.pub;
+    }
     jpeg_start_compress(cinfo,TRUE);
     {
         /* libjpeg 8 requires one complete iMCU row per jpeg_write_raw_data
@@ -159,7 +210,7 @@ static int nv12_jpeg_encode(const unsigned char *source,unsigned width,unsigned 
                  cr_rows[MAX_SAMP_FACTOR*DCTSIZE];
         JSAMPARRAY planes[3]={y_rows,cb_rows,cr_rows};
         unsigned v=cinfo->max_v_samp_factor;
-        if (v<1||v>MAX_SAMP_FACTOR) goto done;
+        if (v<1||v>MAX_SAMP_FACTOR) { jpeg_abort_compress(cinfo); enc->configured=0; return 0; }
         unsigned lines=v*DCTSIZE,chroma_lines=lines/2;
         for (unsigned row=0;row<h;row+=lines) {
             for (unsigned j=0;j<lines;j++) {
@@ -168,22 +219,61 @@ static int nv12_jpeg_encode(const unsigned char *source,unsigned width,unsigned 
             }
             for (unsigned j=0;j<chroma_lines;j++) {
                 unsigned source_row=row/2+j<ch?row/2+j:ch-1;
-                cb_rows[j]=(JSAMPROW)(cb+(size_t)source_row*cw);
-                cr_rows[j]=(JSAMPROW)(cr+(size_t)source_row*cw);
+                cb_rows[j]=(JSAMPROW)(enc->cb+(size_t)source_row*cw);
+                cr_rows[j]=(JSAMPROW)(enc->cr+(size_t)source_row*cw);
             }
-            if (jpeg_write_raw_data(cinfo,planes,lines)!=lines) goto done;
+            if (jpeg_write_raw_data(cinfo,planes,lines)!=lines) {
+                jpeg_abort_compress(cinfo);enc->configured=0;return 0;
+            }
         }
     }
     jpeg_finish_compress(cinfo);
-    ok=1;
-done:
-    if (context->created) jpeg_destroy_compress(cinfo);
-    if (ok&&!context->output.failed) {
-        *data=context->output.data;*size=context->output.size;context->output.data=NULL;
+    return !enc->output.failed&&enc->output.data!=NULL;
+}
+
+static int nv12_jpeg_encoder_encode(struct nv12_jpeg_encoder *enc,const unsigned char *source,
+                                    unsigned width,unsigned height,int quality,int downsample,
+                                    const unsigned char **data,unsigned long *size) {
+    const unsigned char *y=source;
+    unsigned w=width,h=height;
+    if (!enc||!source||!data||!size) return 0;
+    *data=NULL;*size=0;
+    if (downsample) {
+        if (!nv12_downsample_2x2_into(source,width,height,&enc->scaled,&enc->scaled_cap,&w,&h)) return 0;
+        y=enc->scaled;
     }
-    free(context->output.data);
-    free(context);
-    free(cb);free(cr);free(scaled);
-    return ok&&*data!=NULL;
+    if (!w||!h||(w&1U)||(h&1U)) return 0;
+    unsigned cw=w/2,ch=h/2;
+    size_t chroma_bytes=(size_t)cw*ch;
+    if (!nv12_jpeg_ensure(&enc->cb,&enc->chroma_cap,chroma_bytes*2)) return 0;
+    enc->cr=enc->cb+chroma_bytes;
+    {
+        const unsigned char *c=y+(size_t)w*h;
+        unsigned char *pb=enc->cb,*pr=enc->cr;
+        for (size_t i=0;i<chroma_bytes;i++,c+=2) {
+            pb[i]=c[0];
+            pr[i]=c[1];
+        }
+    }
+    int clamped_quality=quality<1?1:quality>100?100:quality;
+    if (!nv12_jpeg_run_cinfo(enc,y,w,h,clamped_quality)) return 0;
+    *data=enc->output.data; *size=enc->output.size;
+    return 1;
+}
+
+/* One-shot NV12 -> malloc'd JPEG compatibility entry. Caller frees *data. */
+static __attribute__((unused)) int nv12_jpeg_encode(
+    const unsigned char *source,unsigned width,unsigned height,
+    int quality,int downsample,unsigned char **data,unsigned long *size) {
+    struct nv12_jpeg_encoder enc={0};
+    const unsigned char *out=NULL;unsigned long out_size=0;
+    if (!data||!size) return 0;
+    *data=NULL;*size=0;
+    if (nv12_jpeg_encoder_encode(&enc,source,width,height,quality,downsample,&out,&out_size)) {
+        *data=enc.output.data;*size=out_size;
+        enc.output.data=NULL;enc.output.capacity=0;
+    }
+    nv12_jpeg_encoder_free(&enc);
+    return *data!=NULL;
 }
 #endif

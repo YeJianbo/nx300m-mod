@@ -261,6 +261,38 @@ struct mjpeg_stream {
     unsigned long frames;
     int reported;
 };
+/* One encoded frame is shared by every open stream. Each connection used to
+ * re-encode the same NV12 frame, so N viewers cost N full soft-JPEG passes on
+ * one ARMv7 core. The key is the source timestamp plus the encode parameters:
+ * a cached JPEG is only reused when all of them still match, so a new frame
+ * or a changed quality can never be served stale bytes. */
+struct mjpeg_cache_entry {
+    unsigned char *jpeg;
+    size_t size,capacity;
+    unsigned long long sec;
+    long nsec;
+    unsigned width,height;
+    int downsample;
+    int quality;
+};
+static struct mjpeg_cache_entry mjpeg_cache;
+static struct nv12_jpeg_encoder mjpeg_encoder;
+static unsigned char *mjpeg_send_buf;
+static size_t mjpeg_send_cap;
+static int mjpeg_cache_put(unsigned long long sec,long nsec,unsigned width,unsigned height,
+                           int downsample,int quality,const unsigned char *jpeg,size_t size) {
+    if (size>mjpeg_cache.capacity) {
+        unsigned char *grown=realloc(mjpeg_cache.jpeg,size);
+        if (!grown) return 0;
+        mjpeg_cache.jpeg=grown;mjpeg_cache.capacity=size;
+    }
+    memcpy(mjpeg_cache.jpeg,jpeg,size);
+    mjpeg_cache.size=size;
+    mjpeg_cache.sec=sec;mjpeg_cache.nsec=nsec;
+    mjpeg_cache.width=width;mjpeg_cache.height=height;
+    mjpeg_cache.downsample=downsample;mjpeg_cache.quality=quality;
+    return 1;
+}
 static int mjpeg_read_all(int fd,void *buffer,size_t bytes) {
     unsigned char *p=buffer;
     while (bytes) {
@@ -271,8 +303,8 @@ static int mjpeg_read_all(int fd,void *buffer,size_t bytes) {
     }
     return 1;
 }
-/* 0 unavailable/no state, 1 new frame, 2 unchanged frame. */
-static int mjpeg_read_nv12(struct mjpeg_stream *stream) {
+/* 0 unavailable/no state, 1 new frame, 2 unchanged frame, 3 shared JPEG cache hit. */
+static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     struct lcd_state state;
     if (lcd_state_read(&state)!=1) {
         if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG state unavailable\n");
@@ -290,8 +322,16 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream) {
         if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG frame stat errno=%d\n",errno);
         return 0;
     }
-    if (stream->have_frame&&(unsigned long long)before.st_mtim.tv_sec==stream->frame_sec&&
-        before.st_mtim.tv_nsec==stream->frame_nsec) return 2;
+    unsigned long long sec=(unsigned long long)before.st_mtim.tv_sec;
+    long nsec=before.st_mtim.tv_nsec;
+    if (stream->have_frame&&sec==stream->frame_sec&&nsec==stream->frame_nsec) return 2;
+    if (mjpeg_cache.jpeg&&mjpeg_cache.sec==sec&&mjpeg_cache.nsec==nsec&&
+        mjpeg_cache.width==window->video.width&&mjpeg_cache.height==window->video.height&&
+        mjpeg_cache.downsample==stream->downsample&&mjpeg_cache.quality==quality) {
+        stream->width=mjpeg_cache.width;stream->height=mjpeg_cache.height;
+        stream->frame_sec=sec;stream->frame_nsec=nsec;
+        return 3;
+    }
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
     if (fd<0) return 0;
     struct stat after;
@@ -329,41 +369,48 @@ static void mjpeg_tick(struct mg_connection *c) {
     struct mjpeg_stream *stream=c->user_data;
     if (!stream) return;
     if (c->send_mbuf.len>MJPEG_SEND_LIMIT) return;
-    int read=mjpeg_read_nv12(stream);
+    const char *quality_text=getenv("NX_REMOTE_MJPEG_QUALITY");
+    int quality=quality_text&&*quality_text?atoi(quality_text):70;
+    int read=mjpeg_read_nv12(stream,quality);
     if (read==2) return;
-    if (read!=1) {
+    if (read!=1&&read!=3) {
         if (!stream->reported) {
             fprintf(stderr,"NX_REMOTE_MJPEG source unavailable\n");
             stream->reported=1;
         }
         return;
     }
-    unsigned char *jpeg=NULL;unsigned long jpeg_size=0;
-    const char *quality_text=getenv("NX_REMOTE_MJPEG_QUALITY");
-    int quality=quality_text&&*quality_text?atoi(quality_text):70;
-    if (!nv12_jpeg_encode(stream->frame,stream->width,stream->height,quality,
-                          stream->downsample,&jpeg,&jpeg_size)) {
-        if (!stream->reported) {
-            fprintf(stderr,"NX_REMOTE_MJPEG encode failed\n");
-            stream->reported=1;
+    const unsigned char *jpeg_src=mjpeg_cache.jpeg;
+    size_t jpeg_size=mjpeg_cache.size;
+    if (read==1) {
+        const unsigned char *encoded=NULL;unsigned long encoded_size=0;
+        if (!nv12_jpeg_encoder_encode(&mjpeg_encoder,stream->frame,stream->width,stream->height,quality,
+                                      stream->downsample,&encoded,&encoded_size)) {
+            if (!stream->reported) {
+                fprintf(stderr,"NX_REMOTE_MJPEG encode failed\n");
+                stream->reported=1;
+            }
+            return;
         }
-        return;
+        jpeg_src=encoded;jpeg_size=(size_t)encoded_size;
+        (void)mjpeg_cache_put(stream->frame_sec,stream->frame_nsec,stream->width,stream->height,
+                              stream->downsample,quality,encoded,(size_t)encoded_size);
     }
     char header[256];
     int header_size=snprintf(header,sizeof header,
         "--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n",
-        MJPEG_BOUNDARY,jpeg_size);
-    if (header_size<=0||header_size>=(int)sizeof header||jpeg_size>(size_t)-1-(size_t)header_size-2) {
-        free(jpeg);return;
-    }
+        MJPEG_BOUNDARY,(unsigned long)jpeg_size);
+    if (header_size<=0||header_size>=(int)sizeof header||jpeg_size>(size_t)-1-(size_t)header_size-2) return;
     size_t total=(size_t)header_size+jpeg_size+2;
-    unsigned char *part=malloc(total);
-    if (!part) {free(jpeg);return;}
-    memcpy(part,header,(size_t)header_size);
-    memcpy(part+header_size,jpeg,jpeg_size);
-    memcpy(part+header_size+jpeg_size,"\r\n",2);
-    mg_send_http_chunk(c,(const char *)part,total);
-    free(part);free(jpeg);
+    if (total>mjpeg_send_cap) {
+        unsigned char *grown=realloc(mjpeg_send_buf,total);
+        if (!grown) return;
+        mjpeg_send_buf=grown;mjpeg_send_cap=total;
+    }
+    memcpy(mjpeg_send_buf,header,(size_t)header_size);
+    memcpy(mjpeg_send_buf+header_size,jpeg_src,jpeg_size);
+    memcpy(mjpeg_send_buf+header_size+jpeg_size,"\r\n",2);
+    mg_send_http_chunk(c,(const char *)mjpeg_send_buf,total);
     stream->have_frame=1;stream->frames++;stream->reported=0;
 }
 static void mjpeg_release(struct mg_connection *c) {
@@ -1295,5 +1342,5 @@ int main(int argc,char **argv) {
         nx_discovery_poll(media_paused);
         xw_input_watchdog();
     }
-    usb_storage_shutdown();custom_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();mg_mgr_free(&manager);xw_shutdown();return result;
+    usb_storage_shutdown();custom_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_send_buf);mjpeg_send_buf=NULL;free(mjpeg_cache.jpeg);mjpeg_cache.jpeg=NULL;mg_mgr_free(&manager);xw_shutdown();return result;
 }
