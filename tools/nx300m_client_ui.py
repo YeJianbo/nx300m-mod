@@ -996,7 +996,7 @@ class LutWorkspace(QWidget):
         self.rename_button.clicked.connect(self.rename_current)
         actions.addWidget(self.rename_button)
         self.export_button = QPushButton('导出 .cube')
-        self.export_button.clicked.connect(self.export_current)
+        self.export_button.clicked.connect(self.export_selected)
         actions.addWidget(self.export_button)
         self.edit_blend_button = QPushButton('编辑混合配方')
         self.edit_blend_button.clicked.connect(self.edit_blend)
@@ -1007,7 +1007,7 @@ class LutWorkspace(QWidget):
         actions.addWidget(self.assign_group_button)
         self.remove_button = QPushButton('删除并备份')
         self.remove_button.setObjectName('danger')
-        self.remove_button.clicked.connect(self.delete_current)
+        self.remove_button.clicked.connect(self.delete_selected)
         actions.addWidget(self.remove_button)
         actions.addStretch()
         detail_layout.addLayout(actions)
@@ -1218,6 +1218,8 @@ class LutWorkspace(QWidget):
         rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
         keys = []
         for row in rows:
+            if self.table.isRowHidden(row):
+                continue
             item = self.table.item(row, 1)
             if item is not None:
                 key = item.data(Qt.ItemDataRole.UserRole)
@@ -1841,42 +1843,114 @@ class LutWorkspace(QWidget):
         reload()
         dialog.exec()
 
-    def export_current(self):
-        if self.current_lut is None or not self.current_key:
-            QMessageBox.warning(self, '导出 LUT', '请先选择一个可读取的 LUT。')
+    def export_selected(self):
+        keys = set(self.selected_keys())
+        records = [record for record in self.records if record['key'] in keys]
+        if not records:
+            QMessageBox.warning(self, '?? LUT', '???? LUT?')
             return
-        record = next(item for item in self.records if item['key'] == self.current_key)
-        suggested = ''.join('_' if char in '<>:"/\\|?*' else char
-                            for char in record['label']).strip() or self.current_key
-        destination, _ = QFileDialog.getSaveFileName(
-            self, '导出 LUT', suggested + '.cube', '3D LUT (*.cube)')
-        if not destination:
-            return
-        try:
-            Path(destination).write_bytes(cube_bytes(self.current_lut, title=record['label']))
-            self.status.setText(f'已导出 {destination}')
-            self.log(self.status.text())
-        except OSError as error:
-            QMessageBox.critical(self, 'LUT 导出失败', str(error))
 
-    def delete_current(self):
-        if not self.current_key:
-            return
-        record = next(item for item in self.records if item['key'] == self.current_key)
-        if QMessageBox.question(
-                self, '删除 LUT',
-                f'从相机目录移除“{record["label"]}”？\n\n风格目录和 looks.txt 会先备份到电脑。'
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        key = self.current_key
-        self._run(lambda: self.backend.delete_look(self.card, self.identity, key),
-                  lambda backup: self._delete_done(key, backup),
-                  busy_message='正在备份并移除 LUT…')
+        def filename(record):
+            stem = ''.join('_' if char in '<>:"/\\|?*' or ord(char) < 32 else char
+                           for char in record['label']).strip(' .')[:100].rstrip(' .')
+            stem = stem or 'LUT'
+            if stem.split('.', 1)[0].upper() in {'CON', 'PRN', 'AUX', 'NUL',
+                    *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}:
+                stem = '_' + stem
+            return stem
 
-    def _delete_done(self, key, backup):
+        multiple = len(records) > 1
+        if multiple:
+            chosen = QFileDialog.getExistingDirectory(self, f'?? {len(records)} ? LUT')
+        else:
+            chosen, _ = QFileDialog.getSaveFileName(
+                self, '?? LUT', filename(records[0]) + '.cube', '3D LUT (*.cube)')
+        if not chosen:
+            return
+        destination = Path(chosen)
+        card, identity = self.card, self.identity
+
+        def export():
+            exported, failures = [], []
+            for record in records:
+                key = record['key']
+                try:
+                    if self.backend.volume(str(card)) != identity:
+                        raise ValueError('?????????')
+                    directory = self.backend.safe_path(card, 'nx300m-mod/looks/' + key)
+                    lut = load_card_lut(directory, record['metadata'], prefer_native=True)
+                    data = cube_bytes(lut, title=record['label'])
+                    if multiple:
+                        stem = filename(record)
+                        target = destination / (stem + '.cube')
+                        suffix = 2
+                        while True:
+                            try:
+                                output = target.open('xb')
+                                break
+                            except FileExistsError:
+                                target = destination / f'{stem} ({suffix}).cube'
+                                suffix += 1
+                        try:
+                            with output:
+                                output.write(data)
+                        except OSError:
+                            target.unlink(missing_ok=True)
+                            raise
+                    else:
+                        target = destination
+                        self.backend.write_checked(target, data)
+                    exported.append(target)
+                except (OSError, ValueError) as error:
+                    failures.append(f'{record["label"]} ({key})?{error}')
+            return exported, failures
+
+        self._run(export, lambda result: self._export_done(*result), busy_message='???? LUT?')
+
+    def _export_done(self, exported, failures):
+        if failures:
+            message = f'??? {len(exported)}/{len(exported) + len(failures)} ? LUT?'
+            for failure in failures:
+                self.log('LUT ?????' + failure)
+            QMessageBox.warning(self, '?? LUT ????' if exported else 'LUT ????',
+                                message + '\n\n' + '\n'.join(failures[:5]))
+        else:
+            destination = exported[0] if len(exported) == 1 else exported[0].parent
+            message = f'??? {len(exported)} ? LUT?{destination}'
+        self.status.setText(message)
+        self.log(message)
+
+    def delete_selected(self):
+        selected = self.selected_keys()
+        keys = [key for key in selected if key != 'nx300-adjust-base']
+        if not keys:
+            if selected:
+                QMessageBox.warning(self, '?? LUT', '?????????')
+            return
+        if len(keys) == 1:
+            record = next(item for item in self.records if item['key'] == keys[0])
+            question = f'????????{record["label"]}?????'
+        else:
+            question = f'?????????? {len(keys)} ? LUT ????'
+        if len(keys) < len(selected):
+            question += '\n?????????'
+        if QMessageBox.question(self, '?? LUT', question,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        card, identity = self.card, self.identity
+        self._run(lambda: self.backend.delete_looks(card, identity, keys),
+                  lambda backup: self._delete_done(keys, backup),
+                  busy_message='??????? LUT?')
+
+    def _delete_done(self, keys, backup):
         self.current_key = None
+        self.current_lut = None
+        for key in keys:
+            self.lut_cache.pop(key, None)
+            self.metadata_cache.pop(key, None)
         self.refresh_library()
-        self.status.setText(f'已移除 {key}。备份：{backup}')
+        self.status.setText(f'??? {len(keys)} ? LUT??? {backup}')
         self.log(self.status.text())
 
     def dragEnterEvent(self, event):

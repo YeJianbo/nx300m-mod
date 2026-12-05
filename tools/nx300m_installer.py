@@ -1489,85 +1489,107 @@ def update_blended_look(card, identity, key, amount_b, label, reference_image=No
 
 
 def delete_look(card, identity, key):
+    return delete_looks(card, identity, [key])
+
+
+def delete_looks(card, identity, keys):
+    keys = set(keys)
     original, rows = catalog(card)
-    if key == 'nx300-adjust-base':
-        raise ValueError('原图微调是基准项，不能删除。')
-    match = next((row for row in rows if row[0] == key), None)
-    if match is None:
-        raise ValueError('风格已不存在，请刷新列表。')
-    lookdir = safe_path(card, 'nx300m-mod/looks/' + key)
-    if not lookdir.is_dir():
-        raise ValueError('风格目录缺失，已停止修改目录。')
+    if 'nx300-adjust-base' in keys:
+        raise ValueError('??????????????')
+    if (not keys or not keys.issubset(row[0] for row in rows)
+            or any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}', key) for key in keys)):
+        raise ValueError('??????? ID ?????????')
+    remaining = [row for row in rows if row[0] not in keys]
+    if not remaining:
+        raise ValueError('?????????? LUT?')
+    lookdirs = [safe_path(card, 'nx300m-mod/looks/' + row[0]) for row in rows if row[0] in keys]
+    if any(not directory.is_dir() for directory in lookdirs):
+        raise ValueError('?????????????')
+    if volume(str(card)) != identity:
+        raise ValueError('?????????')
+
+    catalog_path = safe_path(card, 'nx300m-mod/looks.txt')
+    replacement = ('\n'.join('|'.join(row) for row in remaining) + '\n').encode('utf-8')
+    changes = {catalog_path: (original, replacement)}
+    cycle_path = safe_path(card, 'nx300m-mod/looks-cycle.txt')
+    if cycle_path.is_file():
+        cycle_original = cycle_path.read_bytes()
+        cycle_lines = cycle_original.decode('utf-8-sig').splitlines(keepends=True)
+        cycle_remaining = [line for line in cycle_lines if line.split('|', 1)[0] not in keys]
+        if cycle_lines != cycle_remaining:
+            changes[cycle_path] = (cycle_original, ''.join(cycle_remaining).encode('utf-8'))
     groups_original, groups_state = _read_lut_groups(card, rows)
-    camera_group_path = safe_path(card, LUT_GROUPS_CAMERA)
-    camera_groups_original = (
-        camera_group_path.read_bytes() if camera_group_path.is_file() else None)
-    groups_replacement = None
-    if key in groups_state['members']:
-        del groups_state['members'][key]
-        groups_replacement = groups_state
+    if keys.intersection(groups_state['members']):
+        groups_state['members'] = {key: groups for key, groups in groups_state['members'].items() if key not in keys}
+        group_path = safe_path(card, LUT_GROUPS)
+        camera_group_path = safe_path(card, LUT_GROUPS_CAMERA)
+        changes[group_path] = (groups_original, (json.dumps(groups_state, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+        changes[camera_group_path] = (
+            camera_group_path.read_bytes() if camera_group_path.is_file() else None,
+            _lut_group_camera_data(groups_state))
+    favorites = favorite_keys(card)
+    favorites_before = favorites_snapshot(card) if keys & favorites else None
+    ordered_favorites = [row[0] for row in remaining if row[0] in favorites]
+
     backup = BASE / 'backups' / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-lut-delete-' + uuid.uuid4().hex[:6])
     backup.mkdir(parents=True)
-    shutil.copytree(lookdir, backup / key)
-    write_checked(backup / 'looks.txt', original)
-    if groups_original is not None:
-        write_checked(backup / 'lut-groups.json', groups_original)
-        if camera_groups_original is not None:
-            write_checked(backup / 'lut-groups.txt', camera_groups_original)
-    remaining = [row for row in rows if row[0] != key]
-    replacement = ('\n'.join('|'.join(row) for row in remaining) + '\n').encode('utf-8')
-    if volume(str(card)) != identity or catalog(card)[0] != original:
-        raise ValueError('存储卡或风格目录发生变化，请重新操作。')
-    favorites = favorite_keys(card)
-    favorites_before = favorites_snapshot(card)
-    favorites_changed = False
-    catalog_written = False
-    groups_written = False
-    camera_groups_written = False
+    for directory in lookdirs:
+        shutil.copytree(directory, backup / directory.name)
+    for target, (before, _) in changes.items():
+        if before is not None:
+            write_checked(backup / target.name, before)
+    if favorites_before is not None:
+        for slot, data in favorites_before['slots'].items():
+            if data is not None:
+                write_checked(backup / favorites_slot_path(card, slot).name, data)
+        if favorites_before['legacy'] is not None:
+            write_checked(backup / 'lut-favorites', favorites_before['legacy'])
+
+    if volume(str(card)) != identity or any(
+            (target.read_bytes() if target.is_file() else None) != before
+            for target, (before, _) in changes.items()):
+        raise ValueError('???????????????????')
+    if favorites_before is not None and favorites_snapshot(card) != favorites_before:
+        raise ValueError('??????????????')
+
+    attempted = []
+    favorites_attempted = False
     try:
-        write_checked(safe_path(card, 'nx300m-mod/looks.txt'), replacement)
-        catalog_written = True
-        if catalog(card)[1] != remaining:
-            raise OSError('LUT 目录回读不一致。')
-        if groups_replacement is not None:
-            group_path = safe_path(card, LUT_GROUPS)
-            group_path.parent.mkdir(parents=True, exist_ok=True)
-            write_checked(
-                group_path,
-                (json.dumps(groups_replacement, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
-            groups_written = True
-            write_checked(camera_group_path, _lut_group_camera_data(groups_replacement))
-            camera_groups_written = True
-            if lut_groups(card) != groups_replacement:
-                raise OSError('LUT 分组回读不一致。')
-            if camera_group_path.read_bytes() != _lut_group_camera_data(groups_replacement):
-                raise OSError('相机端 LUT 分组回读不一致。')
-        if key in favorites:
-            favorites.discard(key)
-            favorites_write_body(card,
-                                 ''.join(row[0] + '\n' for row in remaining
-                                         if row[0] in favorites).encode('ascii'))
-            favorites_changed = True
-            if key in favorite_keys(card):
-                raise OSError('收藏状态回读不一致。')
-    except Exception:
-        if catalog_written:
-            write_checked(safe_path(card, 'nx300m-mod/looks.txt'), original)
-        if groups_written:
-            write_checked(safe_path(card, LUT_GROUPS), groups_original or b'')
-        if camera_groups_written:
-            if camera_groups_original is None:
-                camera_group_path.unlink(missing_ok=True)
-            else:
-                write_checked(camera_group_path, camera_groups_original)
-        if favorites_changed:
-            favorites_restore(card, favorites_before)
+        for target, (_, after) in changes.items():
+            attempted.append(target)
+            write_checked(target, after)
+        if favorites_before is not None:
+            favorites_attempted = True
+            favorites_write_body(card, ''.join(key + '\n' for key in ordered_favorites).encode('ascii'))
+            if favorite_keys(card) != set(ordered_favorites):
+                raise OSError('??????????')
+    except Exception as error:
+        try:
+            if volume(str(card)) != identity:
+                raise OSError('???????')
+            for target in reversed(attempted):
+                before = changes[target][0]
+                if before is None:
+                    target.unlink(missing_ok=True)
+                elif not target.is_file() or target.read_bytes() != before:
+                    write_checked(target, before)
+            if favorites_attempted:
+                favorites_restore(card, favorites_before)
+        except Exception as rollback_error:
+            raise OSError(f'???????????????????? {backup}?{rollback_error}') from error
         raise
-    try:
-        shutil.rmtree(lookdir)
-    except OSError as error:
-        raise OSError(
-            f'已从相机列表移除，但旧目录未能完整清理；完整备份保存在 {backup}。{error}') from error
+
+    unclean = []
+    for directory in lookdirs:
+        try:
+            if volume(str(card)) != identity:
+                raise OSError('???????')
+            shutil.rmtree(directory)
+        except OSError:
+            unclean.append(directory.name)
+    if unclean:
+        raise OSError(f'?????????{len(unclean)} ????????????? {backup}?')
     return backup
 
 
