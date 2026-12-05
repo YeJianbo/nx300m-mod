@@ -1496,18 +1496,18 @@ def delete_looks(card, identity, keys):
     keys = set(keys)
     original, rows = catalog(card)
     if 'nx300-adjust-base' in keys:
-        raise ValueError('??????????????')
+        raise ValueError('原图微调是基准项，不能删除。')
     if (not keys or not keys.issubset(row[0] for row in rows)
             or any(not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}', key) for key in keys)):
-        raise ValueError('??????? ID ?????????')
+        raise ValueError('风格已不存在或 ID 无效，请刷新列表。')
     remaining = [row for row in rows if row[0] not in keys]
     if not remaining:
-        raise ValueError('?????????? LUT?')
+        raise ValueError('风格目录至少保留一款 LUT。')
     lookdirs = [safe_path(card, 'nx300m-mod/looks/' + row[0]) for row in rows if row[0] in keys]
     if any(not directory.is_dir() for directory in lookdirs):
-        raise ValueError('?????????????')
+        raise ValueError('风格目录缺失，已停止删除。')
     if volume(str(card)) != identity:
-        raise ValueError('?????????')
+        raise ValueError('存储卡信息已变化。')
 
     catalog_path = safe_path(card, 'nx300m-mod/looks.txt')
     replacement = ('\n'.join('|'.join(row) for row in remaining) + '\n').encode('utf-8')
@@ -1516,7 +1516,7 @@ def delete_looks(card, identity, keys):
     if cycle_path.is_file():
         cycle_original = cycle_path.read_bytes()
         cycle_lines = cycle_original.decode('utf-8-sig').splitlines(keepends=True)
-        cycle_remaining = [line for line in cycle_lines if line.split('|', 1)[0] not in keys]
+        cycle_remaining = [line for line in cycle_lines if line.strip().split('|', 1)[0] not in keys]
         if cycle_lines != cycle_remaining:
             changes[cycle_path] = (cycle_original, ''.join(cycle_remaining).encode('utf-8'))
     groups_original, groups_state = _read_lut_groups(card, rows)
@@ -1549,25 +1549,26 @@ def delete_looks(card, identity, keys):
     if volume(str(card)) != identity or any(
             (target.read_bytes() if target.is_file() else None) != before
             for target, (before, _) in changes.items()):
-        raise ValueError('???????????????????')
+        raise ValueError('存储卡或风格目录发生变化，请重新操作。')
     if favorites_before is not None and favorites_snapshot(card) != favorites_before:
-        raise ValueError('??????????????')
+        raise ValueError('收藏列表已变化，请重新操作。')
 
     attempted = []
     favorites_attempted = False
     try:
         for target, (_, after) in changes.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
             attempted.append(target)
             write_checked(target, after)
         if favorites_before is not None:
             favorites_attempted = True
             favorites_write_body(card, ''.join(key + '\n' for key in ordered_favorites).encode('ascii'))
             if favorite_keys(card) != set(ordered_favorites):
-                raise OSError('??????????')
+                raise OSError('收藏状态回读不一致。')
     except Exception as error:
         try:
             if volume(str(card)) != identity:
-                raise OSError('???????')
+                raise OSError('存储卡已变化。')
             for target in reversed(attempted):
                 before = changes[target][0]
                 if before is None:
@@ -1577,19 +1578,19 @@ def delete_looks(card, identity, keys):
             if favorites_attempted:
                 favorites_restore(card, favorites_before)
         except Exception as rollback_error:
-            raise OSError(f'???????????????????? {backup}?{rollback_error}') from error
+            raise OSError(f'删除未完成，无法完整恢复目录。备份保存在 {backup}。{rollback_error}') from error
         raise
 
     unclean = []
     for directory in lookdirs:
         try:
             if volume(str(card)) != identity:
-                raise OSError('???????')
+                raise OSError('存储卡已变化。')
             shutil.rmtree(directory)
         except OSError:
             unclean.append(directory.name)
     if unclean:
-        raise OSError(f'?????????{len(unclean)} ????????????? {backup}?')
+        raise OSError(f'已从相机列表移除，{len(unclean)} 个旧目录未清理。备份保存在 {backup}。')
     return backup
 
 
