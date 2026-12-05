@@ -12,6 +12,12 @@ BACKEND_FILES = {
     'smartfilter-preview.sh': '2c9336dbbf560ddba838e8c4fbb05dc2b374e808147558e2ddb27e7a5c9c36a1',
 }
 BACKEND_PROFILES = {
+    'v0.1.0-preview.16': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': '8241ea9e22ab50e71b516f59d5a4332439eb15cb8ab1de8c359640c690e8c7dc',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '69c12eddacab9c8b53acd622f4170f743e58efe8a83fab8bc7c8774cad36e680',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': '162e787aeb41f82b4b8c60745681fd30689d933fd3617c9d8f070e8c00c5fd24',
+        'smartfilter-preview.sh': '67967412221fbb2b2381565f19fa6fcf6c7aa406891f2e0859d21f6cf822b522',
+    },
     'v0.1.0-preview.15': BACKEND_FILES,
     'v0.1.0-preview.14': {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': '87646888b5a93657bed7f4d7a53195f2ad5b2b4e6687aacf07889baea3f1bd4d',
@@ -71,6 +77,7 @@ BACKEND_PROFILES = {
     },
 }
 BACKEND_BUILDS = {name: 3392396409 for name in BACKEND_PROFILES}
+BACKEND_BUILDS['v0.1.0-preview.16'] = 2155741181
 BACKEND_BUILDS['v0.1.0-preview.15'] = 3340460261
 BACKEND_BUILDS['v0.1.0-preview.14'] = 3764882799
 BACKEND_BUILDS['v0.1.0-preview.13'] = 3764882799
