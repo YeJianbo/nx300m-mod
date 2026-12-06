@@ -200,11 +200,11 @@ run_variant() {
 }
 noop() { :; }
 # Tap the next look in the right-hand lane and use the bottom Fn action.
-pick_card() {
+tap_first_look() {
     # Capturing the first frame can outlast the idle timer under QEMU.
     # A tap in the compact HUD wakes it before the card can be selected.
     for press in 1 2; do
-        /perf/close.arm tap 650 99
+        /perf/close.arm tap "$1" "$2"
         for attempt in 1 2 3 4 5 6; do
             if grep -q 'LUT_CHOICE event=select index=1 ' "/var/run/hud-$label.log"; then return; fi
             /rescue/busybox usleep 80000
@@ -214,6 +214,7 @@ pick_card() {
     cat "/var/run/hud-$label.log"
     exit 1
 }
+pick_card() { tap_first_look 650 99; }
 open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 201; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
@@ -282,7 +283,7 @@ hot() {
 stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000;
     /perf/close.arm key Left; /perf/close.arm key Left; /rescue/busybox usleep 1500000; }
 quick_off() { step_card; /rescue/busybox usleep 900000; /perf/close.arm tap 725 22; }
-arrow_taps() { /perf/close.arm tap 493 166; /perf/close.arm tap 307 166; }
+arrow_taps() { tap_first_look 493 166; /perf/close.arm tap 307 166; }
 # Bug 3: preview on, try a look, then let the emergency S1 channel end the
 # session. /tmp/nxui-close is the production alternate path used when the
 # evdev node is unavailable; both routes call request_s1_close().
