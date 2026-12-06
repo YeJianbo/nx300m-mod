@@ -110,10 +110,14 @@ static int lut_reference_scene,lut_reference_original,lut_reference_press,lut_li
 static int lut_fn_down;
 #define NX_HUD_H 224
 #define NX_CAROUSEL_H 240
+#define NX_HUD_SLIM_H 160
+#define NX_HUD_PEEK_H 58
 #define NX_HUD_TUNE_H 344
 #define NX_HUD_BADGE_H 86
 static int lut_hud,lut_hud_drawer,lut_hud_group_menu;
-static int lut_carousel,lut_hud_compact;
+enum nx_hud_theme { NX_HUD_THEME_CLASSIC, NX_HUD_THEME_CAROUSEL, NX_HUD_THEME_SLIM };
+static enum nx_hud_theme lut_carousel;
+static int lut_hud_compact,lut_hud_peek;
 static void lut_hud_enter(void);
 static void lut_hud_begin_exit(int applying);
 static void nx_apply_hud_surface_style(void);
@@ -440,7 +444,7 @@ static void nx_apply_hud_surface_style(void) {
     }
 }
 static XFont *hint_font;
-static XFont *lut_hud_title_font,*lut_hud_card_font,*lut_hud_ui_font;
+static XFont *lut_hud_title_font,*lut_hud_slim_title_font,*lut_hud_card_font,*lut_hud_ui_font;
 static const char *panel_font_source;
 static const struct nk_user_font *panel_hint_font(void) {
     return hint_font?&hint_font->handle:ctx->style.font;
@@ -974,13 +978,17 @@ static int checked(const char *name) {
     snprintf(path, sizeof path, "%s/auto/%s", root, base);
     return access(path, F_OK) == 0;
 }
+static int lut_hud_strip_height(void) {
+    return lut_carousel==NX_HUD_THEME_SLIM?NX_HUD_SLIM_H:lut_carousel?NX_CAROUSEL_H:NX_HUD_H;
+}
 static void resize_panel(void) {
     int next_width = mfw_quick ? 560 : 800;
     if (next_width > panel_parent_height) next_width = panel_parent_height;
+    int hud_height = lut_hud_drawer || lut_hud_group_menu ? NX_HUD_TUNE_H :
+        lut_hud_compact ? NX_HUD_BADGE_H : lut_hud_strip_height();
+    if(lut_hud_peek)hud_height=NX_HUD_PEEK_H;
     int next = mfw_services ? (mfw_quick ? 240 : mfw_preview>=3?480:(*mfw_status ? 400 : mfw_preview?312:264))
-                            : (menu ? 336 : (lut_mode ? (lut_hud ?
-                                ((lut_hud_drawer || lut_hud_group_menu) ? NX_HUD_TUNE_H :
-                                 lut_hud_compact ? NX_HUD_BADGE_H : lut_carousel ? NX_CAROUSEL_H : NX_HUD_H) : 480) : 216));
+                            : (menu ? 336 : (lut_mode ? (lut_hud ? hud_height : 480) : 216));
     if (next > DisplayWidth(display, screen)) next = DisplayWidth(display, screen);
     dirty = 1;
     if (next == height && next_width == width) return;
@@ -1190,7 +1198,7 @@ static void open_mfw_lut(void) {
     /* Sampled once on entry, like every other card preference: a mid-session
      * settings change must not resize an already open panel under the user. */
     lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;lut_hud_group_menu=0;
-    lut_carousel=lut_hud&&nx_ui_pref_read_hud_theme();
+    lut_carousel=lut_hud?nx_ui_pref_read_hud_theme():NX_HUD_THEME_CLASSIC;
     lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
     lut_hud_last_sent_valid=0;
     lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
@@ -1206,7 +1214,8 @@ static void return_mfw_menu(void) {
     mfw_services = menu = 1; mfw_quick = mfw_lut_quick;
     lut_mode = live = lut_draft = 0; nx_queue_init(&queue);
     lut_hud=lut_hud_drawer=lut_hud_group_menu=0;
-    lut_carousel=lut_hud_compact=0;
+    lut_carousel=NX_HUD_THEME_CLASSIC;
+    lut_hud_compact=lut_hud_peek=0;
     lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
     lut_hud_last_sent_valid=0;
     lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
@@ -1253,7 +1262,7 @@ static void confirm_lut(int target) {
         if(target==1){
             /* Let the normal close path hide the panel and undo the hot
              * preview (kind 7) before exiting. */
-            lut_hud_begin_exit(0);
+            lut_hud_begin_exit(live&&lut_carousel==NX_HUD_THEME_SLIM);
             queue.close_requested=1;
         }else if(target==2){
             lut_hud_begin_exit(0);
@@ -1319,7 +1328,8 @@ static void change_lut_strength(int delta) {
     /* Strength edits stay in the selected look's own draft; a confirmed
      * request owns its parameter copy, so no live value can reach it. */
     int next;
-    if (!lut_mode || child || queue.commit_requested || queue.close_requested || count <= 0 ||
+    int preview_child=lut_carousel==NX_HUD_THEME_SLIM&&lut_hud_drawer&&(busy_kind==6||busy_kind==7);
+    if (!lut_mode || (child&&!preview_child) || queue.commit_requested || queue.close_requested || count <= 0 ||
         !strcmp(recipes[selected].key, "__off")) return;
     next = lut_strength + delta;
     if (next < 0) next = 0;
@@ -2584,9 +2594,9 @@ int main(int argc, char **argv) {
     /* Allocate the actual entry layout once, rather than create a small
      * pixmap and immediately discard it when load_menu resizes the panel. */
     if(lut_mode){lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;}
-    lut_carousel=lut_hud&&nx_ui_pref_read_hud_theme();
+    lut_carousel=lut_hud?nx_ui_pref_read_hud_theme():NX_HUD_THEME_CLASSIC;
     height = mfw_services ? 264 : (initial_menu ? 336 :
-        (lut_mode ? (lut_hud ? (lut_carousel ? NX_CAROUSEL_H : NX_HUD_H) : 480) : 216));
+        (lut_mode ? (lut_hud ? lut_hud_strip_height() : 480) : 216));
     if (height > DisplayWidth(display, screen)) height = DisplayWidth(display, screen);
     if (DisplayHeight(display, screen) < width || DisplayWidth(display, screen) < height) {
         fprintf(stderr, "NX300M raw display must be at least %dx%d\n", height, width); XCloseDisplay(display); return 4;
@@ -2929,9 +2939,12 @@ int main(int argc, char **argv) {
                 if(dx>-30&&dx<30&&now_ms()-lut_reference_pressed_at<300)lut_reference_scene=(lut_reference_scene+1)%3;
                 lut_reference_press=lut_reference_original=0;lut_reference_unmixed_dirty=1;lut_reference_dirty=dirty=1;
             }
-            if (event.type == ButtonPress && !menu && !lut_edit &&
+            if (event.type == ButtonPress && !menu && (!lut_edit||lut_carousel) &&
                 (!lut_mode || (lut_hud ? (!lut_leave_dialog && !lut_hud_drawer &&
-                    (!lut_carousel||(!lut_hud_group_menu&&event.xbutton.y>=42&&event.xbutton.y<140))) :
+                    (!lut_carousel||(!lut_hud_group_menu&&event.xbutton.button==1&&
+                        (lut_carousel==NX_HUD_THEME_SLIM?
+                         event.xbutton.y>=HUD_SLIM_CARD_TOP&&event.xbutton.y<HUD_SLIM_CARD_BOTTOM:
+                         event.xbutton.y>=HUD_CARD_TOP&&event.xbutton.y<HUD_CARD_BOTTOM)))) :
                     (!lut_list_open&&!lut_leave_dialog&&event.xbutton.x<338&&event.xbutton.y>=100&&event.xbutton.y<288)))) {
                 touch_x = event.xbutton.x; touch_active = 1;
             }
@@ -3229,6 +3242,7 @@ int main(int argc, char **argv) {
     nx_panel_input_drain_s1(&panel_input, request_s1_close);
     nk_xlib_shutdown(); nk_xfont_del(display, font);nk_xfont_del(display,hint_font);
     nk_xfont_del(display,lut_hud_title_font);
+    nk_xfont_del(display,lut_hud_slim_title_font);
     nk_xfont_del(display,lut_hud_card_font);
     nk_xfont_del(display,lut_hud_ui_font);
     alarm(0);

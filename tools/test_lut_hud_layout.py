@@ -199,8 +199,12 @@ class KeyMap(unittest.TestCase):
         # CUSTOM (XK_KP_Delete) has one meaning per state.
         self.assertEqual(branch.count('XK_KP_Delete'), 2)
         tune = branch[branch.index('if(lut_hud_drawer){'):branch.index('if(up){lut_hud_group_menu=1;')]
-        self.assertIn('memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;', tune)
+        self.assertIn('if(key==XK_KP_Delete)lut_hud_reset_tune();', tune)
         self.assertIn('lut_hud_value_changed();', tune)
+        reset = block(panel, 'static void lut_hud_reset_tune(void) {')
+        self.assertIn('memset(&lut_tune,0,sizeof lut_tune);', reset)
+        self.assertIn('lut_strength=100;', reset)
+        self.assertIn('lut_hud_value_changed();', reset)
         cards = branch[branch.index('if(up){lut_hud_group_menu=1;'):]
         self.assertIn('if(key==XK_KP_Delete)lut_toolbar_activate(1);', cards)
 

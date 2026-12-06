@@ -38,7 +38,7 @@ static int nx_ui_pref_read_hud_motion(void) {
     close(fd);
     return !(n==2&&value[0]=='0'&&value[1]=='\n');
 }
-static int nx_ui_pref_read_hud_theme(void) {
+static enum nx_hud_theme nx_ui_pref_read_hud_theme(void) {
     char path[NXUI_PATH], value[3];
     if(snprintf(path,sizeof path,"%s/.state/lut-hud-theme",nx_ui_data_root())>=(int)sizeof path)return 0;
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
@@ -47,7 +47,11 @@ static int nx_ui_pref_read_hud_theme(void) {
     ssize_t n=0;
     if(!__fxstat64(3,fd,&st)&&S_ISREG(st.st_mode))n=read(fd,value,sizeof value);
     close(fd);
-    return n==2&&value[0]=='1'&&value[1]=='\n';
+    if(n==2&&value[1]=='\n'){
+        if(value[0]=='1')return NX_HUD_THEME_CAROUSEL;
+        if(value[0]=='2')return NX_HUD_THEME_SLIM;
+    }
+    return NX_HUD_THEME_CLASSIC;
 }
 static int nx_ui_pref_write(const char *name,const char *text) {
     char directory[NXUI_PATH],file[NXUI_PATH],temporary[NXUI_PATH];struct stat64 st;

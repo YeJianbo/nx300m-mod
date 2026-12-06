@@ -66,23 +66,26 @@ class LayoutPreference(unittest.TestCase):
 
 
 class PanelGeometry(unittest.TestCase):
-    def test_heights_are_carousel_drawer_and_badge(self):
+    def test_heights_are_carousel_drawer_peek_and_badge(self):
         resize = block(text(NXUI), 'static void resize_panel(void) {')
-        self.assertIn('(lut_hud_drawer || lut_hud_group_menu) ? NX_HUD_TUNE_H', resize)
-        self.assertIn('lut_hud_compact ? NX_HUD_BADGE_H : lut_carousel ? NX_CAROUSEL_H : NX_HUD_H', resize)
+        self.assertIn('lut_hud_drawer || lut_hud_group_menu ? NX_HUD_TUNE_H', resize)
+        self.assertIn('lut_hud_compact ? NX_HUD_BADGE_H : lut_hud_strip_height()', resize)
+        self.assertIn('if(lut_hud_peek)hud_height=NX_HUD_PEEK_H;', resize)
         self.assertIn('mfw_quick ? (DisplayWidth(display,screen)-height)/2 : 0', resize)
         self.assertIn('?480', resize)
 
     def test_initial_height_matches_the_sampled_layout(self):
         body = text(NXUI)
         self.assertIn('lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;', body)
-        self.assertIn('(lut_mode ? (lut_hud ? (lut_carousel ? NX_CAROUSEL_H : NX_HUD_H) : 480) : 216)', body)
+        self.assertIn('(lut_mode ? (lut_hud ? lut_hud_strip_height() : 480) : 216)', body)
 
     def test_tune_state_grows_upward_from_the_strip_height(self):
         panel = text(PANEL)
         body = text(NXUI)
         self.assertIn('#define NX_HUD_H 224', body)
         self.assertIn('#define NX_CAROUSEL_H 240', body)
+        self.assertIn('#define NX_HUD_SLIM_H 160', body)
+        self.assertIn('#define NX_HUD_PEEK_H 58', body)
         self.assertIn('#define NX_HUD_BADGE_H 86', body)
         self.assertIn('#define NX_HUD_TUNE_H 344', body)
         self.assertIn('const float rows_y=50.0f,row_h=56.0f;', panel)
@@ -106,13 +109,13 @@ class TextOnlyCards(unittest.TestCase):
         self.assertNotIn('NX_HUD_THUMB', panel)
         self.assertNotIn('nx_reference_rgb', hud)
 
-    def test_carousel_clips_cards_and_wraps_names(self):
+    def test_carousel_clips_neighbours_and_fits_names(self):
         panel = text(PANEL)
         cards = block(panel, 'static void lut_hud_draw_cards(')
         self.assertIn('nk_push_scissor(canvas,s<0?left_lane:right_lane);', cards)
         self.assertIn('nk_push_scissor(canvas,clip);', cards)
-        card = block(panel, 'static void lut_hud_card(')
-        self.assertIn('lut_hud_split_name(label,budget,label_font', card)
+        card = block(panel, 'static void lut_hud_slim_card(')
+        self.assertIn('lut_label_fit(name->fitted,sizeof name->fitted,budget,label_font);', card)
         self.assertIn('primary?title:regular', card)
 
     def test_hud_preview_child_does_not_cover_panel(self):
@@ -123,7 +126,7 @@ class TextOnlyCards(unittest.TestCase):
     def test_center_card_is_drawn_after_touch_selection_and_neighbour_animation(self):
         panel = text(PANEL)
         cards = block(panel, 'static void lut_hud_draw_cards(')
-        center = cards.index('lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,1,')
+        center = cards.index('lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,position,')
         self.assertLess(cards.index('lut_hud_step(side);'), center)
         self.assertLess(cards.rindex('nk_push_scissor(canvas,s<0?left_lane:right_lane);'), center)
 
@@ -173,8 +176,9 @@ class TextOnlyCards(unittest.TestCase):
 
     def test_off_card_still_draws_the_active_frame(self):
         panel = text(PANEL)
-        card = block(panel, 'static void lut_hud_card(')
-        self.assertIn('nk_stroke_rect(canvas,rect,14,2,lut_hud_fade(hud_accent,alpha));', card)
+        for variant, radius in (('wide', 14), ('slim', 12)):
+            card = block(panel, f'static void lut_hud_{variant}_card(')
+            self.assertIn(f'nk_stroke_rect(canvas,rect,{radius},2,lut_hud_fade(hud_accent,alpha));', card)
         self.assertIn('nx_cpu_render(window,nk_rgba(0,0,0,0),lut_carousel);', panel)
 
     def test_engine_look_write_includes_newline(self):
@@ -203,8 +207,12 @@ class KeyMap(unittest.TestCase):
         # CUSTOM (XK_KP_Delete) has one meaning per state.
         self.assertEqual(branch.count('XK_KP_Delete'), 2)
         tune = branch[branch.index('if(lut_hud_drawer){'):branch.index('if(up){lut_hud_group_menu=1;')]
-        self.assertIn('memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;', tune)
+        self.assertIn('if(key==XK_KP_Delete)lut_hud_reset_tune();', tune)
         self.assertIn('lut_hud_value_changed();', tune)
+        reset = block(panel, 'static void lut_hud_reset_tune(void) {')
+        self.assertIn('memset(&lut_tune,0,sizeof lut_tune);', reset)
+        self.assertIn('lut_strength=100;', reset)
+        self.assertIn('lut_hud_value_changed();', reset)
         cards = branch[branch.index('if(up){lut_hud_group_menu=1;'):]
         self.assertIn('if(key==XK_KP_Delete)lut_toolbar_activate(1);', cards)
 

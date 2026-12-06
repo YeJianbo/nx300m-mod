@@ -335,7 +335,7 @@ static void lut_hud_enter(void) {
     memset(lut_hud_group_pick_memory,0xff,sizeof lut_hud_group_pick_memory);
     lut_hud_motion_enabled=nx_ui_pref_read_hud_motion();
     lut_hud_motion_quality=lut_hud_overruns=0;
-    lut_hud_immersive=lut_hud_compact=lut_hud_leaving=lut_hud_hide_on_exit=0;
+    lut_hud_immersive=lut_hud_compact=lut_hud_peek=lut_hud_leaving=lut_hud_hide_on_exit=0;
     lut_hud_last_step=lut_hud_star_until=0;
     lut_hud_visibility=(struct lut_hud_tween){0};
     lut_hud_badge=lut_hud_slide=lut_hud_group_slide=(struct lut_hud_tween){0};
@@ -346,12 +346,14 @@ static void lut_hud_enter(void) {
      * face keeps full coverage for Chinese LUT names and symbols. */
     const char *regular="/usr/share/fonts/HelveticaNeueRegular.ttf";
     const char *medium="/usr/share/fonts/HelveticaNeueMedium.ttf";
-    if(!lut_hud_title_font)lut_hud_title_font=nx_cpu_font_with_latin(panel_font_source,32,medium);
+    int slim=lut_carousel==NX_HUD_THEME_SLIM;
+    XFont **title=slim?&lut_hud_slim_title_font:&lut_hud_title_font;
+    if(!*title)*title=nx_cpu_font_with_latin(panel_font_source,slim?27:32,medium);
     if(!lut_hud_card_font)lut_hud_card_font=nx_cpu_font_with_latin(panel_font_source,22,regular);
     if(!lut_hud_ui_font)lut_hud_ui_font=nx_cpu_font_with_latin(panel_font_source,19,regular);
     if(getenv("NX_PANEL_TRACE")){
         fprintf(stderr,"LUT_HUD typography title=%s card=%s ui=%s\n",
-            lut_hud_title_font&&lut_hud_title_font->latin?"HelveticaNeueMedium":"SDIC",
+            *title&&(*title)->latin?"HelveticaNeueMedium":"SDIC",
             lut_hud_card_font&&lut_hud_card_font->latin?"HelveticaNeueRegular":"SDIC",
             lut_hud_ui_font&&lut_hud_ui_font->latin?"HelveticaNeueRegular":"SDIC");
     }
@@ -371,8 +373,9 @@ static void lut_hud_begin_exit(int applying) {
     if(!lut_hud||lut_hud_leaving||panel_input.unmapped)return;
     if(!lut_carousel){if(applying)nx_panel_input_hide(&panel_input);return;}
     long long now=now_ms();
-    lut_hud_animate(&lut_hud_visibility,0,now,130);
-    lut_hud_animate(&lut_hud_badge,0,now,130);
+    int duration=applying&&lut_carousel==NX_HUD_THEME_SLIM?0:130;
+    lut_hud_animate(&lut_hud_visibility,0,now,duration);
+    lut_hud_animate(&lut_hud_badge,0,now,duration);
     lut_hud_leaving=lut_hud_visibility.duration||lut_hud_badge.duration;
     lut_hud_hide_on_exit=applying&&lut_hud_leaving;
     if(applying&&!lut_hud_leaving)nx_panel_input_hide(&panel_input);
@@ -430,6 +433,19 @@ static void lut_hud_draw_cost(long long elapsed) {
         lut_hud_star_until=0;dirty=1;
     }
 }
+static void lut_hud_toggle_peek(void) {
+    if(queue.commit_requested||queue.close_requested||lut_hud_leaving)return;
+    lut_hud_peek=!lut_hud_peek;
+    resize_panel();
+    dirty=1;
+}
+static void lut_hud_reset_tune(void) {
+    memset(&lut_tune,0,sizeof lut_tune);
+    lut_strength=100;
+    lut_draft=1;
+    lut_reference_dirty=dirty=1;
+    lut_hud_value_changed();
+}
 static void lut_key(KeySym key) {
     int left=key==XK_Left||key==XK_KP_Left||key==XF86XK_ScrollDown;
     int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
@@ -440,7 +456,12 @@ static void lut_key(KeySym key) {
      * local: nothing is submitted until OK, so the preview-off contract holds
      * without a separate code path. */
     if(lut_hud){
-        if(key==XF86XK_HomePage&&!lut_leave_dialog&&!child){lut_hud_group_menu=0;lut_hud_toggle_drawer();return;}
+        if(key==XF86XK_HomePage&&!lut_leave_dialog&&(!child||
+           (lut_carousel==NX_HUD_THEME_SLIM&&(busy_kind==6||busy_kind==7)))){
+            if(lut_carousel==NX_HUD_THEME_SLIM&&lut_hud_drawer)lut_hud_toggle_peek();
+            else if(!lut_carousel||selected>0){lut_hud_group_menu=0;lut_hud_toggle_drawer();}
+            return;
+        }
         /* Only a real submit or a confirm child blocks the HUD key map. The
          * RAM-only preview children (6/7) must not swallow navigation: the
          * strip stays interactive while the viewfinder updates. */
@@ -461,10 +482,7 @@ static void lut_key(KeySym key) {
             if(left||right){lut_adjust(right?1:-1);lut_hud_value_changed();}
             /* CUSTOM zeroes the draft and pushes it to the running preview;
              * nothing is committed until OK. */
-            if(key==XK_KP_Delete){
-                memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;
-                lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();
-            }
+            if(key==XK_KP_Delete)lut_hud_reset_tune();
             if(ok)confirm_lut(1);
         }else if(lut_hud_group_menu){
             int groups[NX_LUT_CATEGORY_COUNT],ng=0,pos=0;
@@ -987,6 +1005,7 @@ static void lut_hud_toggle_drawer(void) {
     if(lut_carousel&&!lut_hud_drawer&&selected<=0)return;
     if(child&&busy_kind!=6&&busy_kind!=7)return;
     lut_hud_drawer=!lut_hud_drawer;
+    lut_hud_peek=0;
     if(lut_carousel){
         lut_hud_activity();
         lut_hud_visibility.duration=0;lut_hud_visibility.to=0;
@@ -1076,7 +1095,8 @@ enum { HUD_ALPHA_SIDE=153, HUD_ALPHA_CENTER=181, HUD_ALPHA_TOP=175,
        HUD_ALPHA_FOOT=146, HUD_ALPHA_TUNE=102 };
 enum { HUD_CARD_TOP=64, HUD_CARD_HEIGHT=88, HUD_CARD_BOTTOM=HUD_CARD_TOP+HUD_CARD_HEIGHT,
        HUD_NAV_MID=166, HUD_FOOT_INSET=48 };
-enum { HUD_TOOLBAR_Y=13, HUD_TOOLBAR_H=37 };
+enum { HUD_SLIM_CARD_TOP=46, HUD_SLIM_CARD_HEIGHT=64,
+       HUD_SLIM_CARD_BOTTOM=HUD_SLIM_CARD_TOP+HUD_SLIM_CARD_HEIGHT };
 static const struct nk_color hud_accent={98,247,246,255};
 static const struct nk_color hud_text={247,252,252,255};
 static const struct nk_color hud_secondary={196,215,217,255};
@@ -1186,7 +1206,7 @@ static void lut_hud_chevron(struct nk_command_buffer *canvas,struct nk_rect r,in
     nk_stroke_line(canvas,near,r.y,tip,r.y+r.h*.5f,2,color);
     nk_stroke_line(canvas,tip,r.y+r.h*.5f,near,r.y+r.h,2,color);
 }
-static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
+static void lut_hud_wide_card(struct nk_command_buffer *canvas,int index,float slot,
     float opacity,int primary,long long now,const struct nk_user_font *title,
     const struct nk_user_font *regular,const struct nk_user_font *small) {
     float distance=slot<0?-slot:slot;
@@ -1273,10 +1293,82 @@ static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
         }
     }
 }
+static void lut_hud_slim_card(struct nk_command_buffer *canvas,int index,float slot,
+    float opacity,int position,long long now,const struct nk_user_font *title,
+    const struct nk_user_font *regular,const struct nk_user_font *small) {
+    float distance=slot<0?-slot:slot;
+    if(distance>1.36f||index<0)return;
+    int primary=position>=0;
+    float w=width*(primary?.35f:.28f);
+    float center=width*.5f+slot*width*.315f;
+    float edge_opacity=distance<=1?1.0f:(1.36f-distance)/.36f;
+    float alpha=opacity*edge_opacity;
+    struct nk_rect rect=lut_hud_rect(nk_rect(center-w*.5f,HUD_SLIM_CARD_TOP,w,HUD_SLIM_CARD_HEIGHT));
+    if(rect.x+rect.w<=0||rect.x>=width)return;
+
+    struct hud_name {
+        char label[192], fitted[192];
+        int budget;
+        const struct nk_user_font *font;
+    };
+    static struct hud_name names[12][2];
+    struct hud_name *name=&names[index%12][primary];
+    int budget=(int)rect.w-(primary?52:24);
+    const char *label=lut_hud_carousel_name(index);
+    if(name->budget!=budget||strcmp(name->label,label)){
+        const struct nk_user_font *label_font=primary?title:regular;
+        if(primary&&lut_text_width(title,label,(int)strlen(label))>budget)label_font=regular;
+        snprintf(name->label,sizeof name->label,"%s",label);
+        snprintf(name->fitted,sizeof name->fitted,"%s",label);
+        lut_label_fit(name->fitted,sizeof name->fitted,budget,label_font);
+        name->font=label_font;
+        name->budget=budget;
+    }
+    if(!primary){
+        lut_hud_center_ink(canvas,rect,name->fitted,name->font,lut_hud_fade(hud_secondary,alpha));
+        return;
+    }
+    nk_fill_rect(canvas,rect,12,lut_hud_pane(HUD_ALPHA_CENTER,alpha));
+    nk_stroke_rect(canvas,rect,12,2,lut_hud_fade(hud_accent,alpha));
+    lut_hud_center_ink(canvas,nk_rect(rect.x,rect.y+4,rect.w,31),name->fitted,name->font,
+                       lut_hud_fade(hud_text,alpha));
+    char meta[96], brand[64];
+    snprintf(brand,sizeof brand,"%s",index?lut_category_label(lut_brand[index]):"");
+    lut_label_fit(brand,sizeof brand,(int)rect.w-124,small);
+    snprintf(meta,sizeof meta,"%s%s%02d / %d",brand,brand[0]?"   ":"",position,lut_hud_count-1);
+    int pulse=lut_hud_star_until>now&&lut_hud_star_index==index;
+    int favorite=index&&lut_favorite[index];
+    float star_w=(favorite||pulse)?18.0f:0;
+    float meta_w=lut_text_width(small,meta,(int)strlen(meta));
+    float meta_x=center+(star_w-meta_w)*.5f;
+    lut_hud_center_ink(canvas,nk_rect(meta_x,rect.y+36,meta_w,22),meta,small,
+                       lut_hud_fade(hud_secondary,alpha));
+    if(star_w){
+        float remaining=pulse?(lut_hud_star_until-now)/120.0f:0.0f;
+        lut_hud_star(canvas,meta_x-11,rect.y+47,5.0f+2.0f*remaining,
+                     lut_hud_fade(hud_accent,favorite?alpha:alpha*remaining));
+    }
+    if(lut_origin_selected==index){
+        float x=rect.x+rect.w-21,y=rect.y+11;
+        struct nk_color saved=lut_hud_fade(nk_rgb(128,216,176),alpha);
+        nk_stroke_line(canvas,x,y+5,x+4,y+9,2,saved);
+        nk_stroke_line(canvas,x+4,y+9,x+11,y+1,2,saved);
+    }
+}
+static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
+    float opacity,int position,long long now,const struct nk_user_font *title,
+    const struct nk_user_font *regular,const struct nk_user_font *small) {
+    if(lut_carousel==NX_HUD_THEME_SLIM)
+        lut_hud_slim_card(canvas,index,slot,opacity,position,now,title,regular,small);
+    else
+        lut_hud_wide_card(canvas,index,slot,opacity,position>=0,now,title,regular,small);
+}
 static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,float opacity,
     const struct nk_user_font *title,const struct nk_user_font *wrapped,
     const struct nk_user_font *small,int interactive) {
     if(!lut_hud_count)return;
+    int slim=lut_carousel==NX_HUD_THEME_SLIM;
+    float top=slim?HUD_SLIM_CARD_TOP:HUD_CARD_TOP,h=slim?HUD_SLIM_CARD_HEIGHT:HUD_CARD_HEIGHT;
     if(lut_hud_slide.duration&&lut_hud_slide_pos!=lut_hud_position())lut_hud_slide.duration=0;
     /* A tap selects before the frame is composed, so the card in the centre is
      * the look the user just picked and not the one underneath the finger. */
@@ -1285,11 +1377,11 @@ static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,fl
          * two selections. A swipe has already consumed the pointer release. */
         for(int side=-1;side<=1;side+=2){
             int slot=lut_hud_position()+side;
-            struct nk_rect lane=lut_hud_rect(nk_rect(side<0?0:width*.68f,HUD_CARD_TOP,width*.32f,HUD_CARD_HEIGHT));
-            struct nk_rect arrow=lut_hud_rect(nk_rect(width*.5f+side*93.0f-23,HUD_CARD_BOTTOM,46,32));
+            struct nk_rect lane=lut_hud_rect(nk_rect(side<0?0:width*.68f,top,width*.32f,h));
             int card_hit=slot>=0&&slot<lut_hud_count&&nk_input_is_mouse_hovering_rect(&ctx->input,lane)&&
                 nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,lane,0);
-            int arrow_hit=nk_input_is_mouse_hovering_rect(&ctx->input,arrow)&&
+            struct nk_rect arrow=lut_hud_rect(nk_rect(width*.5f+side*93.0f-23,HUD_CARD_BOTTOM,46,32));
+            int arrow_hit=!slim&&nk_input_is_mouse_hovering_rect(&ctx->input,arrow)&&
                 nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,arrow,0);
             if(card_hit||arrow_hit){
                 lut_hud_step(side);break;
@@ -1298,14 +1390,14 @@ static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,fl
     }
     int position=lut_hud_position();
     struct nk_rect clip=canvas->clip;
-    struct nk_rect band=lut_hud_rect(nk_rect(NX_HUD_EDGE,HUD_CARD_TOP,width-2*NX_HUD_EDGE,HUD_CARD_HEIGHT));
+    struct nk_rect band=lut_hud_rect(nk_rect(NX_HUD_EDGE,top,width-2*NX_HUD_EDGE,h));
     /* Neighbour lanes end at the centre card's box, so a moving card is cut off
      * behind the selected one instead of ever painting over it. */
     const float centre_w=width*.35f;
-    struct nk_rect left_lane=lut_hud_rect(nk_rect(NX_HUD_EDGE,HUD_CARD_TOP,
-        width*.5f-centre_w*.5f-NX_HUD_EDGE,HUD_CARD_HEIGHT));
-    struct nk_rect right_lane=lut_hud_rect(nk_rect(width*.5f+centre_w*.5f,HUD_CARD_TOP,
-        width*.5f-centre_w*.5f-NX_HUD_EDGE,HUD_CARD_HEIGHT));
+    struct nk_rect left_lane=lut_hud_rect(nk_rect(NX_HUD_EDGE,top,
+        width*.5f-centre_w*.5f-NX_HUD_EDGE,h));
+    struct nk_rect right_lane=lut_hud_rect(nk_rect(width*.5f+centre_w*.5f,top,
+        width*.5f-centre_w*.5f-NX_HUD_EDGE,h));
     if(lut_hud_group_slide.duration){
         /* Group switch: the old lanes leave and the new lanes arrive, while the
          * centre already shows the newly selected card from the first frame. */
@@ -1329,7 +1421,7 @@ static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,fl
             }
             if(card<0||card==lut_hud_cards[position])continue;
             nk_push_scissor(canvas,s<0?left_lane:right_lane);
-            lut_hud_card(canvas,card,slot,alpha,0,now,title,wrapped,small);
+            lut_hud_card(canvas,card,slot,alpha,-1,now,title,wrapped,small);
         }
     }else{
         /* Only the two neighbours take part: they replay the one step of travel
@@ -1344,21 +1436,28 @@ static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,fl
             float slot=(float)s+dir*travel;
             if((slot<0?-slot:slot)>1.36f)continue;
             nk_push_scissor(canvas,s<0?left_lane:right_lane);
-            lut_hud_card(canvas,lut_hud_cards[index],slot,opacity,0,now,title,wrapped,small);
+            lut_hud_card(canvas,lut_hud_cards[index],slot,opacity,-1,now,title,wrapped,small);
         }
     }
     /* The selected card is composed last, at the exact middle of the 800 px
      * canvas: offset zero, no slide, maximum scale and the accent ring. */
     nk_push_scissor(canvas,band);
-    lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,1,now,title,wrapped,small);
+    lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,position,now,title,wrapped,small);
     nk_push_scissor(canvas,clip);
     if((lut_submit_failed||lut_favorite_notice)&&status[0]){
         char warning[sizeof status];
         snprintf(warning,sizeof warning,"%s",status);
-        lut_label_fit(warning,sizeof warning,width-2*NX_HUD_EDGE-16,panel_hint_font());
-        lut_hud_text(canvas,lut_hud_rect(nk_rect(NX_HUD_EDGE,HUD_CARD_BOTTOM+1,width-2*NX_HUD_EDGE,23)),
-                     warning,panel_hint_font(),lut_hud_fade(nk_rgb(255,205,154),opacity));
-    }else{
+        const struct nk_user_font *font=slim?small:panel_hint_font();
+        lut_label_fit(warning,sizeof warning,width-2*NX_HUD_EDGE-16,font);
+        struct nk_color color=lut_hud_fade(nk_rgb(255,205,154),opacity);
+        if(slim){
+            float warning_w=24+lut_text_width(small,warning,(int)strlen(warning));
+            struct nk_rect toast=lut_hud_rect(nk_rect((width-warning_w)*.5f,HUD_SLIM_CARD_BOTTOM-14,warning_w,24));
+            nk_fill_rect(canvas,toast,7,lut_hud_pane(235,opacity));
+            lut_hud_center_ink(canvas,toast,warning,small,color);
+        }else lut_hud_text(canvas,lut_hud_rect(nk_rect(NX_HUD_EDGE,HUD_CARD_BOTTOM+1,width-2*NX_HUD_EDGE,23)),
+                          warning,font,color);
+    }else if(!slim){
         char progress[32];
         int looks=lut_hud_count-1;
         snprintf(progress,sizeof progress,"%02d / %d",position,looks);
@@ -1423,13 +1522,16 @@ static void draw_lut_hud(void) {
         nk_xlib_render(window,nk_rgba(0,0,0,0));nx_cpu_flush(display);return;
     }
     long long now=now_ms();
+    int slim=lut_carousel==NX_HUD_THEME_SLIM;
+    const float toolbar_y=slim?5:13,toolbar_h=slim?34:37;
     float opacity=lut_carousel?lut_hud_sample(&lut_hud_visibility,now):1.0f;
     float badge_alpha=lut_carousel?lut_hud_sample(&lut_hud_badge,now):0.0f;
     lut_hud_y=(1.0f-opacity)*(lut_hud_drawer?76.0f:40.0f);
     char line[192];
     const struct nk_user_font *hud_font=ctx->style.font;
     const struct nk_user_font *saved_font=hud_font;
-    const struct nk_user_font *title_font=lut_hud_title_font?&lut_hud_title_font->handle:saved_font;
+    XFont *theme_title=slim?lut_hud_slim_title_font:lut_hud_title_font;
+    const struct nk_user_font *title_font=theme_title?&theme_title->handle:saved_font;
     const struct nk_user_font *card_font=lut_hud_card_font?&lut_hud_card_font->handle:panel_hint_font();
     struct nk_style_button saved_button=ctx->style.button;
     struct nk_vec2 saved_padding=ctx->style.window.padding;
@@ -1466,12 +1568,49 @@ static void draw_lut_hud(void) {
         nk_layout_space_begin(ctx,NK_STATIC,(float)height,144);
         if(lut_carousel&&opacity>0&&!lut_hud_drawer&&!lut_hud_group_menu){
             struct nk_color top=nk_rgba(25,33,36,0);
-            struct nk_color mid=lut_hud_fade(nk_rgba(25,33,36,115),opacity);
-            struct nk_color bottom=lut_hud_fade(nk_rgba(25,33,36,166),opacity);
-            nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,8,width,150)),top,top,mid,mid);
-            nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,158,width,height-158)),mid,mid,bottom,bottom);
+            struct nk_color mid=lut_hud_fade(nk_rgba(25,33,36,slim?164:115),opacity);
+            struct nk_color bottom=lut_hud_fade(nk_rgba(25,33,36,slim?179:166),opacity);
+            float first=slim?0:8,split=slim?88:158;
+            nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,first,width,split-first)),top,top,mid,mid);
+            nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,split,width,height-split)),mid,mid,bottom,bottom);
         }
-        if(opacity>0&&lut_hud_drawer) {
+        if(opacity>0&&lut_hud_peek){
+            const float y=8, h=42;
+            struct nk_rect peek=lut_hud_rect(nk_rect(edge,y,right-edge,h));
+            nk_fill_rect(canvas,peek,10,lut_hud_pane(194,opacity));
+            if(lut_submit_failed&&status[0]){
+                char warning[sizeof status];
+                snprintf(warning,sizeof warning,"%s",status);
+                lut_label_fit(warning,sizeof warning,342,hint_font);
+                lut_hud_center_ink(canvas,nk_rect(160,peek.y,352,h),warning,hint_font,
+                                   lut_hud_fade(nk_rgb(255,205,154),opacity));
+            }else{
+                const char *label=nx_tune_label(lut_field);
+                if(lut_field==7)snprintf(line,sizeof line,"%d%%",lut_strength);
+                else snprintf(line,sizeof line,"%+d",lut_tune.value[lut_field]);
+                float label_w=lut_text_width(hint_font,label,(int)strlen(label));
+                float value_w=lut_text_width(title_font,line,(int)strlen(line));
+                float x=(width-label_w-10-value_w)*.5f;
+                lut_hud_center_ink(canvas,nk_rect(x,peek.y,label_w,h),label,hint_font,text);
+                lut_hud_center_ink(canvas,nk_rect(x+label_w+10,peek.y,value_w,h),line,title_font,accent);
+            }
+            const char *const keys[]={"MENU 返回","OK 保存","Fn 展开"};
+            const float key_x[]={edge,right-232,right-110},key_w[]={132,116,110};
+            struct nk_style_button foot=ctx->style.button;
+            ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(0,0,0,0));
+            for(int k=0;k<3;k++){
+                struct nk_rect key=lut_hud_rect(nk_rect(key_x[k],y,key_w[k],h));
+                lut_hud_place(key_x[k],y,key_w[k],h);
+                int hit=nk_button_label(ctx,"");
+                lut_hud_key_label(canvas,key,keys[k],hint_font,opacity);
+                if(hit){
+                    if(k==0)lut_hud_toggle_drawer();
+                    else if(k==1)confirm_lut(1);
+                    else lut_hud_toggle_peek();
+                }
+            }
+            ctx->style.button=foot;
+        }else if(opacity>0&&lut_hud_drawer) {
             /* ---------------- state 2: large slider tune window ------------- */
             struct nk_rect tune_box=lut_hud_rect(nk_rect(edge,2,right-edge,(float)height-4));
             nk_fill_rect(canvas,tune_box,10,pane_deep);
@@ -1586,11 +1725,15 @@ static void draw_lut_hud(void) {
                 lut_hud_place(track_x+track_w+12,ry+6,60,42);
                 if(nk_button_label(ctx,"+")&&supported){lut_field=field;lut_edit=1;lut_adjust(1);lut_hud_value_changed();}
             }
-            lut_hud_place(edge+12,271,right-edge-24,18);
-            nk_label_colored(ctx,"◀ ▶ 调节参数     ▲ ▼ 切换项目",NK_TEXT_CENTERED,nk_rgb(142,158,176));
-            /* Three-cell footer: MENU 返回 / OK 保存 / CUSTOM 重置. */
+            if(slim){
+                lut_hud_place(right-112,264,100,26);
+                if(nk_button_label(ctx,"重置"))lut_hud_reset_tune();
+            }else{
+                lut_hud_place(edge+12,271,right-edge-24,18);
+                nk_label_colored(ctx,"◀ ▶ 调节参数     ▲ ▼ 切换项目",NK_TEXT_CENTERED,nk_rgb(142,158,176));
+            }
             float cell_w=((right-edge)-2*8)/3;
-            const char *foot_labels[3]={"MENU 返回","OK 保存","CUSTOM 重置"};
+            const char *foot_labels[3]={"MENU 返回","OK 保存",slim?"Fn 收起":"CUSTOM 重置"};
             for(int cell=0;cell<3;cell++){
                 lut_hud_place(edge+cell*(cell_w+8),(float)height-52,cell_w,52);
                 struct nk_style_button foot=ctx->style.button;
@@ -1601,8 +1744,8 @@ static void draw_lut_hud(void) {
                 if(hit){
                     if(cell==0)lut_hud_toggle_drawer();
                     else if(cell==1)lut_toolbar_activate(3);
-                    else {memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;
-                          lut_draft=1;lut_reference_dirty=dirty=1;lut_hud_value_changed();}
+                    else if(slim)lut_hud_toggle_peek();
+                    else lut_hud_reset_tune();
                 }
             }
         } else if(opacity>0) {
@@ -1634,7 +1777,7 @@ static void draw_lut_hud(void) {
                     ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=lut_carousel?text:nk_rgb(236,242,250);
                 }
                 if(lut_carousel){
-                    struct nk_rect chip=lut_hud_rect(nk_rect(edge,HUD_TOOLBAR_Y,hud_group_w,HUD_TOOLBAR_H));
+                    struct nk_rect chip=lut_hud_rect(nk_rect(edge,toolbar_y,hud_group_w,toolbar_h));
                     nk_fill_rect(canvas,chip,6,pane);
                     nk_stroke_rect(canvas,chip,6,1,lut_hud_fade(nk_rgba(226,235,235,90),opacity));
                     lut_hud_center_ink(canvas,nk_rect(chip.x+19,chip.y,group_text_w,chip.h),line,hud_font,text);
@@ -1643,8 +1786,8 @@ static void draw_lut_hud(void) {
                     nk_stroke_line(canvas,chevron.x,high,chevron.x+5,low,1,text_dim);
                     nk_stroke_line(canvas,chevron.x+5,low,chevron.x+10,high,1,text_dim);
                 }
-                lut_hud_place(edge+(lut_carousel?0:6),lut_carousel?HUD_TOOLBAR_Y:8,
-                              hud_group_w,lut_carousel?HUD_TOOLBAR_H:28);
+                lut_hud_place(edge+(lut_carousel?0:6),lut_carousel?toolbar_y:8,
+                              hud_group_w,lut_carousel?toolbar_h:28);
                 if(nk_button_label(ctx,lut_carousel?"":line)){
                     lut_hud_group_menu=!lut_hud_group_menu;
                     lut_hud_group_cursor=-1;
@@ -1672,7 +1815,7 @@ static void draw_lut_hud(void) {
                 }
             }
             if(lut_carousel){
-                struct nk_rect chip=lut_hud_rect(nk_rect(action_x[0],HUD_TOOLBAR_Y,right-action_x[0],HUD_TOOLBAR_H));
+                struct nk_rect chip=lut_hud_rect(nk_rect(action_x[0],toolbar_y,right-action_x[0],toolbar_h));
                 nk_fill_rect(canvas,chip,6,pane);
                 nk_stroke_rect(canvas,chip,6,1,lut_hud_fade(nk_rgba(226,235,235,90),opacity));
                 for(int i=1;i<3;i++)
@@ -1687,7 +1830,7 @@ static void draw_lut_hud(void) {
                 ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(0,0,0,0));
                 int hit=-1;
                 for(int i=0;i<3;i++){
-                    lut_hud_place(action_x[i],HUD_TOOLBAR_Y,action_w[i],HUD_TOOLBAR_H);
+                    lut_hud_place(action_x[i],toolbar_y,action_w[i],toolbar_h);
                     if(nk_button_label(ctx,""))hit=i;
                     lut_hud_toolbar_label(canvas,nk_rect(chip.x+action_x[i]-action_x[0],chip.y,action_w[i],chip.h),
                                           action_labels[i],hud_font,colors[i],i!=0);
@@ -1847,7 +1990,7 @@ static void draw_lut_hud(void) {
                 }
                 if(!total){lut_place(edge,96,right-edge,24);nk_label_colored(ctx,"暂无风格",NK_TEXT_CENTERED,text_dim);}
             }
-            float foot_y=(float)height-(lut_carousel?HUD_FOOT_INSET:50.0f);
+            float foot_y=(float)height-(slim?39.0f:lut_carousel?HUD_FOOT_INSET:50.0f);
             if(!lut_carousel){
                 struct nk_rect foot_bg=lut_hud_rect(nk_rect(edge,foot_y,right-edge,46));
                 nk_fill_rect(canvas,foot_bg,8,bar);
@@ -1935,7 +2078,7 @@ static void draw_lut_hud(void) {
     if(lut_leave_dialog){
         struct nk_style_item saved_bg=ctx->style.window.fixed_background;
         ctx->style.window.fixed_background=nk_style_item_color(nk_rgba(18,22,30,228));
-        if(nk_begin(ctx,"LUT-save-question",nk_rect(90,50,620,120),NK_WINDOW_NO_SCROLLBAR)){
+        if(nk_begin(ctx,"LUT-save-question",nk_rect(90,slim?(height-120)*.5f:50,620,120),NK_WINDOW_NO_SCROLLBAR)){
             nk_layout_row_dynamic(ctx,34,1);nk_label(ctx,"保存当前 LUT 调整？",NK_TEXT_LEFT);
             nk_layout_row_dynamic(ctx,40,3);
             const char *choices[]={"保存并退出","放弃修改","继续编辑"};

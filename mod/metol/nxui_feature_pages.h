@@ -24,7 +24,12 @@ static int feature_saved_fps=30;
 /* 0 = classic 800x480 panel, 1 = experimental floating HUD. Sampled on page
  * entry from the same strict reader the LUT panel uses. */
 static int feature_saved_layout;
-static int feature_hud_theme;
+static enum nx_hud_theme feature_hud_theme;
+static const char *const feature_hud_theme_names[]={
+    [NX_HUD_THEME_CLASSIC]="原版",
+    [NX_HUD_THEME_CAROUSEL]="胶片轮播",
+    [NX_HUD_THEME_SLIM]="精简轮播"
+};
 static int feature_hud_motion;
 /* 0 = standard photo LUT only (no S2 liveview modification), 1 = experimental S2 live preview. */
 static int feature_saved_preview;
@@ -292,8 +297,9 @@ static int feature_popup_open_for(const char *action,int row) {
     }
     if(!strcmp(action,"lut-hud-theme")){
         feature_popup_begin(mfw_preview,row,feature_hud_theme);
-        feature_popup_add("原版","lut-hud-theme-0");
-        feature_popup_add("胶片轮播","lut-hud-theme-1");
+        feature_popup_add(feature_hud_theme_names[NX_HUD_THEME_CLASSIC],"lut-hud-theme-0");
+        feature_popup_add(feature_hud_theme_names[NX_HUD_THEME_CAROUSEL],"lut-hud-theme-1");
+        feature_popup_add(feature_hud_theme_names[NX_HUD_THEME_SLIM],"lut-hud-theme-2");
         return 1;
     }
     if(!strcmp(action,"fw-mode-lock")){
@@ -440,7 +446,7 @@ static void feature_page(int page_id) {
         feature_add("LUT 界面布局","lut-hud-layout",
             feature_saved_layout?"悬浮":"全屏",1);
         if(feature_saved_layout){
-            feature_add("悬浮界面主题","lut-hud-theme",feature_hud_theme?"胶片轮播":"原版",1);
+            feature_add("悬浮界面主题","lut-hud-theme",feature_hud_theme_names[feature_hud_theme],1);
             if(feature_hud_theme)feature_add("轮播动效","lut-hud-motion",feature_hud_motion?"开":"关",1);
         }
         feature_add("系统调试与状态","debug","",1);
@@ -592,9 +598,10 @@ static int feature_action(const char *action) {
         feature_page(5);
         return 1;
     }
-    if(!strcmp(action,"lut-hud-theme-0")||!strcmp(action,"lut-hud-theme-1")){
+    if(!strcmp(action,"lut-hud-theme-0")||!strcmp(action,"lut-hud-theme-1")||!strcmp(action,"lut-hud-theme-2")){
         if(mfw_readonly)return 1;
-        if(!nx_ui_pref_write("lut-hud-theme",action[14]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
+        const char value[]={action[14],'\n','\0'};
+        if(!nx_ui_pref_write("lut-hud-theme",value)){message("保存失败");return 1;}
         feature_page(5);
         return 1;
     }

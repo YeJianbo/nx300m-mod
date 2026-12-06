@@ -1,19 +1,21 @@
 """Render and drive the floating LUT HUD in a private native ARM Xvfb VM.
 
-Eight captures from the same guest and the same nxui.arm:
+Captures from the same guest and the same nxui.arm:
 
 * classic: .state/lut-hud-layout absent    -> 480 px full panel
-* hud:     layout "1\\n", one card tapped   -> 224 px two-state HUD, 3 cards
-* keys:    ◄► card steps and ▲▼ group step -> 224 px, all local
+* wide:    film carousel, arrow tapped      -> 240 px strip
+* hud:     slim carousel, one look tapped   -> 160 px strip
+* keys:    ◄► card steps and ▲▼ group step -> 160 px, all local
 * drawer:  Fn in the strip footer           -> 344 px tune window
 * tune:    tune open, ◄► value and ▲▼ field -> 344 px, still local
+* peek:    fold, adjust, re-expand and fold  -> 58 px, still local
 * hot:     preview ON, two card steps          -> RAM-only hot preview calls
 * stock_back: preview ON, step out and back to card 0 -> off passthrough
 * quick_off: preview ON, tap 关 LUT from a look -> card 0 without committing
 * shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
-240/344/86 heights and the x=0 bottom pinning are verified from X, not from the
+240/160/344/58/86 heights and the x=0 bottom pinning are verified from X, not from the
 image. The preview-off variants assert the engine was never called and no
 card state was written; the hot variant asserts the RAM-only path was used.
 The settled strip and tune frames are also checked for glyph pixels in the
@@ -81,7 +83,7 @@ TAP_DRIVER = r'''    if((argc==4 && !strcmp(argv[1],"tap"))||(argc==5 && !strcmp
         XSendEvent(d,w,False,KeyReleaseMask,&release);
         XSync(d,False);XCloseDisplay(d);return 0;
     }
-''' 
+'''
 
 PANEL_LOOKUP = r'''/* MENU closes the panel on KeyPress, so the matching KeyRelease can target a
  * window the server has already destroyed. That is the expected end of a
@@ -169,10 +171,10 @@ run_variant() {
     /rescue/busybox usleep 600000
     /perf/close.arm geometry /perf/$label-after.geometry
     # Only the two frames used for the offline composite keep their alpha.
-    case $label in hud|drawer) /perf/close.arm snapshot /perf/$label-after.pam ;;
+    case $label in wide|hud|drawer|peek) /perf/close.arm snapshot /perf/$label-after.pam ;;
         *) /perf/close.arm snapshot /perf/$label-after.ppm ;; esac
     # MENU now mirrors the footer: in the 344 px tune state it returns to the
-    # 224 px card strip (keeping the draft), and only the strip exits. Send it
+    # card strip (keeping the draft), and only the strip exits. Send it
     # twice so both states close the same way, then drain the save question.
     /perf/close.arm key Menu
     /rescue/busybox usleep 300000
@@ -195,7 +197,7 @@ run_variant() {
     [ ! -e /perf/mod/.state/lut-choice ] || echo "CHOICE-WRITTEN $label"
     set -- /perf/mod/looks/nx-tune-*
     [ ! -d "$1" ] || echo "TUNE-DIR $label"
-    case $label in hud|drawer) gzip -f /perf/$label.ppm /perf/$label-after.pam ;;
+    case $label in wide|hud|drawer|peek) gzip -f /perf/$label.ppm /perf/$label-after.pam ;;
         *) gzip -f /perf/$label.ppm /perf/$label-after.ppm ;; esac
 }
 noop() { :; }
@@ -216,8 +218,9 @@ tap_first_look() {
     cat "/var/run/hud-$label.log"
     exit 1
 }
-pick_card() { tap_first_look 650 99; }
-open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 201; }
+pick_card() { tap_first_look 650 82; }
+pick_wide_card() { tap_first_look 493 166; }
+open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 132; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
 browse() {
@@ -257,6 +260,23 @@ immersive() {
     echo "HUD_IMMERSIVE_WAKE=PASS"
 }
 tune() { open_drawer; /perf/close.arm key Right; /perf/close.arm key Up; /perf/close.arm key Right; }
+peek() {
+    open_drawer
+    /rescue/busybox usleep 400000
+    /perf/close.arm tap 675 318
+    /rescue/busybox usleep 300000
+    /perf/close.arm geometry /perf/peek-folded.geometry
+    read folded rest < /perf/peek-folded.geometry
+    [ "$folded" = 58 ] || { echo "Touch did not fold the drawer: $folded"; exit 1; }
+    /perf/close.arm key Up
+    /perf/close.arm key Left
+    /perf/close.arm key XF86HomePage
+    /rescue/busybox usleep 300000
+    /perf/close.arm geometry /perf/peek-expanded.geometry
+    read expanded rest < /perf/peek-expanded.geometry
+    [ "$expanded" = 344 ] || { echo "Fn did not expand the drawer: $expanded"; exit 1; }
+    /perf/close.arm tap 675 318
+}
 hot() {
     trace=/var/run/hud-hot.log
     previous=$(grep -c 'LUT_PREFETCH group=' "$trace" || true)
@@ -285,7 +305,7 @@ hot() {
 stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000;
     /perf/close.arm key Left; /perf/close.arm key Left; /rescue/busybox usleep 1500000; }
 quick_off() { step_card; /rescue/busybox usleep 900000; /perf/close.arm tap 725 22; }
-arrow_taps() { tap_first_look 493 166; /perf/close.arm tap 307 166; }
+neighbour_taps() { pick_card; /perf/close.arm tap 145 82; }
 # Bug 3: preview on, try a look, then let the emergency S1 channel end the
 # session. /tmp/nxui-close is the production alternate path used when the
 # evdev node is unavailable; both routes call request_s1_close().
@@ -338,6 +358,8 @@ run_variant classic off noop
 printf '1\n' > /perf/mod/.state/lut-hud-layout
 run_variant legacy off legacy_idle
 printf '1\n' > /perf/mod/.state/lut-hud-theme
+run_variant wide off pick_wide_card
+printf '2\n' > /perf/mod/.state/lut-hud-theme
 run_variant hud off pick_card
 run_variant keys off browse
 run_variant immersive off immersive
@@ -346,10 +368,11 @@ run_variant motion_off off immersive
 rm -f /perf/mod/.state/lut-hud-motion
 run_variant drawer off open_drawer
 run_variant tune off tune
+run_variant peek off peek
 run_variant hot on hot
 run_variant stock_back on stock_back
 run_variant quick_off on quick_off
-run_variant arrows off arrow_taps
+run_variant neighbours off neighbour_taps
 run_variant shutter_restore on shutter_restore
 rm -f /var/run/nx300m-preview-backend
 run_confirm 1
@@ -358,8 +381,8 @@ rm -f /perf/mod/.state/lut-hud-layout /perf/mod/.state/lut-hud-theme /var/run/nx
 printf 'HUD_PROBE_DONE\n'
 '''
 
-VARIANTS = ('classic', 'legacy', 'hud', 'keys', 'immersive', 'motion_off', 'drawer', 'tune',
-            'hot', 'stock_back', 'quick_off', 'arrows', 'shutter_restore')
+VARIANTS = ('classic', 'legacy', 'wide', 'hud', 'keys', 'immersive', 'motion_off', 'drawer', 'tune',
+            'peek', 'hot', 'stock_back', 'quick_off', 'neighbours', 'shutter_restore')
 
 
 def collect(out, name):
@@ -444,7 +467,7 @@ def main():
     vm.prepare()
     nxui = ROOT / 'outputs/metol/nxui.arm'
     report = dict(passed=False,
-                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 240, compact 86, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
+                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 240, slim 160, compact 86, tune 344/58, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
                   candidate_sha256=hashlib.sha256(nxui.read_bytes()).hexdigest(),
                   captures={})
     started = False
@@ -470,7 +493,8 @@ def main():
         # Full-frame PPMs are ~0.5-1.1 MB and the serial channel is the slow
         # part of this probe. Keep one capture per layout that the task asks
         # about (classic / HUD strip / open drawer) instead of all twelve.
-        images = {('legacy', ''), ('hud', ''), ('hud', '-after'), ('drawer', '-after')}
+        images = {('legacy', ''), ('wide', '-after'), ('hud', ''), ('hud', '-after'),
+                  ('drawer', '-after'), ('peek', '-after')}
         for label in VARIANTS:
             for name in (f'{label}.log', f'{label}-ui.log', f'{label}.geometry',
                          f'{label}-after.geometry', f'{label}-actions.txt'):
@@ -478,8 +502,7 @@ def main():
             for suffix in ('', '-after'):
                 if (label, suffix) not in images:
                     continue
-                # `hud`/`drawer` keep ARGB32 in the settled frame; the rest stay PPM.
-                ext = '.pam' if (suffix == '-after' and label in ('hud', 'drawer')) else '.ppm'
+                ext = '.pam' if (suffix == '-after' and label in ('wide', 'hud', 'drawer', 'peek')) else '.ppm'
                 collect(out, f'{label}{suffix}{ext}.gz')
                 path = out / f'{label}{suffix}{ext}.gz'
                 (out / f'{label}{suffix}{ext}').write_bytes(gzip.decompress(path.read_bytes()))
@@ -516,13 +539,16 @@ def main():
             capture = report['captures'][label]
             if capture['height'] != 800 or capture['x']:
                 raise RuntimeError(f'{label} strip is not a full-width bottom window')
-        if hud['width'] != 240:
-            raise RuntimeError('Carousel is not 240 px')
+        if hud['width'] != 160:
+            raise RuntimeError('Slim carousel is not 160 px')
+        wide = report['captures']['wide']
+        if wide['width'] != 240 or wide['after_height'] != 240:
+            raise RuntimeError('The existing carousel preference did not retain its 240 px layout')
         legacy = report['captures']['legacy']
         if legacy['width'] != 224 or legacy['after_height'] != 224:
             raise RuntimeError('Original floating layout did not retain its 224 px geometry')
         for label in ('immersive', 'motion_off'):
-            if report['captures'][label]['after_height'] != 240:
+            if report['captures'][label]['after_height'] != 160:
                 raise RuntimeError(f'{label} did not restore the carousel')
         report['idle_and_wake'] = execution['output'].count('HUD_IMMERSIVE_WAKE=PASS') == 2
         if not report['idle_and_wake']:
@@ -540,6 +566,8 @@ def main():
         for label in ('drawer', 'tune'):
             if report['captures'][label]['after_height'] != 344:
                 raise RuntimeError(f'{label} tune window did not expand to 344 px')
+        if report['captures']['peek']['after_height'] != 58:
+            raise RuntimeError('The one-line tune window did not stay folded')
         if report['captures']['hot']['hot_preview'] == 0:
             raise RuntimeError('preview ON did not take the RAM-only hot path')
         report['input_while_prefetch_paused'] = 'HUD_PREFETCH_PAUSED_INPUT=PASS' in execution['output']
@@ -561,11 +589,11 @@ def main():
                 or not shortcut['hot_off'] or shortcut['choice_written'] or shortcut['confirm_events']):
             raise RuntimeError(f'Quick off did not select stock without saving: {shortcut_indices}, {shortcut}')
         report['quick_off_selects_stock_without_saving'] = True
-        arrow_log = (out / 'arrows-ui.log').read_text(errors='replace')
-        arrow_indices = [int(i) for i in re.findall(r'LUT_CHOICE event=select index=(\d+)',arrow_log)]
-        if arrow_indices != [1,0]:
-            raise RuntimeError(f'Touching the carousel arrows did not step in both directions: {arrow_indices}')
-        report['left_right_arrow_taps'] = True
+        neighbour_log = (out / 'neighbours-ui.log').read_text(errors='replace')
+        neighbour_indices = [int(i) for i in re.findall(r'LUT_CHOICE event=select index=(\d+)', neighbour_log)]
+        if neighbour_indices != [1, 0]:
+            raise RuntimeError(f'Touching the neighbouring names did not step in both directions: {neighbour_indices}')
+        report['left_right_neighbour_taps'] = True
         # Bug 3: a shutter exit must spawn the undo.
         if report['captures']['shutter_restore']['shutter_restore'] == 0:
             raise RuntimeError('shutter exit did not schedule the preview undo')
@@ -576,20 +604,22 @@ def main():
         # glyphs in the action row even though the geometry is correct. Check
         # the settled frame: the pre-tap snapshot still shows the first draw,
         # which Nuklear emits as a damaged sliver before the full strip exists.
-        # The footer band (y 192..221) carries the three actions and the
-        # tune frame's slider band (y 50..286) carries eight label glyphs.
+        # Each layout must render its main content and footer.
         from PIL import Image, ImageChops
         with Image.open(out / 'hud.ppm') as raw:
             strip = raw.rotate(90, expand=True).convert('RGB')
-            lane = strip.crop((20, 64, 240, 152))
-            backdrop = strip.crop((0, 64, 1, 152)).resize(lane.size, Image.Resampling.NEAREST)
+            lane = strip.crop((20, 46, 240, 110))
+            backdrop = strip.crop((0, 46, 1, 110)).resize(lane.size, Image.Resampling.NEAREST)
             if ImageChops.difference(lane,backdrop).getbbox() is not None:
                 raise RuntimeError('Carousel draws a neighbouring card to the left of its first item')
         report['first_item_left_lane_empty'] = True
-        for source, bands in (('hud-after.pam', ((0, 13, 800, 50), (0, 64, 800, 152),
-                                                    (0, 192, 800, 221))),
+        for source, bands in (('wide-after.pam', ((0, 13, 800, 50), (0, 64, 800, 152),
+                                                     (296, 152, 508, 182), (0, 192, 800, 221))),
+                              ('hud-after.pam', ((0, 5, 800, 39), (0, 46, 800, 110),
+                                                    (0, 121, 800, 150))),
                               ('drawer-after.pam', ((0, 0, 800, 44), (0, 50, 800, 286),
-                                                       (0, 292, 800, 344)))):
+                                                       (0, 292, 800, 344))),
+                              ('peek-after.pam', ((285, 8, 515, 50), (529, 8, 770, 50)))):
             with Image.open(load_frame(out / source)) as raw:
                 image = raw.rotate(90, expand=True).convert('RGB')
             for box in bands:
@@ -600,12 +630,12 @@ def main():
             if source == 'hud-after.pam':
                 centres = []
                 for left, right in ((49,129), (498,595), (599,691), (696,767)):
-                    rows = [y for y in range(18,46)
+                    rows = [y for y in range(6,38)
                             if any(min(pixel)>145 for pixel in image.crop((left,y,right,y+1)).get_flattened_data())]
                     if not rows:
                         raise RuntimeError(f'Carousel toolbar label {left}:{right} is missing')
                     centres.append((rows[0]+rows[-1])/2)
-                if max(centres)-min(centres)>1 or any(abs(y-31)>1 for y in centres):
+                if max(centres)-min(centres)>1 or any(abs(y-22)>1 for y in centres):
                     raise RuntimeError(f'Carousel toolbar label centres differ: {centres}')
                 report['toolbar_ink_centres_px'] = centres
         report['passed'] = True
