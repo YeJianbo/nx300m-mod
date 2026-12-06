@@ -330,6 +330,13 @@ static void nx_cpu_pixel(XSurface *s, int x, int y, struct nk_color c, unsigned 
     if (out_a > 255u) out_a = 255u;
     *pixel = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
 }
+static int nx_cpu_corner_inset(int radius,int row,int height) {
+    int dy=row<radius?radius-1-row:(row>=height-radius?row-(height-radius):0);
+    if(!dy)return 0;
+    int dx=radius-1,dy_squared=dy*dy,rr=radius*radius;
+    while(dx*dx+dy_squared>=rr)--dx;
+    return radius-1-dx;
+}
 static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, struct nk_color c) {
     int r = NK_MIN(round, NK_MIN(w/2, h/2));
     if (!c.a) return;
@@ -339,19 +346,9 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
     unsigned a=c.a, inv=255u-a;
     unsigned src_r=c.r*a, src_g=c.g*a, src_b=c.b*a;
     uint32_t opaque_color = 0xff000000u|((uint32_t)c.r<<16)|((uint32_t)c.g<<8)|c.b;
-    int radius_squared=r*r;
     for (int j=top; j<bottom; j++) {
-        int dy = j < y+r ? y+r-1-j : (j >= y+h-r ? j-(y+h-r) : 0);
-        int first=left, last=right;
-        if (dy) {
-            /* Find the span that passes the same strict circle test as the
-             * old per-pixel corner check. The interior is one contiguous run. */
-            int dx=r-1, dy_squared=dy*dy;
-            while (dx*dx+dy_squared>=radius_squared) --dx;
-            int inset=r-1-dx;
-            first=NK_MAX(first,x+inset);
-            last=NK_MIN(last,x+w-inset);
-        }
+        int inset=nx_cpu_corner_inset(r,j-y,h);
+        int first=NK_MAX(left,x+inset),last=NK_MIN(right,x+w-inset);
         uint32_t *row = s->pixels + (size_t)j*s->w;
         /* Fully covered opaque pixels replace the destination on both surfaces. */
         if (a==255u) {
@@ -365,6 +362,21 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
             unsigned out_g=nx_div255_round(src_g+((px>>8)&255u)*inv);
             unsigned out_b=nx_div255_round(src_b+(px&255u)*inv);
             row[i]=(out_a<<24)|(out_r<<16)|(out_g<<8)|out_b;
+        }
+    }
+}
+static void nx_cpu_rounded_stroke(XSurface *s,const struct nk_command_rect *c) {
+    int n=c->line_thickness;
+    int radius=NK_MIN(c->rounding,NK_MIN(c->w/2,c->h/2));
+    for(int y=NK_MAX(c->y,s->top);y<NK_MIN(c->y+c->h,s->bottom);y++){
+        int row=y-c->y;
+        int outer=nx_cpu_corner_inset(radius,row,c->h);
+        if(row<n||row>=c->h-n||c->w<=2*n){
+            nx_cpu_rect(s,c->x+outer,y,c->w-2*outer,1,0,c->color);
+        }else{
+            int inner=n+nx_cpu_corner_inset(NK_MAX(radius-n,0),row-n,c->h-2*n);
+            nx_cpu_rect(s,c->x+outer,y,inner-outer,1,0,c->color);
+            nx_cpu_rect(s,c->x+c->w-inner,y,inner-outer,1,0,c->color);
         }
     }
 }
@@ -536,6 +548,11 @@ static void nx_cpu_damage(XSurface *s,struct nk_color clear) {
         case NK_COMMAND_RECT_FILLED: {
             const struct nk_command_rect_filled *c=(const void *)cmd;
             bytes=offsetof(struct nk_command_rect_filled,color)+sizeof c->color;
+            bounds=(struct nx_cpu_box){c->x,c->y,c->x+c->w,c->y+c->h};
+        } break;
+        case NK_COMMAND_RECT_MULTI_COLOR: {
+            const struct nk_command_rect_multi_color *c=(const void *)cmd;
+            bytes=offsetof(struct nk_command_rect_multi_color,right)+sizeof c->right;
             bounds=(struct nx_cpu_box){c->x,c->y,c->x+c->w,c->y+c->h};
         } break;
         case NK_COMMAND_CIRCLE_FILLED: {
@@ -741,7 +758,7 @@ static struct nk_context *nk_xlib_init(XFont *font, Display *dpy, int screen, Wi
     if (xlib.surf->present_failed) return NULL;
     nk_init_default(&xlib.ctx,&font->handle); return &xlib.ctx;
 }
-static void nk_xlib_render(Drawable target, struct nk_color clear) {
+static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_strokes) {
     XSurface *s=xlib.surf; const struct nk_command *cmd;
     unsigned long long t_start=nx_cpu_timing?nx_cpu_us():0,t_damage=0,t_raster=0;
     if (s->present_failed) {nk_clear(&xlib.ctx);return;}
@@ -807,9 +824,20 @@ static void nk_xlib_render(Drawable target, struct nk_color clear) {
             if(c->x>=s->right||c->x+c->w<=s->left||c->y>=s->bottom||c->y+c->h<=s->top) break;
             nx_cpu_rect(s,c->x,c->y,c->w,c->h,c->rounding,c->color);
         } break;
+        case NK_COMMAND_RECT_MULTI_COLOR: {
+            const struct nk_command_rect_multi_color *c=(const void *)cmd;
+            /* The carousel uses a vertical alpha ramp over a single tint. */
+            int span=NK_MAX(1,c->h-1),delta=(int)c->bottom.a-c->left.a;
+            struct nk_color tint=c->left;
+            for(int j=NK_MAX(s->top,c->y);j<NK_MIN(s->bottom,c->y+c->h);j++){
+                tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
+                nx_cpu_rect(s,c->x,j,c->w,1,0,tint);
+            }
+        } break;
         case NK_COMMAND_RECT: {
             const struct nk_command_rect *c=(const void *)cmd;
             if(c->x>=s->right||c->x+c->w<=s->left||c->y>=s->bottom||c->y+c->h<=s->top) break;
+            if(rounded_strokes&&c->rounding){nx_cpu_rounded_stroke(s,c);break;}
             int n=c->line_thickness;
             nx_cpu_rect(s,c->x,c->y,c->w,n,0,c->color);nx_cpu_rect(s,c->x,c->y+c->h-n,c->w,n,0,c->color);
             nx_cpu_rect(s,c->x,c->y,n,c->h,0,c->color);nx_cpu_rect(s,c->x+c->w-n,c->y,n,c->h,0,c->color);
@@ -855,6 +883,9 @@ static void nk_xlib_render(Drawable target, struct nk_color clear) {
         s->last_damage_us=t_damage-t_start;s->last_raster_us=t_raster-t_damage;
         s->last_upload_us=nx_cpu_us()-t_raster;
     }
+}
+static void nk_xlib_render(Drawable target,struct nk_color clear) {
+    nx_cpu_render(target,clear,0);
 }
 static void nk_xlib_handle_event(Display *dpy, int screen, Window window, XEvent *event) {
     struct nk_context *ctx=&xlib.ctx;(void)dpy;(void)screen;(void)window;

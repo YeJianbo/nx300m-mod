@@ -13,7 +13,7 @@ Eight captures from the same guest and the same nxui.arm:
 * shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
-220/344/86 heights and the x=0 bottom pinning are verified from X, not from the
+240/344/86 heights and the x=0 bottom pinning are verified from X, not from the
 image. The preview-off variants assert the engine was never called and no
 card state was written; the hot variant asserts the RAM-only path was used.
 The settled strip and tune frames are also checked for glyph pixels in the
@@ -269,6 +269,7 @@ hot() {
 stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000;
     /perf/close.arm key Left; /perf/close.arm key Left; /rescue/busybox usleep 1500000; }
 quick_off() { step_card; /rescue/busybox usleep 900000; /perf/close.arm tap 725 22; }
+arrow_taps() { /perf/close.arm tap 493 166; /perf/close.arm tap 307 166; }
 # Bug 3: preview on, try a look, then let the emergency S1 channel end the
 # session. /tmp/nxui-close is the production alternate path used when the
 # evdev node is unavailable; both routes call request_s1_close().
@@ -332,6 +333,7 @@ run_variant tune off tune
 run_variant hot on hot
 run_variant stock_back on stock_back
 run_variant quick_off on quick_off
+run_variant arrows off arrow_taps
 run_variant shutter_restore on shutter_restore
 rm -f /var/run/nx300m-preview-backend
 run_confirm 1
@@ -341,7 +343,7 @@ printf 'HUD_PROBE_DONE\n'
 '''
 
 VARIANTS = ('classic', 'legacy', 'hud', 'keys', 'immersive', 'motion_off', 'drawer', 'tune',
-            'hot', 'stock_back', 'quick_off', 'shutter_restore')
+            'hot', 'stock_back', 'quick_off', 'arrows', 'shutter_restore')
 
 
 def collect(out, name):
@@ -426,7 +428,7 @@ def main():
     vm.prepare()
     nxui = ROOT / 'outputs/metol/nxui.arm'
     report = dict(passed=False,
-                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 220, compact 86, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
+                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 240, compact 86, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
                   candidate_sha256=hashlib.sha256(nxui.read_bytes()).hexdigest(),
                   captures={})
     started = False
@@ -498,13 +500,13 @@ def main():
             capture = report['captures'][label]
             if capture['height'] != 800 or capture['x']:
                 raise RuntimeError(f'{label} strip is not a full-width bottom window')
-        if hud['width'] != 220:
-            raise RuntimeError('Carousel is not 220 px')
+        if hud['width'] != 240:
+            raise RuntimeError('Carousel is not 240 px')
         legacy = report['captures']['legacy']
         if legacy['width'] != 224 or legacy['after_height'] != 224:
             raise RuntimeError('Original floating layout did not retain its 224 px geometry')
         for label in ('immersive', 'motion_off'):
-            if report['captures'][label]['after_height'] != 220:
+            if report['captures'][label]['after_height'] != 240:
                 raise RuntimeError(f'{label} did not restore the carousel')
         report['idle_and_wake'] = execution['output'].count('HUD_IMMERSIVE_WAKE=PASS') == 2
         if not report['idle_and_wake']:
@@ -543,6 +545,11 @@ def main():
                 or not shortcut['hot_off'] or shortcut['choice_written'] or shortcut['confirm_events']):
             raise RuntimeError(f'Quick off did not select stock without saving: {shortcut_indices}, {shortcut}')
         report['quick_off_selects_stock_without_saving'] = True
+        arrow_log = (out / 'arrows-ui.log').read_text(errors='replace')
+        arrow_indices = [int(i) for i in re.findall(r'LUT_CHOICE event=select index=(\d+)',arrow_log)]
+        if arrow_indices != [1,0]:
+            raise RuntimeError(f'Touching the carousel arrows did not step in both directions: {arrow_indices}')
+        report['left_right_arrow_taps'] = True
         # Bug 3: a shutter exit must spawn the undo.
         if report['captures']['shutter_restore']['shutter_restore'] == 0:
             raise RuntimeError('shutter exit did not schedule the preview undo')
@@ -553,16 +560,18 @@ def main():
         # glyphs in the action row even though the geometry is correct. Check
         # the settled frame: the pre-tap snapshot still shows the first draw,
         # which Nuklear emits as a damaged sliver before the full strip exists.
-        # The footer band (y 188..216) carries the three actions and the
+        # The footer band (y 192..221) carries the three actions and the
         # tune frame's slider band (y 50..286) carries eight label glyphs.
-        from PIL import Image
+        from PIL import Image, ImageChops
         with Image.open(out / 'hud.ppm') as raw:
             strip = raw.rotate(90, expand=True).convert('RGB')
-            if strip.crop((20, 53, 240, 161)).getbbox() is not None:
+            lane = strip.crop((20, 64, 240, 152))
+            backdrop = strip.crop((0, 64, 1, 152)).resize(lane.size, Image.Resampling.NEAREST)
+            if ImageChops.difference(lane,backdrop).getbbox() is not None:
                 raise RuntimeError('Carousel draws a neighbouring card to the left of its first item')
         report['first_item_left_lane_empty'] = True
-        for source, bands in (('hud-after.pam', ((0, 0, 800, 42), (0, 52, 800, 162),
-                                                    (0, 188, 800, 216))),
+        for source, bands in (('hud-after.pam', ((0, 13, 800, 50), (0, 64, 800, 152),
+                                                    (0, 192, 800, 221))),
                               ('drawer-after.pam', ((0, 0, 800, 44), (0, 50, 800, 286),
                                                        (0, 292, 800, 344)))):
             with Image.open(load_frame(out / source)) as raw:

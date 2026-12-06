@@ -82,7 +82,7 @@ class PanelGeometry(unittest.TestCase):
         panel = text(PANEL)
         body = text(NXUI)
         self.assertIn('#define NX_HUD_H 224', body)
-        self.assertIn('#define NX_CAROUSEL_H 220', body)
+        self.assertIn('#define NX_CAROUSEL_H 240', body)
         self.assertIn('#define NX_HUD_BADGE_H 86', body)
         self.assertIn('#define NX_HUD_TUNE_H 344', body)
         self.assertIn('const float rows_y=50.0f,row_h=56.0f;', panel)
@@ -174,8 +174,8 @@ class TextOnlyCards(unittest.TestCase):
     def test_off_card_still_draws_the_active_frame(self):
         panel = text(PANEL)
         card = block(panel, 'static void lut_hud_card(')
-        self.assertEqual(card.count('lut_hud_card_outline('), 1)
-        self.assertIn('if(primary)lut_hud_card_outline(canvas,rect,lut_hud_fade(hud_accent,alpha));', card)
+        self.assertIn('nk_stroke_rect(canvas,rect,14,2,lut_hud_fade(hud_accent,alpha));', card)
+        self.assertIn('nx_cpu_render(window,nk_rgba(0,0,0,0),lut_carousel);', panel)
 
     def test_engine_look_write_includes_newline(self):
         body = text(ENGINE)
@@ -223,9 +223,8 @@ class KeyMap(unittest.TestCase):
                                ('饱和度', 'grey - saturated red')):
             self.assertIn(label, panel)
         self.assertIn('static int track_hue_band(int field,struct nk_command_buffer *canvas,struct nk_rect track) {', panel)
-        # The CPU rasterizer has no multi-colour rect path, so the ramp is
-        # four solid slabs; adding the missing command would be a renderer change.
-        self.assertNotIn('nk_fill_rect_multi_color(', panel)
+        # The carousel's multi-colour rect only blends alpha vertically.
+        self.assertNotIn('nk_fill_rect_multi_color(', block(panel,'static int track_hue_band('))
         self.assertIn('w*0.25f,12),0,left)', panel)
         self.assertIn('if(track_hue_band(field,canvas,track)){', panel)
         # Brightness/contrast/shadow/highlight keep the neutral rail.
