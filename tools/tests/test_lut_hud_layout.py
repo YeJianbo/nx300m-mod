@@ -109,7 +109,7 @@ class TextOnlyCards(unittest.TestCase):
     def test_carousel_clips_cards_and_wraps_names(self):
         panel = text(PANEL)
         cards = block(panel, 'static void lut_hud_draw_cards(')
-        self.assertIn('nk_push_scissor(canvas,lut_hud_rect(', cards)
+        self.assertIn('nk_push_scissor(canvas,s<0?left_lane:right_lane);', cards)
         self.assertIn('nk_push_scissor(canvas,clip);', cards)
         card = block(panel, 'static void lut_hud_card(')
         self.assertIn('lut_hud_split_name(label,budget,label_font', card)
@@ -120,15 +120,12 @@ class TextOnlyCards(unittest.TestCase):
         self.assertIn('queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7)', draw)
         self.assertNotIn('if(child||queue.commit_requested){', draw)
 
-    def test_retarget_uses_the_current_animation_sample(self):
+    def test_center_card_is_drawn_after_touch_selection_and_neighbour_animation(self):
         panel = text(PANEL)
-        motion = block(panel, 'static void lut_hud_animate(')
-        self.assertIn('t->from=lut_hud_sample(t,now);', motion)
-        step = block(panel, 'static void lut_hud_step(int delta) {')
-        self.assertIn('rapid?90:140', step)
-        self.assertIn('position==0&&delta<0', step)
-        self.assertIn('position==last&&delta>0', step)
-        self.assertIn('NK_MAX(0,NK_MIN(last,position+delta))', step)
+        cards = block(panel, 'static void lut_hud_draw_cards(')
+        center = cards.index('lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,1,')
+        self.assertLess(cards.index('lut_hud_step(side);'), center)
+        self.assertLess(cards.rindex('nk_push_scissor(canvas,s<0?left_lane:right_lane);'), center)
 
     def test_classic_touch_zones_disabled_in_hud_and_swipe_routes_to_hud(self):
         body = text(NXUI)
@@ -152,8 +149,8 @@ class TextOnlyCards(unittest.TestCase):
         self.assertIn('lut_hud_build_cards();', step)
         self.assertIn('lut_hud_cards[next]', step)
         draw = block(panel, 'static void lut_hud_draw_cards(')
-        self.assertIn('if(p<0||p>=lut_hud_count)continue;', draw)
-        self.assertIn('lut_hud_cards[p]', draw)
+        self.assertRegex(draw, r'if\(\w+<0\|\|\w+>=lut_hud_count\)continue;')
+        self.assertIn('lut_hud_cards[position]', draw)
 
     def test_off_card_never_offers_the_tune_pill(self):
         self.assertIn('if(selected>0&&lut_in_group(selected))', text(PANEL))
@@ -178,7 +175,7 @@ class TextOnlyCards(unittest.TestCase):
         panel = text(PANEL)
         card = block(panel, 'static void lut_hud_card(')
         self.assertEqual(card.count('nk_stroke_rect('), 1)
-        self.assertIn('lut_hud_fade(hud_accent,alpha*focus)', card)
+        self.assertIn('if(primary)nk_stroke_rect(canvas,rect,7,2,lut_hud_fade(hud_accent,alpha));', card)
         self.assertIn('const struct nk_color hud_accent={88,209,239,255};', panel)
 
     def test_engine_look_write_includes_newline(self):

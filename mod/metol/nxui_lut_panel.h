@@ -313,8 +313,12 @@ static int lut_hud_motion_enabled,lut_hud_motion_quality,lut_hud_overruns;
 static long long lut_hud_idle_due,lut_hud_last_step,lut_hud_star_until;
 static int lut_hud_star_index;
 struct lut_hud_tween { float from,to; long long since; int duration; };
-static struct lut_hud_tween lut_hud_visibility,lut_hud_badge,lut_hud_track,lut_hud_group_slide;
+static struct lut_hud_tween lut_hud_visibility,lut_hud_badge,lut_hud_slide,lut_hud_group_slide;
 static int lut_hud_group_out[3],lut_hud_group_dir;
+/* The selected card never leaves the centre, so lut_hud_slide only carries the
+ * neighbour lanes: dir is the way the strip was stepped and pos is the
+ * selection that armed it, so a foreign selection change settles at once. */
+static int lut_hud_slide_dir,lut_hud_slide_pos,lut_hud_edge_hold,lut_hud_edge_dir;
 
 static float lut_hud_sample(const struct lut_hud_tween *t,long long now) {
     if(!t->duration||now>=t->since+t->duration)return t->to;
@@ -334,8 +338,8 @@ static void lut_hud_enter(void) {
     lut_hud_immersive=lut_hud_compact=lut_hud_leaving=lut_hud_hide_on_exit=0;
     lut_hud_last_step=lut_hud_star_until=0;
     lut_hud_visibility=(struct lut_hud_tween){0};
-    lut_hud_badge=lut_hud_track=lut_hud_group_slide=(struct lut_hud_tween){0};
-    lut_hud_track.to=-1.0f;
+    lut_hud_badge=lut_hud_slide=lut_hud_group_slide=(struct lut_hud_tween){0};
+    lut_hud_slide_dir=lut_hud_slide_pos=lut_hud_edge_hold=lut_hud_edge_dir=0;
     long long now=now_ms();
     lut_hud_idle_due=now+1500;
     /* Use the existing mapped stock font file and glyph cache. */
@@ -381,7 +385,7 @@ static void lut_hud_motion_tick(long long now) {
         lut_hud_animate(&lut_hud_badge,1,now,180);
         nx_ui_log("LUT_HUD immersive=1");
     }
-    struct lut_hud_tween *motion[]={&lut_hud_visibility,&lut_hud_badge,&lut_hud_track,&lut_hud_group_slide};
+    struct lut_hud_tween *motion[]={&lut_hud_visibility,&lut_hud_badge,&lut_hud_slide,&lut_hud_group_slide};
     for(unsigned i=0;i<sizeof motion/sizeof *motion;i++)if(motion[i]->duration){
         dirty=1;
         if(now>=motion[i]->since+motion[i]->duration)motion[i]->duration=0;
@@ -402,7 +406,7 @@ static void lut_hud_motion_tick(long long now) {
 }
 static int lut_hud_moving(void) {
     return lut_carousel&&lut_mode&&(lut_hud_visibility.duration||lut_hud_badge.duration||
-        lut_hud_track.duration||lut_hud_group_slide.duration||lut_hud_star_until);
+        lut_hud_slide.duration||lut_hud_group_slide.duration||lut_hud_star_until);
 }
 static void lut_hud_draw_cost(long long elapsed) {
     if(!lut_hud_moving()||lut_hud_motion_quality==2)return;
@@ -411,7 +415,7 @@ static void lut_hud_draw_cost(long long elapsed) {
     lut_hud_overruns=0;
     nx_ui_log("LUT_HUD motion_quality=%d",++lut_hud_motion_quality);
     if(lut_hud_motion_quality==2){
-        lut_hud_visibility.duration=lut_hud_badge.duration=lut_hud_track.duration=lut_hud_group_slide.duration=0;
+        lut_hud_visibility.duration=lut_hud_badge.duration=lut_hud_slide.duration=lut_hud_group_slide.duration=0;
         lut_hud_star_until=0;dirty=1;
     }
 }
@@ -731,6 +735,10 @@ static void lut_slider_row(int field,float x,float y,float w) {
 #define NX_HUD_CARD_W 250
 #define NX_HUD_CARD_H 114
 #define NX_HUD_CARD_GAP 12
+/* A discrete step that reaches an end is repeated faster than this while the
+ * user keeps holding the input; only a later, separate step past the end is
+ * allowed to cycle. */
+#define NX_HUD_BURST_MS 240
 /* The strip always starts with the stock card. lut_filtered is built from
  * index 1 (category membership is undefined for the off card), so reusing it
  * here made "原厂关" unreachable: stepping left from the first look wrapped to
@@ -758,13 +766,6 @@ static void lut_hud_follow(void) {
         lut_hud_scroll=lut_hud_count>NX_HUD_CARDS?lut_hud_count-NX_HUD_CARDS:0;
     if(lut_hud_scroll<0)lut_hud_scroll=0;
 }
-static void lut_hud_align_track(void) {
-    if(!lut_hud_count)return;
-    if(!lut_hud_track.duration||
-       lut_hud_cards[lut_hud_wrap((int)lut_hud_track.to)]!=selected){
-        lut_hud_track.to=(float)lut_hud_position();lut_hud_track.duration=0;
-    }
-}
 static void lut_hud_group_pick(int group,int direction) {
     int previous=lut_category, before=selected;
     if(!lut_carousel){
@@ -784,7 +785,8 @@ static void lut_hud_group_pick(int group,int direction) {
     if(lut_category!=group)return;
     int remembered=lut_hud_group_pick_memory[group];
     if(remembered==0||lut_in_group(remembered))choose(remembered);
-    lut_hud_track.duration=0;lut_hud_track.to=-1;
+    lut_hud_slide.duration=0;
+    lut_hud_edge_hold=0;
     lut_hud_group_dir=direction;
     lut_hud_group_slide=(struct lut_hud_tween){0};
     lut_hud_animate(&lut_hud_group_slide,1,now_ms(),160);
@@ -819,25 +821,45 @@ static void lut_hud_step(int delta) {
         lut_hud_follow();
         return;
     }
-    lut_hud_align_track();
-    int position=lut_hud_position(), last=lut_hud_count-1;
-    int wrap=(position==0&&delta<0)||(position==last&&delta>0);
-    int next=wrap?(delta<0?last:0):NK_MAX(0,NK_MIN(last,position+delta));
-    choose(lut_hud_cards[next]);
-    if(selected!=before){
-        long long now=now_ms();
-        int rapid=now-lut_hud_last_step<140;
-        lut_hud_last_step=now;
-        float target=(float)next;
-        lut_hud_group_slide.duration=0;
-        if(wrap){lut_hud_track.to=target;lut_hud_track.duration=0;}
-        else lut_hud_animate(&lut_hud_track,target,now,rapid?90:140);
-        /* Skip over intermediate cards when a swipe or fast dial gets well
-         * ahead of the visible strip. The scheduler never queues a tween. */
-        if(lut_hud_track.from<target-2)lut_hud_track.from=target-2;
-        if(lut_hud_track.from>target+2)lut_hud_track.from=target+2;
-        lut_hud_schedule_preview();
+    long long now=now_ms();
+    int position=lut_hud_position(),last=lut_hud_count-1,dir=delta<0?-1:1;
+    int target=position+delta,magnitude=delta<0?-delta:delta,next;
+    if(target<0||target>last){
+        /* A flick that overshoots stops on the boundary. A discrete step past
+         * an end only cycles once the burst that reached it has stopped: a
+         * held input keeps landing on the same end, a fresh one cycles. */
+        int edge=dir<0?0:last;
+        int held=magnitude==1&&lut_hud_edge_hold&&lut_hud_edge_dir==dir&&
+            now-lut_hud_last_step<NX_HUD_BURST_MS;
+        if(position!=edge||held){
+            next=edge;
+            if(held)lut_hud_last_step=now;
+            else lut_hud_edge_hold=0;
+        }else{
+            next=dir<0?last:0;
+            lut_hud_edge_hold=0;
+        }
+    }else{
+        next=target;
+        lut_hud_edge_hold=magnitude==1&&next==(dir<0?0:last);
+        lut_hud_edge_dir=dir;
     }
+    if(next==position)return;
+    choose(lut_hud_cards[next]);
+    if(selected==before)return;
+    int rapid=now-lut_hud_last_step<140;
+    lut_hud_last_step=now;
+    lut_hud_group_slide.duration=0;
+    lut_hud_slide_dir=next>position?1:-1;
+    lut_hud_slide_pos=next;
+    /* Only the neighbour lanes replay one step of travel; the centre card is
+     * drawn from selected at offset zero and never reads this tween. */
+    int jumped=next-position>1||position-next>1;
+    lut_hud_slide=(struct lut_hud_tween){0,1.0f,now,0};
+    if(lut_hud_motion_enabled&&lut_hud_motion_quality<2&&!jumped)
+        lut_hud_slide.duration=rapid?110:150;
+    lut_hud_schedule_preview();
+    dirty=1;
 }
 /* Read neighbouring looks only after browsing settles. A separate, low
  * priority process warms the shared cache so even a blocked card read cannot
@@ -1064,22 +1086,20 @@ static void lut_hud_star(struct nk_command_buffer *canvas,float x,float y,float 
         nk_fill_triangle(canvas,x,y,x+px[i]*radius,y+py[i]*radius,x+px[next]*radius,y+py[next]*radius,color);
     }
 }
-static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,float shift,
-    float opacity,int outgoing,long long now,const struct nk_user_font *title,const struct nk_user_font *small) {
+static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
+    float opacity,int primary,long long now,const struct nk_user_font *title,const struct nk_user_font *small) {
     float distance=slot<0?-slot:slot;
     if(distance>1.36f||index<0)return;
-    float focus=1.0f-NK_MIN(distance,1.0f);
-    float scale=lut_hud_motion_quality? (focus>=0.5f?1.0f:0.0f) : focus;
+    float scale=primary?1.0f:(lut_hud_motion_quality?0.0f:NK_MIN(.3f,1.0f-NK_MIN(distance,1.0f)));
     float w=width*(.28f+.08f*scale), h=70.0f+28.0f*scale;
-    float center=width*.5f+slot*width*.335f+shift;
+    float center=width*.5f+slot*width*.335f;
     float edge_opacity=distance<=1?1.0f:(1.36f-distance)/.36f;
     float alpha=opacity*edge_opacity;
     struct nk_rect rect=lut_hud_rect(nk_rect(center-w*.5f,91.0f-h*.5f,w,h));
     if(rect.x+rect.w<=0||rect.x>=width)return;
-    nk_fill_rect(canvas,rect,7,lut_hud_pane(HUD_ALPHA_SIDE+(int)((HUD_ALPHA_CENTER-HUD_ALPHA_SIDE)*focus+.5f),alpha));
-    if(focus>0)nk_stroke_rect(canvas,rect,7,2,lut_hud_fade(hud_accent,alpha*focus));
+    nk_fill_rect(canvas,rect,7,lut_hud_pane(primary?HUD_ALPHA_CENTER:HUD_ALPHA_SIDE,alpha));
+    if(primary)nk_stroke_rect(canvas,rect,7,2,lut_hud_fade(hud_accent,alpha));
 
-    int primary=focus>=.72f;
     const struct nk_user_font *label_font=primary?title:small;
     /* Fixed wrapping budgets keep glyph placement stable as a card grows. */
     struct hud_name { char label[192], first[192], second[192]; int budget; };
@@ -1093,7 +1113,7 @@ static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,f
         name->budget=budget;
     }
     float line_h=label_font->height+2.0f;
-    int show_brand=index>0&&focus>=.86f;
+    int show_brand=index>0&&primary;
     float advance=primary?31.0f:line_h;
     float title_height=line_h+(name->second[0]?advance:0);
     float label_y=show_brand?rect.y+7+NK_MAX(0.0f,(rect.h-33-title_height)*.5f):
@@ -1116,7 +1136,7 @@ static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,f
             nk_stroke_line(canvas,x,y+5,x+4,y+9,2,saved);
             nk_stroke_line(canvas,x+4,y+9,x+11,y+1,2,saved);
         }
-        int pulse=!outgoing&&lut_hud_star_until>now&&lut_hud_star_index==index;
+        int pulse=lut_hud_star_until>now&&lut_hud_star_index==index;
         if(lut_favorite[index]||pulse){
             float remaining=pulse?(lut_hud_star_until-now)/120.0f:0.0f;
             float a=lut_favorite[index]?alpha:alpha*remaining;
@@ -1128,33 +1148,77 @@ static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,f
 static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,float opacity,
     const struct nk_user_font *title,const struct nk_user_font *small,int interactive) {
     if(!lut_hud_count)return;
-    lut_hud_align_track();
+    if(lut_hud_slide.duration&&lut_hud_slide_pos!=lut_hud_position())lut_hud_slide.duration=0;
+    /* A tap selects before the frame is composed, so the card in the centre is
+     * the look the user just picked and not the one underneath the finger. */
+    if(interactive&&nk_input_is_mouse_released(&ctx->input,NK_BUTTON_LEFT)){
+        /* Stable touch lanes prevent a moving card from turning one tap into
+         * two selections. A swipe has already consumed the pointer release. */
+        for(int side=-1;side<=1;side+=2){
+            int slot=lut_hud_position()+side;
+            if(slot<0||slot>=lut_hud_count)continue;
+            struct nk_rect lane=lut_hud_rect(nk_rect(side<0?0:width*.68f,47,width*.32f,92));
+            if(nk_input_is_mouse_hovering_rect(&ctx->input,lane)&&
+               nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,lane,0)){
+                lut_hud_step(side);break;
+            }
+        }
+    }
     int position=lut_hud_position();
     struct nk_rect clip=canvas->clip;
-    nk_push_scissor(canvas,lut_hud_rect(nk_rect(NX_HUD_EDGE,40,width-2*NX_HUD_EDGE,100)));
-    float slide=0.0f;
+    struct nk_rect band=lut_hud_rect(nk_rect(NX_HUD_EDGE,40,width-2*NX_HUD_EDGE,100));
+    /* Neighbour lanes end at the centre card's box, so a moving card is cut off
+     * behind the selected one instead of ever painting over it. */
+    const float centre_w=width*.36f;
+    struct nk_rect left_lane=lut_hud_rect(nk_rect(NX_HUD_EDGE,40,
+        width*.5f-centre_w*.5f-NX_HUD_EDGE,100));
+    struct nk_rect right_lane=lut_hud_rect(nk_rect(width*.5f+centre_w*.5f,40,
+        width*.5f-centre_w*.5f-NX_HUD_EDGE,100));
     if(lut_hud_group_slide.duration){
+        /* Group switch: the old lanes leave and the new lanes arrive, while the
+         * centre already shows the newly selected card from the first frame. */
         float t=(float)(now-lut_hud_group_slide.since)/lut_hud_group_slide.duration;
         t=NK_MIN(1.0f,t);
-        float phase=t<.5f?1.0f-2.0f*t:2.0f-2.0f*t;
-        float cube=phase*phase*phase;
-        if(t<.5f){
-            slide=-lut_hud_group_dir*(1.0f-cube)*80.0f;
-            for(int i=-1;i<=1;i++)
-                lut_hud_card(canvas,lut_hud_group_out[i+1],(float)i,slide,opacity*cube,1,now,title,small);
-            nk_push_scissor(canvas,clip);
-            return;
+        for(int s=-1;s<=1;s+=2){
+            int at=position+s;
+            if(at<0||at>=lut_hud_count)continue;
+            /* lut_hud_group_out already holds recipe ids, the new side a position. */
+            int card;float slot,alpha;
+            if(t<.5f){
+                float k=t*2.0f,e=1.0f-(1.0f-k)*(1.0f-k)*(1.0f-k);
+                card=lut_hud_group_out[s+1];
+                slot=(float)s-lut_hud_group_dir*.30f*e;
+                alpha=opacity*(1.0f-e);
+            }else{
+                float k=(t-.5f)*2.0f,e=1.0f-(1.0f-k)*(1.0f-k)*(1.0f-k);
+                card=lut_hud_cards[at];
+                slot=(float)s+lut_hud_group_dir*.30f*(1.0f-e);
+                alpha=opacity*e;
+            }
+            if(card<0||card==lut_hud_cards[position])continue;
+            nk_push_scissor(canvas,s<0?left_lane:right_lane);
+            lut_hud_card(canvas,card,slot,alpha,0,now,title,small);
         }
-        slide=lut_hud_group_dir*cube*80.0f;
-        opacity*=1.0f-cube;
+    }else{
+        /* Only the two neighbours take part: they replay the one step of travel
+         * the strip would have made, so the old centre slides out and the card
+         * beyond the edge follows it in. Everything else stays put. */
+        float travel=lut_hud_slide.duration?1.0f-lut_hud_sample(&lut_hud_slide,
+            NK_MAX(now,lut_hud_slide.since)):0.0f;
+        int dir=lut_hud_slide_dir<0?-1:1;
+        for(int s=-1;s<=1;s+=2){
+            int index=position+s;
+            if(index<0||index>=lut_hud_count)continue;
+            float slot=(float)s+dir*travel;
+            if((slot<0?-slot:slot)>1.36f)continue;
+            nk_push_scissor(canvas,s<0?left_lane:right_lane);
+            lut_hud_card(canvas,lut_hud_cards[index],slot,opacity,0,now,title,small);
+        }
     }
-    float center=lut_hud_sample(&lut_hud_track,now);
-    int nearest=(int)(center+(center<0?-.5f:.5f));
-    for(int off=-2;off<=2;off++){
-        int p=nearest+off;
-        if(p<0||p>=lut_hud_count)continue;
-        lut_hud_card(canvas,lut_hud_cards[p],p-center,slide,opacity,0,now,title,small);
-    }
+    /* The selected card is composed last, at the exact middle of the 800 px
+     * canvas: offset zero, no slide, maximum scale and the accent ring. */
+    nk_push_scissor(canvas,band);
+    lut_hud_card(canvas,lut_hud_cards[position],0.0f,opacity,1,now,title,small);
     nk_push_scissor(canvas,clip);
     if((lut_submit_failed||lut_favorite_notice)&&status[0]){
         char warning[sizeof status];
@@ -1171,22 +1235,9 @@ static void lut_hud_draw_cards(struct nk_command_buffer *canvas,long long now,fl
         struct nk_rect rail=lut_hud_rect(nk_rect(NX_HUD_EDGE,150,width-2*NX_HUD_EDGE-104,2));
         nk_fill_rect(canvas,rail,1,lut_hud_fade(nk_rgba(176,190,197,90),opacity));
         if(looks){
-            /* Ease within a group, but keep progress inside its endpoints at a wrap. */
-            float shown=(center<0||center>looks)?(float)position:center;
-            rail.w*=shown/looks;
+            /* The rail follows the selection, which changes on the same frame. */
+            rail.w*=(float)position/looks;
             nk_fill_rect(canvas,rail,1,lut_hud_fade(hud_accent,opacity));
-        }
-    }
-    if(interactive&&nk_input_is_mouse_released(&ctx->input,NK_BUTTON_LEFT)){
-        /* Stable touch lanes prevent a moving card from turning one tap into
-         * two selections. A swipe has already consumed the pointer release. */
-        for(int side=-1;side<=1;side+=2){
-            if(position+side<0||position+side>=lut_hud_count)continue;
-            struct nk_rect lane=lut_hud_rect(nk_rect(side<0?0:width*.68f,47,width*.32f,92));
-            if(nk_input_is_mouse_hovering_rect(&ctx->input,lane)&&
-               nk_input_has_mouse_click_down_in_rect(&ctx->input,NK_BUTTON_LEFT,lane,0)){
-                lut_hud_step(side);break;
-            }
         }
     }
 }
