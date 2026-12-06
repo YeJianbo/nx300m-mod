@@ -202,7 +202,9 @@ noop() { :; }
 # Tap the next look in the right-hand lane and use the bottom Fn action.
 tap_first_look() {
     # Capturing the first frame can outlast the idle timer under QEMU.
-    # A tap in the compact HUD wakes it before the card can be selected.
+    # Space wakes the carousel without choosing a look or changing a setting.
+    /perf/close.arm key space
+    /rescue/busybox usleep 300000
     for press in 1 2; do
         /perf/close.arm tap "$1" "$2"
         for attempt in 1 2 3 4 5 6; do
