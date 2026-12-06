@@ -9,6 +9,7 @@ Eight captures from the same guest and the same nxui.arm:
 * tune:    tune open, ◄► value and ▲▼ field -> 344 px, still local
 * hot:     preview ON, two card steps          -> RAM-only hot preview calls
 * stock_back: preview ON, step out and back to card 0 -> off passthrough
+* quick_off: preview ON, tap 关 LUT from a look -> card 0 without committing
 * shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
@@ -267,6 +268,7 @@ hot() {
 # sequential, so two lefts return to the stock card from slot 2.
 stock_back() { step_card; /rescue/busybox usleep 1500000; step_card; /rescue/busybox usleep 1500000;
     /perf/close.arm key Left; /perf/close.arm key Left; /rescue/busybox usleep 1500000; }
+quick_off() { step_card; /rescue/busybox usleep 900000; /perf/close.arm tap 725 22; }
 # Bug 3: preview on, try a look, then let the emergency S1 channel end the
 # session. /tmp/nxui-close is the production alternate path used when the
 # evdev node is unavailable; both routes call request_s1_close().
@@ -329,6 +331,7 @@ run_variant drawer off open_drawer
 run_variant tune off tune
 run_variant hot on hot
 run_variant stock_back on stock_back
+run_variant quick_off on quick_off
 run_variant shutter_restore on shutter_restore
 rm -f /var/run/nx300m-preview-backend
 run_confirm 1
@@ -338,7 +341,7 @@ printf 'HUD_PROBE_DONE\n'
 '''
 
 VARIANTS = ('classic', 'legacy', 'hud', 'keys', 'immersive', 'motion_off', 'drawer', 'tune',
-            'hot', 'stock_back', 'shutter_restore')
+            'hot', 'stock_back', 'quick_off', 'shutter_restore')
 
 
 def collect(out, name):
@@ -483,7 +486,7 @@ def main():
                 tune_dirs=f'TUNE-DIR {label}' in execution['output'],
                 choice_written=f'CHOICE-WRITTEN {label}' in execution['output'],
             )
-            if label not in ('hot', 'stock_back', 'shutter_restore'):
+            if label not in ('hot', 'stock_back', 'quick_off', 'shutter_restore'):
                 if report['captures'][label]['engine_calls']:
                     raise RuntimeError(f'{label} reached the engine with the preview off')
                 if report['captures'][label]['choice_written'] or report['captures'][label]['tune_dirs']:
@@ -533,6 +536,13 @@ def main():
             raise RuntimeError('stock_back never returned to the stock card')
         if report['captures']['stock_back']['hot_off'] == 0:
             raise RuntimeError('stock card did not publish the off passthrough')
+        shortcut = report['captures']['quick_off']
+        shortcut_log = (out / 'quick_off-ui.log').read_text(errors='replace')
+        shortcut_indices = [int(i) for i in re.findall(r'LUT_CHOICE event=select index=(\d+)',shortcut_log)]
+        if (len(shortcut_indices) != 2 or shortcut_indices[0] <= 0 or shortcut_indices[-1] != 0
+                or not shortcut['hot_off'] or shortcut['choice_written'] or shortcut['confirm_events']):
+            raise RuntimeError(f'Quick off did not select stock without saving: {shortcut_indices}, {shortcut}')
+        report['quick_off_selects_stock_without_saving'] = True
         # Bug 3: a shutter exit must spawn the undo.
         if report['captures']['shutter_restore']['shutter_restore'] == 0:
             raise RuntimeError('shutter exit did not schedule the preview undo')

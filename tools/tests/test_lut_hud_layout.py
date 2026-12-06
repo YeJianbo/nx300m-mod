@@ -174,9 +174,8 @@ class TextOnlyCards(unittest.TestCase):
     def test_off_card_still_draws_the_active_frame(self):
         panel = text(PANEL)
         card = block(panel, 'static void lut_hud_card(')
-        self.assertEqual(card.count('nk_stroke_rect('), 1)
-        self.assertIn('if(primary)nk_stroke_rect(canvas,rect,7,2,lut_hud_fade(hud_accent,alpha));', card)
-        self.assertIn('const struct nk_color hud_accent={88,209,239,255};', panel)
+        self.assertEqual(card.count('lut_hud_card_outline('), 1)
+        self.assertIn('if(primary)lut_hud_card_outline(canvas,rect,lut_hud_fade(hud_accent,alpha));', card)
 
     def test_engine_look_write_includes_newline(self):
         body = text(ENGINE)

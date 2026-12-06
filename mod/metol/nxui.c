@@ -440,7 +440,7 @@ static void nx_apply_hud_surface_style(void) {
     }
 }
 static XFont *hint_font;
-static XFont *lut_hud_title_font;
+static XFont *lut_hud_title_font,*lut_hud_ui_font;
 static const char *panel_font_source;
 static const struct nk_user_font *panel_hint_font(void) {
     return hint_font?&hint_font->handle:ctx->style.font;
@@ -3229,6 +3229,7 @@ int main(int argc, char **argv) {
     nx_panel_input_drain_s1(&panel_input, request_s1_close);
     nk_xlib_shutdown(); nk_xfont_del(display, font);nk_xfont_del(display,hint_font);
     nk_xfont_del(display,lut_hud_title_font);
+    nk_xfont_del(display,lut_hud_ui_font);
     alarm(0);
     nx_panel_input_close_evdev(&panel_input);
     alarm(5);
