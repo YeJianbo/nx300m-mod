@@ -24,6 +24,8 @@ static int feature_saved_fps=30;
 /* 0 = classic 800x480 panel, 1 = experimental floating HUD. Sampled on page
  * entry from the same strict reader the LUT panel uses. */
 static int feature_saved_layout;
+static int feature_hud_theme;
+static int feature_hud_motion;
 /* 0 = standard photo LUT only (no S2 liveview modification), 1 = experimental S2 live preview. */
 static int feature_saved_preview;
 static int feature_saved_mode_lock,feature_saved_animation,feature_saved_iso_lock;
@@ -36,6 +38,12 @@ static unsigned char feature_disabled[NXUI_MAX_ITEMS];
  * successful start, never from an assumption. */
 static char feature_hotspot_state[32],feature_hotspot_ssid[40],feature_hotspot_address[32];
 static char feature_telnet_state[32],feature_telnet_address[64];
+/* Saved password-mode preference (0 = WPA2, 1 = open AP) and the mode the
+ * running hostapd actually uses. The live value comes from the runtime
+ * security marker so a preference changed while the AP is up cannot make the
+ * pairing card claim the wrong QR type. Neither flag is the HTTP auth switch:
+ * .state/remote-auth.enabled stays independent in both modes. */
+static int feature_hotspot_open,feature_hotspot_live_open;
 /* On-screen credential. The value comes from the HOTSPOT_CREDENTIALS line the
  * script prints on the child pipe; nxui masks it before anything reaches a log,
  * and this buffer is never written to a file. It is cleared when the page
@@ -44,7 +52,7 @@ static int feature_saved_value(const char *name,int fallback);
 static char feature_hotspot_password[24],feature_remote_address[32];
 static int feature_wifi_key_bind;
 static void feature_wireless_credentials_snapshot(void) {
-    if(mfw_preview!=7||strcmp(feature_hotspot_state,"on")!=0)
+    if(mfw_preview!=7||strcmp(feature_hotspot_state,"on")!=0||feature_hotspot_live_open)
         feature_hotspot_password[0]=0;
     feature_remote_address[0]=0;
     /* The pairing address is the hotspot address with the remote port; it is
@@ -63,6 +71,17 @@ static void feature_wireless_snapshot(void) {
     if(in){if(fgets(line,sizeof line,in)){line[strcspn(line,"\r\n")]=0;snprintf(feature_hotspot_state,sizeof feature_hotspot_state,"%.*s",31,line);}fclose(in);}
     in=fopen("/var/run/nx300m-hotspot/ssid","r");
     if(in){if(fgets(line,sizeof line,in)){line[strcspn(line,"\r\n")]=0;snprintf(feature_hotspot_ssid,sizeof feature_hotspot_ssid,"%.*s",39,line);}fclose(in);}
+    feature_hotspot_open=feature_saved_value("hotspot-open",0)==1;
+    feature_hotspot_live_open=feature_hotspot_open;
+    in=fopen("/var/run/nx300m-hotspot/security","r");
+    if(in){
+        if(fgets(line,sizeof line,in)){
+            line[strcspn(line,"\r\n")]=0;
+            if(!strcmp(line,"open"))feature_hotspot_live_open=1;
+            else if(!strcmp(line,"wpa2"))feature_hotspot_live_open=0;
+        }
+        fclose(in);
+    }
     if(*feature_hotspot_state&&!strcmp(feature_hotspot_state,"on")){
         in=fopen("/var/run/nx300m-hotspot/address","r");
         if(in){if(fgets(line,sizeof line,in)){line[strcspn(line,"\r\n")]=0;snprintf(feature_hotspot_address,sizeof feature_hotspot_address,"%.*s",31,line);}fclose(in);}
@@ -204,6 +223,8 @@ static void feature_snapshot(void) {
     snprintf(path,sizeof path,"%s/.state/lut-fps",nx_ui_data_root());
     feature_read_lut_fps(path);
     feature_saved_layout=nx_ui_pref_read_layout();
+    feature_hud_theme=nx_ui_pref_read_hud_theme();
+    feature_hud_motion=nx_ui_pref_read_hud_motion();
     feature_saved_preview=feature_saved_value("lut-preview",0)==1;
     snprintf(path,sizeof path,"%s/lenses.txt",nx_ui_data_root());in=fopen(path,"r");
     if(in){while(feature_lens_count<64&&fgets(line,sizeof line,in)){
@@ -261,6 +282,18 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_begin(mfw_preview,row,feature_saved_layout?1:0);
         feature_popup_add("全屏","lut-hud-layout-0");
         feature_popup_add("悬浮","lut-hud-layout-1");
+        return 1;
+    }
+    if(!strcmp(action,"lut-hud-motion")){
+        feature_popup_begin(mfw_preview,row,feature_hud_motion);
+        feature_popup_add("关","lut-hud-motion-0");
+        feature_popup_add("开","lut-hud-motion-1");
+        return 1;
+    }
+    if(!strcmp(action,"lut-hud-theme")){
+        feature_popup_begin(mfw_preview,row,feature_hud_theme);
+        feature_popup_add("原版","lut-hud-theme-0");
+        feature_popup_add("胶片轮播","lut-hud-theme-1");
         return 1;
     }
     if(!strcmp(action,"fw-mode-lock")){
@@ -406,6 +439,10 @@ static void feature_page(int page_id) {
         feature_add("LUT 取景帧率","lut-fps-menu",value,1);
         feature_add("LUT 界面布局","lut-hud-layout",
             feature_saved_layout?"悬浮":"全屏",1);
+        if(feature_saved_layout){
+            feature_add("悬浮界面主题","lut-hud-theme",feature_hud_theme?"胶片轮播":"原版",1);
+            if(feature_hud_theme)feature_add("轮播动效","lut-hud-motion",feature_hud_motion?"开":"关",1);
+        }
         feature_add("系统调试与状态","debug","",1);
     }else if(page_id==6){
         feature_add("不记录手动镜头","lens-clear",feature_lens_selected<0?"当前":"",1);
@@ -425,6 +462,11 @@ static void feature_page(int page_id) {
             feature_add("显示热点密码","hotspot-credentials","",1);
         else
             feature_add("显示热点密码","unavailable","",0);
+        /* Saved AP security. The write goes straight to the SD preference
+         * because the panel action whitelist is not part of this change; the
+         * hotspot script applies it on the next start. */
+        feature_add("热点密码","hotspot-password-toggle",
+            feature_hotspot_open?"关 · 开放网络":"开",1);
         feature_add("网络信息","network-info","",1);
         /* 连接鉴权 state combines the persisted flag with the runtime's own
          * publication (.state/remote-auth.status = on/off/failed, rewritten by
@@ -503,7 +545,8 @@ static int feature_action(const char *action) {
     if(!strcmp(action,"settings")){feature_page(5);return 1;}
     /* A configurable row opens the right-side single-select popup. It never
      * cycles the value in place and never swaps the whole page. */
-    if(!strcmp(action,"lut-fps-menu")||!strcmp(action,"lut-hud-layout")||
+    if(!strcmp(action,"lut-fps-menu")||!strcmp(action,"lut-hud-layout")||!strcmp(action,"lut-hud-motion")||
+       !strcmp(action,"lut-hud-theme")||
        !strcmp(action,"fw-mode-lock")||!strcmp(action,"fw-animation")||
        !strcmp(action,"fw-mode")||!strcmp(action,"fw-auto-iso")||
        !strcmp(action,"fw-auto-iso-max")||!strncmp(action,"fw-auto-iso-max-",16)||
@@ -543,6 +586,18 @@ static int feature_action(const char *action) {
         message("已保存");
         return 1;
     }
+    if(!strcmp(action,"lut-hud-motion-0")||!strcmp(action,"lut-hud-motion-1")){
+        if(mfw_readonly)return 1;
+        if(!nx_ui_pref_write("lut-hud-motion",action[15]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
+        feature_page(5);
+        return 1;
+    }
+    if(!strcmp(action,"lut-hud-theme-0")||!strcmp(action,"lut-hud-theme-1")){
+        if(mfw_readonly)return 1;
+        if(!nx_ui_pref_write("lut-hud-theme",action[14]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
+        feature_page(5);
+        return 1;
+    }
     if(!strcmp(action,"lens-info")){feature_page(9);return 1;}
     if(!strcmp(action,"connection")){
         feature_page(7);
@@ -561,6 +616,24 @@ static int feature_action(const char *action) {
         if(!nx_ui_pref_write("hotspot-autostart",text)){message("保存失败 · 请重试");return 1;}
         feature_page(7);
         message(next?"已保存 · 下次开机自动开启热点":"已保存 · 开机不再自动开启热点");
+        return 1;
+    }
+    if(!strcmp(action,"hotspot-password-toggle")){
+        /* The hotspot password switch is an SD preference, independent of the
+         * HTTP Basic auth switch. It is applied when the AP next starts, so a
+         * pending change must not be presented as the live pairing mode. */
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        if(child){message("上一个操作仍在执行");return 1;}
+        int open=feature_saved_value("hotspot-open",0)==1;
+        int next=open?0:1;
+        char text[8];snprintf(text,sizeof text,"%d\n",next);
+        if(!nx_ui_pref_write("hotspot-open",text)){message("保存失败 · 请重试");return 1;}
+        feature_hotspot_password[0]=0;
+        feature_wireless_qr_clear();
+        int running=feature_hotspot_state[0]&&!strcmp(feature_hotspot_state,"on");
+        feature_page(7);
+        message(running?"已保存 · 重启热点后生效":
+                next?"已保存 · 下次开启为开放网络":"已保存 · 下次开启需要密码");
         return 1;
     }
     if(!strcmp(action,"wifi-key-0")||!strcmp(action,"wifi-key-1")||!strcmp(action,"wifi-key-2")){

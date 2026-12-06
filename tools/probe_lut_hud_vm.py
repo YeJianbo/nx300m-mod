@@ -12,7 +12,7 @@ Eight captures from the same guest and the same nxui.arm:
 * shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
-224/344 heights and the x=0 bottom pinning are verified from X, not from the
+196/344/48 heights and the x=0 bottom pinning are verified from X, not from the
 image. The preview-off variants assert the engine was never called and no
 card state was written; the hot variant asserts the RAM-only path was used.
 The settled strip and tune frames are also checked for glyph pixels in the
@@ -34,12 +34,13 @@ import probe_menu_startup_vm as vm
 
 ROOT = Path(__file__).resolve().parents[1]
 
-TAP_DRIVER = r'''    if(argc==4 && !strcmp(argv[1],"tap")) {
+TAP_DRIVER = r'''    if((argc==4 && !strcmp(argv[1],"tap"))||(argc==5 && !strcmp(argv[1],"swipe"))) {
         XWindowAttributes a;if(!XGetWindowAttributes(d,w,&a))return 6;
         XEvent e={0};e.xbutton.display=d;e.xbutton.window=w;e.xbutton.button=Button1;
         e.xbutton.x=a.width-1-atoi(argv[3]);e.xbutton.y=atoi(argv[2]);
         e.type=ButtonPress;XSendEvent(d,w,False,ButtonPressMask,&e);XSync(d,False);
         usleep(120000);
+        if(argc==5)e.xbutton.y=atoi(argv[4]);
         e.type=ButtonRelease;XSendEvent(d,w,False,ButtonReleaseMask,&e);XSync(d,False);
         XCloseDisplay(d);return 0;
     }
@@ -57,6 +58,15 @@ TAP_DRIVER = r'''    if(argc==4 && !strcmp(argv[1],"tap")) {
         int visible=panel && XGetWindowAttributes(d,panel,&a) && a.map_state==IsViewable;
         XCloseDisplay(d);return visible?0:1;
     }
+    if(argc==2 && !strcmp(argv[1],"burst")) {
+        XEvent press={0};press.xkey.display=d;press.xkey.window=w;
+        press.xkey.keycode=XKeysymToKeycode(d,XK_Right);press.xkey.same_screen=True;
+        for(int i=0;i<9;i++){
+            press.type=KeyPress;XSendEvent(d,w,False,KeyPressMask,&press);
+            press.type=KeyRelease;XSendEvent(d,w,False,KeyReleaseMask,&press);
+        }
+        XSync(d,False);XCloseDisplay(d);return 0;
+    }
     if(argc==3 && !strcmp(argv[1],"key")) {
         KeySym symbol=XStringToKeysym(argv[2]);
         KeyCode code=XKeysymToKeycode(d,symbol);
@@ -70,7 +80,7 @@ TAP_DRIVER = r'''    if(argc==4 && !strcmp(argv[1],"tap")) {
         XSendEvent(d,w,False,KeyReleaseMask,&release);
         XSync(d,False);XCloseDisplay(d);return 0;
     }
-'''
+''' 
 
 PANEL_LOOKUP = r'''/* MENU closes the panel on KeyPress, so the matching KeyRelease can target a
  * window the server has already destroyed. That is the expected end of a
@@ -188,15 +198,47 @@ run_variant() {
         *) gzip -f /perf/$label.ppm /perf/$label-after.ppm ;; esac
 }
 noop() { :; }
-# Panel coordinates are Nuklear space: x runs along the 800 px axis, y is the
-# 224 px window height. Three 250 px cards start at x=13 and are 114 px tall
-# at y 52..166, so slot 1 spans x 275..525.
-pick_card() { /perf/close.arm tap 400 100; }
-# State 1 grows to state 2 from the [Fn] 微调 cell in the 176..224 footer.
-open_drawer() { pick_card; /rescue/busybox usleep 300000; /perf/close.arm tap 700 200; }
+# Tap the next look in the right-hand lane and use the bottom Fn action.
+pick_card() { /perf/close.arm tap 650 99; }
+open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 175; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
-browse() { step_card; step_card; step_group; /perf/close.arm key Left; }
+browse() {
+    /perf/close.arm key Left
+    /perf/close.arm key Right
+    step_card
+    step_group
+    /perf/close.arm key Up
+    /perf/close.arm key Left
+    /perf/close.arm key Return
+    /perf/close.arm burst
+    /rescue/busybox usleep 260000
+    /perf/close.arm swipe 120 94 740
+    /perf/close.arm key Left
+    /perf/close.arm key Right
+}
+legacy_idle() {
+    /rescue/busybox usleep 1900000
+    /perf/close.arm geometry /perf/legacy-idle.geometry
+    read idle rest < /perf/legacy-idle.geometry
+    [ "$idle" = 224 ] || { echo "legacy strip changed height: $idle"; exit 1; }
+    /perf/close.arm tap 400 99
+}
+immersive() {
+    /rescue/busybox usleep 1700000
+    n=0
+    while :; do
+        /perf/close.arm geometry /perf/immersive-compact.geometry
+        read compact rest < /perf/immersive-compact.geometry
+        [ "$compact" != 48 ] || break
+        n=$((n+1))
+        [ "$n" -lt 15 ] || { cat /perf/$label.log "/var/run/hud-$label.log"; exit 1; }
+        /rescue/busybox usleep 100000
+    done
+    step_card
+    /rescue/busybox usleep 260000
+    echo "HUD_IMMERSIVE_WAKE=PASS"
+}
 tune() { open_drawer; /perf/close.arm key Right; /perf/close.arm key Up; /perf/close.arm key Right; }
 hot() {
     trace=/var/run/hud-hot.log
@@ -251,7 +293,11 @@ run_confirm() {
         n=$((n+1)); [ "$n" -lt 60 ] || { cat /perf/confirm-$expected.log; exit 1; }
         /rescue/busybox usleep 100000
     done
-    if /perf/close.arm mapped; then echo 'Confirm still covers liveview'; exit 1; fi
+    n=0
+    while /perf/close.arm mapped; do
+        n=$((n+1)); [ "$n" -lt 15 ] || { echo 'Confirm still covers liveview'; exit 1; }
+        /rescue/busybox usleep 100000
+    done
     rm -f /perf/hold-apply
     n=0
     until grep -q "^BACKEND kind=1 ok=$expected " /perf/confirm-$expected.log; do
@@ -268,10 +314,17 @@ run_confirm() {
 }
 
 rm -f /perf/mod/.state/lut-hud-layout
+rm -f /perf/mod/.state/lut-hud-theme
 run_variant classic off noop
 printf '1\n' > /perf/mod/.state/lut-hud-layout
+run_variant legacy off legacy_idle
+printf '1\n' > /perf/mod/.state/lut-hud-theme
 run_variant hud off pick_card
 run_variant keys off browse
+run_variant immersive off immersive
+printf '0\n' > /perf/mod/.state/lut-hud-motion
+run_variant motion_off off immersive
+rm -f /perf/mod/.state/lut-hud-motion
 run_variant drawer off open_drawer
 run_variant tune off tune
 run_variant hot on hot
@@ -280,11 +333,12 @@ run_variant shutter_restore on shutter_restore
 rm -f /var/run/nx300m-preview-backend
 run_confirm 1
 run_confirm 0
-rm -f /perf/mod/.state/lut-hud-layout /var/run/nx300m-preview-backend
+rm -f /perf/mod/.state/lut-hud-layout /perf/mod/.state/lut-hud-theme /var/run/nx300m-preview-backend
 printf 'HUD_PROBE_DONE\n'
 '''
 
-VARIANTS = ('classic', 'hud', 'keys', 'drawer', 'tune', 'hot', 'stock_back', 'shutter_restore')
+VARIANTS = ('classic', 'legacy', 'hud', 'keys', 'immersive', 'motion_off', 'drawer', 'tune',
+            'hot', 'stock_back', 'shutter_restore')
 
 
 def collect(out, name):
@@ -369,7 +423,7 @@ def main():
     vm.prepare()
     nxui = ROOT / 'outputs/metol/nxui.arm'
     report = dict(passed=False,
-                  scope='Native ARM nxui + ARM Xvfb: classic 480, HUD 224, tune 344 geometry with 3 wide cards; real key/tap input; preview-off zero-submit, RAM-only hot preview, stock-card return and shutter undo',
+                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 196, compact 48, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
                   candidate_sha256=hashlib.sha256(nxui.read_bytes()).hexdigest(),
                   captures={})
     started = False
@@ -395,7 +449,7 @@ def main():
         # Full-frame PPMs are ~0.5-1.1 MB and the serial channel is the slow
         # part of this probe. Keep one capture per layout that the task asks
         # about (classic / HUD strip / open drawer) instead of all twelve.
-        images = {('classic', ''), ('hud', ''), ('hud', '-after'), ('drawer', '-after')}
+        images = {('legacy', ''), ('hud', ''), ('hud', '-after'), ('drawer', '-after')}
         for label in VARIANTS:
             for name in (f'{label}.log', f'{label}-ui.log', f'{label}.geometry',
                          f'{label}-after.geometry', f'{label}-actions.txt'):
@@ -437,12 +491,31 @@ def main():
         classic, hud, drawer = (report['captures'][name] for name in ('classic', 'hud', 'drawer'))
         if (classic['width'], classic['height']) != (480, 800):
             raise RuntimeError('classic panel is not the full 480x800 surface')
-        for label in ('hud', 'keys', 'drawer', 'tune', 'hot', 'stock_back', 'shutter_restore'):
+        for label in VARIANTS[1:]:
             capture = report['captures'][label]
             if capture['height'] != 800 or capture['x']:
                 raise RuntimeError(f'{label} strip is not a full-width bottom window')
-        if hud['width'] != 224:
-            raise RuntimeError('HUD strip is not 224 px')
+        if hud['width'] != 196:
+            raise RuntimeError('Carousel is not 196 px')
+        legacy = report['captures']['legacy']
+        if legacy['width'] != 224 or legacy['after_height'] != 224:
+            raise RuntimeError('Original floating layout did not retain its 224 px geometry')
+        for label in ('immersive', 'motion_off'):
+            if report['captures'][label]['after_height'] != 196:
+                raise RuntimeError(f'{label} did not restore the carousel')
+        report['idle_and_wake'] = execution['output'].count('HUD_IMMERSIVE_WAKE=PASS') == 2
+        if not report['idle_and_wake']:
+            raise RuntimeError('Idle/wake did not run with animations enabled and disabled')
+        keys = (out / 'keys-ui.log').read_text(errors='replace')
+        indices = [int(x) for x in re.findall(r'LUT_CHOICE event=select index=(\d+)', keys)]
+        if len(indices) < 15 or indices[1:3] != [0, 1] or indices[0] < 2:
+            raise RuntimeError(f'Carousel wrap/burst sequence is incomplete: {indices}')
+        if indices[-3:] != [0, indices[0], 0]:
+            raise RuntimeError(f'Swipe must stop at the first look before the next key wraps: {indices}')
+        report['boundary_stops_before_wrap'] = True
+        report['group_position_restored'] = 'LUT_HUD group=0 index=1' in keys
+        if not report['group_position_restored']:
+            raise RuntimeError('Returning to the full list did not restore the previous look')
         for label in ('drawer', 'tune'):
             if report['captures'][label]['after_height'] != 344:
                 raise RuntimeError(f'{label} tune window did not expand to 344 px')
@@ -470,11 +543,16 @@ def main():
         # glyphs in the action row even though the geometry is correct. Check
         # the settled frame: the pre-tap snapshot still shows the first draw,
         # which Nuklear emits as a damaged sliver before the full strip exists.
-        # The footer band (y 176..224) carries the four action labels and the
+        # The footer band (y 161..196) carries the three actions and the
         # tune frame's slider band (y 50..286) carries eight label glyphs.
         from PIL import Image
-        for source, bands in (('hud-after.pam', ((0, 0, 800, 36), (0, 52, 800, 166),
-                                                    (0, 176, 800, 224))),
+        with Image.open(out / 'hud.ppm') as raw:
+            strip = raw.rotate(90, expand=True).convert('RGB')
+            if strip.crop((20, 50, 240, 132)).getbbox() is not None:
+                raise RuntimeError('Carousel draws a neighbouring card to the left of its first item')
+        report['first_item_left_lane_empty'] = True
+        for source, bands in (('hud-after.pam', ((0, 0, 800, 36), (0, 42, 800, 140),
+                                                    (0, 161, 800, 196))),
                               ('drawer-after.pam', ((0, 0, 800, 44), (0, 50, 800, 286),
                                                        (0, 292, 800, 344)))):
             with Image.open(load_frame(out / source)) as raw:

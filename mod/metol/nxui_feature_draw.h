@@ -9,7 +9,8 @@ static void feature_draw_text(struct nk_command_buffer *canvas,struct nk_rect bo
         while(((unsigned char)text[len]&0xc0)==0x80)len--;
     }
     memcpy(label,text,(size_t)len);label[len]=0;
-    if(lut_label_fit(label,(int)box.w,len,font))len=(int)strlen(label);
+    lut_label_fit(label,sizeof label,(int)box.w,font);
+    len=(int)strlen(label);
     if(!len)return;
     if(right)box.x+=box.w-lut_text_width(font,label,len);
     nk_draw_text(canvas,box,label,len,font,nk_rgba(0,0,0,0),color);
@@ -23,7 +24,8 @@ static void feature_key_hint(struct nk_command_buffer *canvas,float x,const char
     float text_width=lut_text_width(font,key,(int)strlen(key));
     struct nk_rect key_text=nk_rect(cap.x+(cap.w-text_width)/2,cap.y+2,text_width+1,font->height);
     feature_draw_text(canvas,key_text,key,font,ink,0);
-    struct nk_rect action_text=nk_rect(cap.x+cap.w+10,cap.y+2,58,font->height);
+    struct nk_rect action_text=nk_rect(cap.x+cap.w+10,cap.y+2,
+        lut_text_width(font,action,(int)strlen(action))+6.0f,font->height);
     feature_draw_text(canvas,action_text,action,font,ink,0);
 }
 
@@ -45,6 +47,9 @@ static void draw_feature_page(void) {
         nk_layout_space_begin(ctx,NK_STATIC,(float)height-18,56);
         lut_place(4,0,area,46);
         nk_label(ctx,titles[mfw_preview],NK_TEXT_LEFT);
+        if(!status_page)
+            nk_fill_rect(nk_window_get_canvas(ctx),
+                nk_layout_space_rect_to_screen(ctx,nk_rect(4,51,area,1)),0,nk_rgba(255,255,255,22));
         if(!feature_popup_open&&*status){
             struct nk_rect notice=nk_layout_space_rect_to_screen(ctx,nk_rect(238,12,area-245,small->height));
             feature_draw_text(nk_window_get_canvas(ctx),notice,status,small,soft,1);
@@ -70,7 +75,7 @@ static void draw_feature_page(void) {
                 lut_place(4,60+row*(wireless?61:51),row_width,wireless?52:47);
                 struct nk_rect bounds=nk_widget_bounds(ctx);
                 struct nk_color label_color=disabled?nk_rgb(145,155,168):nk_rgb(241,245,250);
-                struct nk_color value_color=disabled?nk_rgb(124,136,152):nk_rgb(199,216,234);
+                struct nk_color value_color=disabled?nk_rgb(124,136,152):nk_rgb(168,204,240);
                 float disabled_factor=ctx->style.button.disabled_factor;
                 if(feature_popup_open&&!disabled)ctx->style.button.disabled_factor=1.0f;
                 if(disabled||feature_popup_open)nk_widget_disable_begin(ctx);
@@ -78,9 +83,11 @@ static void draw_feature_page(void) {
                 if(disabled||feature_popup_open)nk_widget_disable_end(ctx);
                 ctx->style.button.disabled_factor=disabled_factor;
                 if(clicked&&!disabled&&!feature_popup_open)activate=index;
+                if(focused)nk_fill_rect(canvas,nk_rect(bounds.x,bounds.y+6,3,bounds.h-12),1,nk_rgb(56,182,255));
+                nk_fill_rect(canvas,nk_rect(bounds.x+10,bounds.y+bounds.h-1,bounds.w-20,1),0,nk_rgba(255,255,255,10));
 
                 int has_value=feature_values[index][0]!=0;
-                int affordance=!disabled&&!wireless&&(mfw_preview==3||mfw_preview==4||mfw_preview==5);
+                int affordance=!disabled&&(mfw_preview==3||mfw_preview==4||mfw_preview==5||wireless);
                 float right=bounds.x+bounds.w-12;
                 struct nk_rect title=nk_rect(bounds.x+12,
                     bounds.y+(bounds.h-font->height)/2,bounds.w-24-(affordance?22:0),font->height);
@@ -119,6 +126,10 @@ static void draw_feature_page(void) {
         lut_place(area-140,422,144,42);
         int ok_pressed=nk_button_label(ctx,"");
         feature_key_hint(canvas,16,"MENU",64,"返回",small);
+        if(!status_page){
+            struct nk_rect nav=nk_layout_space_rect_to_screen(ctx,nk_rect(area/2-90,435,180,small->height));
+            feature_draw_text(canvas,nav,"▲ ▼ 选择项目",small,nk_rgb(142,156,172),0);
+        }
         feature_key_hint(canvas,area-107,"OK",42,"确认",small);
         if(back_pressed){
             if(feature_popup_open)feature_popup_close();

@@ -108,11 +108,14 @@ static int lut_origin_selected,lut_origin_strength;
 static struct nx_lut_tune lut_origin_tune;
 static int lut_reference_scene,lut_reference_original,lut_reference_press,lut_list_open,lut_list_cursor;
 static int lut_fn_down;
-/* Experimental floating HUD layout (lut-hud-layout=1). lut_hud=1 switches the
- * LUT panel from the classic 800x480 surface to a bottom-docked 108 px strip
- * (168 px while the tune drawer is open). lut_hud_drawer is the Fn/trigger
- * drawer state; it never changes the saved look, only the visible layout. */
+#define NX_HUD_H 224
+#define NX_CAROUSEL_H 196
+#define NX_HUD_TUNE_H 344
+#define NX_HUD_BADGE_H 48
 static int lut_hud,lut_hud_drawer,lut_hud_group_menu;
+static int lut_carousel,lut_hud_compact;
+static void lut_hud_enter(void);
+static void lut_hud_begin_exit(int applying);
 static void nx_apply_hud_surface_style(void);
 /* HUD live preview: a 150 ms debounce coalesces wheel/touch bursts into one
  * mailbox hot transaction. Zero until a card or value actually changes, so a
@@ -170,6 +173,8 @@ static int lut_hud_read_runtime(char *path,size_t size,int *strength) {
     return lut_hud_read_runtime_ex(path,size,strength,NULL);
 }
 static long long lut_hud_preview_last;
+static int lut_hud_last_sent_valid,lut_hud_last_sent_selected,lut_hud_last_sent_strength;
+static struct nx_lut_tune lut_hud_last_sent_tune;
 static char lut_hud_restore_path[512];
 static int lut_hud_restore_strength;
 static void lut_hud_schedule_preview(void);
@@ -435,6 +440,8 @@ static void nx_apply_hud_surface_style(void) {
     }
 }
 static XFont *hint_font;
+static XFont *lut_hud_title_font;
+static const char *panel_font_source;
 static const struct nk_user_font *panel_hint_font(void) {
     return hint_font?&hint_font->handle:ctx->style.font;
 }
@@ -880,7 +887,7 @@ static void service_power_arm(void) {
         if(prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()!=parent)_exit(125);
         if(fork())_exit(0);
         setsid();
-        close(ConnectionNumber(display));
+        if(display)close(ConnectionNumber(display));
         dup2(STDERR_FILENO,STDOUT_FILENO);
         execl(path,"settings_runtime.arm","--power-only","1",(char *)NULL);
         fprintf(stderr,"PANEL_POWER loader exec failed errno=%d\n",errno);
@@ -970,11 +977,10 @@ static int checked(const char *name) {
 static void resize_panel(void) {
     int next_width = mfw_quick ? 560 : 800;
     if (next_width > panel_parent_height) next_width = panel_parent_height;
-    /* The floating HUD keeps the centre focus box clear: 148 px for three
-     * wide readable cards and 212 px once the tune drawer is open. The
-     * classic layout keeps its existing full-surface heights untouched. */
     int next = mfw_services ? (mfw_quick ? 240 : mfw_preview>=3?480:(*mfw_status ? 400 : mfw_preview?312:264))
-                            : (menu ? 336 : (lut_mode ? (lut_hud ? ((lut_hud_drawer || lut_hud_group_menu) ? 344 : 224) : 480) : 216));
+                            : (menu ? 336 : (lut_mode ? (lut_hud ?
+                                ((lut_hud_drawer || lut_hud_group_menu) ? NX_HUD_TUNE_H :
+                                 lut_hud_compact ? NX_HUD_BADGE_H : lut_carousel ? NX_CAROUSEL_H : NX_HUD_H) : 480) : 216));
     if (next > DisplayWidth(display, screen)) next = DisplayWidth(display, screen);
     dirty = 1;
     if (next == height && next_width == width) return;
@@ -1184,9 +1190,12 @@ static void open_mfw_lut(void) {
     /* Sampled once on entry, like every other card preference: a mid-session
      * settings change must not resize an already open panel under the user. */
     lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;lut_hud_group_menu=0;
+    lut_carousel=lut_hud&&nx_ui_pref_read_hud_theme();
     lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
+    lut_hud_last_sent_valid=0;
     lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
     mfw_lut_quick = mfw_quick; mfw_services = mfw_quick = menu = 0;
+    if(lut_carousel)lut_hud_enter();
     touch_active = 0; nx_apply_hud_surface_style(); resize_panel();
     lut_prefetch_schedule();
 }
@@ -1197,7 +1206,9 @@ static void return_mfw_menu(void) {
     mfw_services = menu = 1; mfw_quick = mfw_lut_quick;
     lut_mode = live = lut_draft = 0; nx_queue_init(&queue);
     lut_hud=lut_hud_drawer=lut_hud_group_menu=0;
+    lut_carousel=lut_hud_compact=0;
     lut_hud_preview_due=0;lut_hud_preview_used=0;lut_hud_preview_again=0;
+    lut_hud_last_sent_valid=0;
     lut_hud_restore_off=0;lut_hud_restore_pending=0;lut_hud_restore_path[0]=0;
     status[0] = 0; touch_active = 0; nx_apply_hud_surface_style(); resize_panel();
     feature_snapshot();
@@ -1233,6 +1244,7 @@ static void confirm_lut(int target) {
     if (count <= 0 || queue.close_requested) return;
     /* An explicit commit or save owns the card and the preview now. */
     lut_prefetch_cancel();
+    lut_hud_last_sent_valid=0;
     if(lut_confirm_dedupe(target)){
         lut_request_pending_valid=0;
         lut_exit_after_save=0;lut_leave_flush_after=0;
@@ -1241,8 +1253,10 @@ static void confirm_lut(int target) {
         if(target==1){
             /* Let the normal close path hide the panel and undo the hot
              * preview (kind 7) before exiting. */
+            lut_hud_begin_exit(0);
             queue.close_requested=1;
         }else if(target==2){
+            lut_hud_begin_exit(0);
             lut_hud_request_menu_restore();
             mfw_return_requested=dirty=1;
         }else{
@@ -1298,7 +1312,8 @@ static void confirm_lut(int target) {
     lut_submit_failed=0;lut_leave_dialog=0;
     /* Give the viewfinder back while the confirmed request saves. The panel
      * stays alive to serialize with preview work and can reappear on failure. */
-    if (lut_hud && live && target == 1) nx_panel_input_hide(&panel_input);
+    if (lut_hud && target == 1) lut_hud_begin_exit(live);
+    if (lut_hud && target == 2) lut_hud_begin_exit(0);
 }
 static void change_lut_strength(int delta) {
     /* Strength edits stay in the selected look's own draft; a confirmed
@@ -1483,6 +1498,11 @@ static void lut_hud_preview_tick(void) {
     lut_hud_preview_due=0;
     if(!lut_hud||!lut_mode||child||queue.commit_requested||queue.close_requested)return;
     if(lut_preview_shown!=NX_PREVIEW_ON)return;
+    /* Skip a redundant fork+exec when a drawer toggle, group cancel, or clamped
+     * dial press schedules a preview with the exact state already dispatched. */
+    if(lut_hud_last_sent_valid&&lut_hud_last_sent_selected==selected&&
+       (selected<=0||(lut_hud_last_sent_strength==lut_strength&&
+                      !memcmp(&lut_hud_last_sent_tune,&lut_tune,sizeof lut_tune))))return;
     /* selected 0 is the stock look and is a real preview target: with the
      * preview running it must re-point the S2 path back to the stock
      * passthrough, otherwise the viewfinder keeps the previous look. */
@@ -1533,16 +1553,25 @@ static int lut_hud_start_preview(void) {
     /* Card 0 is the stock look: re-point the S2 path at the stock passthrough
      * so the viewfinder returns to unfiltered colour, and only at the RAM
      * layer — the card records are the user's saved choice and stay put. */
-    if(selected<=0)return lut_hud_spawn(6,(char *const[]){(char *)"preview-hot-off",NULL});
+    if(selected<=0){
+        if(!lut_hud_spawn(6,(char *const[]){(char *)"preview-hot-off",NULL}))return 0;
+        lut_hud_last_sent_valid=1;lut_hud_last_sent_selected=0;lut_hud_last_sent_strength=100;
+        memset(&lut_hud_last_sent_tune,0,sizeof lut_hud_last_sent_tune);
+        return 1;
+    }
     snprintf(strength,sizeof strength,"%d",lut_strength);
     for(int i=0;i<NX_TUNE_FIELDS;i++)snprintf(v[i],sizeof v[i],"%d",lut_tune.value[i]);
     argv[0]=(char *)"preview-hot";argv[1]=recipes[selected].key;argv[2]=strength;
     for(int i=0;i<NX_TUNE_FIELDS;i++)argv[3+i]=v[i];
-    return lut_hud_spawn(6,argv);
+    if(!lut_hud_spawn(6,argv))return 0;
+    lut_hud_last_sent_valid=1;lut_hud_last_sent_selected=selected;
+    lut_hud_last_sent_strength=lut_strength;lut_hud_last_sent_tune=lut_tune;
+    return 1;
 }
 static int lut_hud_start_restore(void) {
     char strength[4];
     if(!lut_hud_preview_used)return 0;
+    lut_hud_last_sent_valid=0;
     /* A session that started on the stock look undoes by asking the engine for
      * the same passthrough it used for card 0; a session that started on a
      * table (including a composed nx-tune-* directory) re-points that exact
@@ -1967,6 +1996,7 @@ static void poll_child(void) {
                 hot_fail_count=0;hot_fail_recipe=-2;
             }
         }else if(hot_fail_recipe!=busy_recipe||hot_now-hot_fail_at>5000){
+            lut_hud_last_sent_valid=0;
             hot_fail_recipe=busy_recipe;hot_fail_count=1;hot_fail_at=hot_now;
             char detail[192];size_t used=0;
             for(const char *p=output;*p&&used<sizeof detail-1;p++)
@@ -1975,6 +2005,7 @@ static void poll_child(void) {
             fprintf(stderr,"%s failed elapsed_ms=%lld recipe=%d detail=%.160s\n",
                 tag,hot_now-child_started,busy_recipe,detail);
         }else{
+            lut_hud_last_sent_valid=0;
             hot_fail_count++;hot_fail_at=hot_now;
             if(!(hot_fail_count&(hot_fail_count-1)))
                 nx_ui_log("%s failed repeat=%u recipe=%d elapsed_ms=%lld",
@@ -2049,12 +2080,18 @@ static void poll_child(void) {
                     message("部分调整保存未确认 · 请重试或继续编辑");
                 } else {
                     fprintf(stderr,"LUT_LEAVE_FLUSH_OK target=%d\n",lut_leave_flush_after);
-                    if(lut_leave_flush_after==1)quit=1;
+                    if(lut_leave_flush_after==1){
+                        if(lut_carousel&&!panel_input.unmapped)queue.close_requested=1;
+                        else quit=1;
+                    }
                     else if(lut_leave_flush_after==2)mfw_return_requested=1;
                 }
                 lut_leave_flush_after=0;
             } else {
-                if(lut_request_inflight.exit_after==1)quit=1;
+                if(lut_request_inflight.exit_after==1){
+                    if(lut_carousel&&!panel_input.unmapped)queue.close_requested=1;
+                    else quit=1;
+                }
                 else if(lut_request_inflight.exit_after==2)mfw_return_requested=1;
             }
             lut_exit_after_save=0;
@@ -2204,14 +2241,18 @@ static void draw_mfw_home(void) {
         if(item_count>0) {
             const float gap=8;
             const float card=(area-(item_count-1)*gap)/item_count;
+            struct nk_command_buffer *c=nk_window_get_canvas(ctx);
             for(int i=0;i<item_count;i++) {
                 const char *label=items[i].label;
                 if(!strcmp(items[i].command,"preview-toggle"))
                     label=feature_preview_enabled?"取景预览 开":"取景预览 关";
-                lut_place(4+i*(card+gap),58,card,106);
+                float cx=4+i*(card+gap);
+                lut_place(cx,58,card,106);
                 if(lut_button(label,i==mfw_selected)) {
                     mfw_selected=i;activate=i;
                 }
+                if(i==mfw_selected)
+                    nk_fill_rect(c,nk_layout_space_rect_to_screen(ctx,nk_rect(cx+8,58,card-16,3)),1,nk_rgb(56,182,255));
             }
         }
 
@@ -2220,23 +2261,29 @@ static void draw_mfw_home(void) {
         const char *labels[]={"实时预览","模式拨盘","当前镜头"};
         const char *values[]={feature_preview_enabled?"开":"关",
             feature_mode_locked<0?"未确认":feature_mode_locked?"已锁定":"未锁定",lens};
+        struct nk_color val_colors[]={
+            feature_preview_enabled?nk_rgb(150,232,186):nk_rgb(165,178,193),
+            feature_mode_locked==1?nk_rgb(150,232,186):feature_mode_locked==0?nk_rgb(240,190,120):nk_rgb(165,178,193),
+            feature_lens_selected>=0?nk_rgb(224,233,241):nk_rgb(165,178,193)
+        };
         const struct nk_user_font *font=ctx->style.font;
         const struct nk_user_font *small=panel_hint_font();
         float cell=(area-16)/3;
         struct nk_command_buffer *canvas=nk_window_get_canvas(ctx);
         for(int i=0;i<3;i++) {
             struct nk_rect box=nk_layout_space_rect_to_screen(ctx,nk_rect(4+i*(cell+8),178,cell,40));
-            nk_fill_rect(canvas,box,5,nk_rgb(33,36,41));
+            nk_fill_rect(canvas,box,6,nk_rgb(36,41,49));
+            nk_stroke_rect(canvas,box,6,1,nk_rgba(255,255,255,18));
             struct nk_rect text=nk_rect(box.x+10,box.y+(box.h-small->height)/2,box.w-20,small->height);
             int len=(int)strlen(values[i]);
             float value_width=small->width(small->userdata,small->height,values[i],len);
             struct nk_rect value=nk_rect(text.x+text.w-value_width,text.y,value_width+1,text.h);
             nk_draw_text(canvas,text,labels[i],(int)strlen(labels[i]),small,nk_rgba(0,0,0,0),nk_rgb(165,178,193));
-            nk_draw_text(canvas,value,values[i],len,small,nk_rgba(0,0,0,0),nk_rgb(224,233,241));
+            nk_draw_text(canvas,value,values[i],len,small,nk_rgba(0,0,0,0),val_colors[i]);
         }
         nk_style_set_font(ctx,small);
         lut_place(4,223,area,24);
-        nk_label_colored(ctx,child?"正在执行…":*status?status:"左右选择    OK 进入    MENU 关闭",
+        nk_label_colored(ctx,child?"● 正在执行…":*status?status:"◀ ▶ 选择    OK 进入    MENU 关闭",
             NK_TEXT_LEFT,nk_rgb(165,178,193));
         nk_style_set_font(ctx,font);
         nk_layout_space_end(ctx);
@@ -2435,7 +2482,7 @@ int main(int argc, char **argv) {
     long long last_discrete_ms = 0;
     const char *delay_reason = "none";
     static const char *reason_names[] = {"none","child","apply_tick","preview_due","reference_press",
-        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due","hud_preview_due"};
+        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due","hud_preview_due","hud_idle"};
     static long long reason_count[sizeof reason_names / sizeof *reason_names];
     long long first_frame_boot_ms = -1;
     long long recipes_ready, display_ready, window_ready, font_ready, backend_ready;
@@ -2537,7 +2584,9 @@ int main(int argc, char **argv) {
     /* Allocate the actual entry layout once, rather than create a small
      * pixmap and immediately discard it when load_menu resizes the panel. */
     if(lut_mode){lut_hud=nx_ui_pref_read_layout();lut_hud_drawer=0;}
-    height = mfw_services ? 264 : (initial_menu ? 336 : (lut_mode ? (lut_hud ? 224 : 480) : 216));
+    lut_carousel=lut_hud&&nx_ui_pref_read_hud_theme();
+    height = mfw_services ? 264 : (initial_menu ? 336 :
+        (lut_mode ? (lut_hud ? (lut_carousel ? NX_CAROUSEL_H : NX_HUD_H) : 480) : 216));
     if (height > DisplayWidth(display, screen)) height = DisplayWidth(display, screen);
     if (DisplayHeight(display, screen) < width || DisplayWidth(display, screen) < height) {
         fprintf(stderr, "NX300M raw display must be at least %dx%d\n", height, width); XCloseDisplay(display); return 4;
@@ -2573,7 +2622,9 @@ int main(int argc, char **argv) {
     window_ready = now_ms();
     font = font_file ? nx_cpu_font(font_file) : nk_xfont_create(display, font_name);
     if (!font || !font->ft) { fprintf(stderr, "font unavailable\n"); return 5; }
-    hint_font=nx_cpu_font_sized(font_file?font_file:"/usr/share/fonts/SDIC_GP_US_20120720.ttf",22);
+    panel_font_source=font_file?font_file:"/usr/share/fonts/SDIC_GP_US_20120720.ttf";
+    hint_font=nx_cpu_font_sized(panel_font_source,22);
+    if(lut_carousel)lut_hud_enter();
     font_ready = now_ms();
     fprintf(stderr, "PANEL_FONT mode=%s source=%s\n",
         font_file ? "file" : "match", font_file ? font_file : font_name);
@@ -2612,7 +2663,11 @@ int main(int argc, char **argv) {
      * visible. Mapping an empty black window before this work obscures it. */
     first_draw_started = now_ms();
     panel_stage("first-draw-begin");
-    if(lut_mode){lut_refresh_preview();lut_update_reference();}
+    if(lut_mode){
+        lut_refresh_preview();
+        if(!lut_carousel)lut_update_reference();
+        else if(shot)lut_hud_visibility.duration=0;
+    }
     /* 窗口尚未映射时只完成光栅化与旋转，等 panel_show() XMapRaised 后再做唯一一次全屏 XPutImage。 */
     xlib.surf->skip_put = 1;
     draw();
@@ -2646,6 +2701,7 @@ int main(int argc, char **argv) {
      * the whole session. A preview-only or read-only run never arms. */
     if(lut_mode&&!shot&&!explicit_dry_run)service_power_touch();
     started = now_ms();
+    if(lut_carousel)lut_hud_idle_due=started+1500;
     {
         struct timespec boot;
         if (clock_gettime(CLOCK_BOOTTIME, &boot) == 0)
@@ -2687,7 +2743,7 @@ int main(int argc, char **argv) {
         /* Observe only a finite boot transition. Idle, restored panels retain
          * their event-driven sleep; an external completion redraws once. */
         if(lut_mode&&live&&tick>=lut_preview_due&&tick<lut_preview_until){
-            if(lut_refresh_preview()) { dirty=1; next_frame = tick + NX_UI_FRAME_MS; }
+            if(lut_refresh_preview()) dirty=1;
         }
         if (interrupted || (lifetime > 0 && now_ms()-started >= lifetime)) queue.close_requested = 1;
         /* 半按快门 S1：/dev/input/event0 code 125 (KEY_LEFTMETA) press ⇒ 关闭 */
@@ -2763,6 +2819,15 @@ int main(int argc, char **argv) {
             if (event.type == ClientMessage && (Atom)event.xclient.data.l[0] == wm_delete) close_choice();
             if (nx_panel_input_handle_s1(&panel_input, &event, request_s1_close)) continue;
             if (queue.close_requested || panel_visibility != VisibilityUnobscured) continue;
+            if(lut_mode&&lut_carousel){
+                if(lut_hud_leaving)continue;
+                if(event.type==KeyPress||event.type==ButtonPress){
+                    int wake_tap=lut_hud_immersive&&event.type==ButtonPress&&event.xbutton.button==1;
+                    lut_hud_activity();
+                    if(wake_tap){if(live)service_power_touch();continue;}
+                }
+                if(event.type==ButtonRelease)lut_hud_activity();
+            }
             if (event.type == MotionNotify) {
                 if(lut_mode&&lut_reference_press){
                     int dx=event.xmotion.y-touch_x;
@@ -2794,7 +2859,8 @@ int main(int argc, char **argv) {
                     service_power_touch();
                 /* Samsung's main wheel uses multimedia keysyms; its events
                  * only affect this focused panel, never the stock camera UI. */
-                if(lut_mode&&(lut_leave_dialog||lut_list_open||lut_toolbar_focus>=0)){lut_key(key);}
+                if(lut_mode&&(lut_leave_dialog||lut_list_open||lut_toolbar_focus>=0||
+                              (lut_hud&&(lut_hud_drawer||lut_hud_group_menu)))){lut_key(key);}
                 else if (key == XK_Escape || key == XK_Menu) {
                     if(feature_popup_open && mfw_services) feature_popup_close();
                     else if (mfw_services && mfw_preview && !child) activate_mfw_item(-1);
@@ -2864,7 +2930,9 @@ int main(int argc, char **argv) {
                 lut_reference_press=lut_reference_original=0;lut_reference_unmixed_dirty=1;lut_reference_dirty=dirty=1;
             }
             if (event.type == ButtonPress && !menu && !lut_edit &&
-                (!lut_mode || (lut_hud ? (!lut_leave_dialog && !lut_hud_drawer) : (!lut_list_open&&!lut_leave_dialog&&event.xbutton.x < 338 && event.xbutton.y >= 100 && event.xbutton.y < 288)))) {
+                (!lut_mode || (lut_hud ? (!lut_leave_dialog && !lut_hud_drawer &&
+                    (!lut_carousel||(!lut_hud_group_menu&&event.xbutton.y>=42&&event.xbutton.y<140))) :
+                    (!lut_list_open&&!lut_leave_dialog&&event.xbutton.x<338&&event.xbutton.y>=100&&event.xbutton.y<288)))) {
                 touch_x = event.xbutton.x; touch_active = 1;
             }
             if (event.type == ButtonRelease && touch_active) {
@@ -2877,7 +2945,8 @@ int main(int argc, char **argv) {
                         /* The HUD strip carries the stock card, so its own
                          * step walks lut_hud_cards; lut_step only knows the
                          * category list, which starts at index 1. */
-                        for(int swipe=0;swipe<step;swipe++){
+                        if(lut_carousel)lut_hud_step(dx<0?step:-step);
+                        else for(int swipe=0;swipe<step;swipe++){
                             if(lut_hud)lut_hud_step(dx<0?1:-1);
                             else lut_step(dx<0?1:-1);
                         }
@@ -2917,10 +2986,15 @@ int main(int argc, char **argv) {
           }
         }
         if(lut_mode&&lut_reference_press&&!lut_reference_original&&now_ms()-lut_reference_pressed_at>=300){lut_reference_original=1;lut_reference_dirty=dirty=1;}
-        if (mfw_return_requested && !child && !lut_hud_restore_pending) { mfw_return_requested = 0; return_mfw_menu(); }
         if (mfw_open_lut && !queue.close_requested) open_mfw_lut();
         panel_check_visibility();
         poll_child();
+        int hud_was_moving=lut_hud_moving();
+        lut_hud_motion_tick(now_ms());
+        if (mfw_return_requested && !child && !lut_hud_restore_pending && !lut_hud_leaving) {
+            mfw_return_requested = 0; return_mfw_menu();
+        }
+        int hud_closing=lut_mode&&lut_hud&&lut_hud_leaving&&!panel_input.unmapped;
         lut_hud_preview_tick();
         lut_prefetch_tick(tick);
         refresh_services(0);
@@ -2933,7 +3007,7 @@ int main(int argc, char **argv) {
         /* Unmap as soon as a close is requested: while the backend finishes
          * its control transaction the panel must not keep covering the frame
          * or hold the keyboard focus away from the camera UI. */
-        if (queue.close_requested) {
+        if (queue.close_requested && !hud_closing) {
             nx_panel_input_hide(&panel_input);
             nx_panel_input_drain_s1(&panel_input, request_s1_close);
         }
@@ -2943,7 +3017,7 @@ int main(int argc, char **argv) {
          * still showing a look the user never saved. The restore child closes
          * the display and runs in its own process group, so the panel does not
          * have to wait for it: fork it, then exit on the same frame. */
-        if (queue.close_requested && !queue.commit_requested) {
+        if (queue.close_requested && !queue.commit_requested && !hud_closing) {
             if(lut_mode&&lut_hud&&lut_hud_preview_used) {
                 if(child&&busy_kind==6) {
                     /* A hot update owns the mailbox; undo it as soon as that
@@ -2963,19 +3037,20 @@ int main(int argc, char **argv) {
              * must finish before the process exits. lut_hud_restore_pending
              * tracks both; lut_hud_preview_used is already cleared once the
              * undo is spawned. */
-            if(lut_hud_restore_pending||(child&&busy_kind==7)) continue;
-            break;
+            if(!lut_hud_restore_pending&&(!child||busy_kind!=7)) break;
         }
         if (!child && (!queue.close_requested || queue.commit_requested) && (index = nx_queue_take(&queue, now_ms())) >= 0) {
             if (!start_child(1, index, NULL)) {
                 nx_queue_done(&queue, 0);
+                if(lut_mode)lut_submit_failed=1;
                 if (lut_mode && !panel_yielded && panel_input.unmapped && !panel_show()) request_s1_close();
                 message("后端启动失败");
             }
         }
-        if(lut_mode&&!child&&!queue.commit_requested&&lut_reference_dirty&&tick>=lut_reference_due)
+        if(lut_mode&&!lut_carousel&&!child&&!queue.commit_requested&&lut_reference_dirty&&tick>=lut_reference_due)
             dirty=1;
-        if (tick >= next_frame && !quit && !queue.close_requested) {
+        int frame_ms=lut_hud_moving()&&!lut_hud_motion_quality?33:NX_UI_FRAME_MS;
+        if (tick >= next_frame && !quit && (!queue.close_requested||hud_closing)) {
             /* A continuous drag/wheel burst paints on the target schedule
              * instead of on every event; dirty stays set, so the frame after
              * the burst always paints the final state. Single keys never enter
@@ -2987,14 +3062,14 @@ int main(int argc, char **argv) {
                 if(lut_mode&&!child&&!queue.commit_requested&&tick>=lut_reference_due) {
                     reference_started = now_ms();
                     lut_refresh_preview();
-                    lut_update_reference();
+                    if(!lut_carousel)lut_update_reference();
                     reference_ms = now_ms() - reference_started;
                     /* Bounded publish: the rebuild either produced a complete
                      * newest-version image or left the previous one intact. */
                     lut_reference_due = reference_started +
                         (reference_ms > NX_UI_REFERENCE_BUDGET_MS ? NX_UI_REFERENCE_SLOW_MS : NX_UI_TARGET_MS);
                 }
-                if(lut_mode&&lut_reference_dirty&&!child&&!queue.commit_requested)lut_reference_final=1;
+                if(lut_mode&&!lut_carousel&&lut_reference_dirty&&!child&&!queue.commit_requested)lut_reference_final=1;
                 dirty = 0; draw(); render_count++; painted = 1;
                 /* Fixed-rate slot. The next paint may start at the frame
                  * deadline one target period from this frame's own deadline,
@@ -3006,7 +3081,7 @@ int main(int argc, char **argv) {
                  * still moves the slot to just after it finishes, so sustained
                  * input cannot stack paints. */
                 if (continuous >= 2 && !discrete) {
-                    lut_paint_hold = tick + NX_UI_TARGET_MS;
+                    lut_paint_hold = tick + frame_ms;
                     if (lut_paint_hold <= draw_started) lut_paint_hold = draw_started + 1;
                 } else lut_paint_hold = 0;
                 if (lut_mode && lut_page_requested) {
@@ -3019,6 +3094,7 @@ int main(int argc, char **argv) {
                 }
                 if (xlib.surf->present_failed) queue.close_requested = 1;
                 elapsed = now_ms() - draw_started;
+                if(hud_was_moving||lut_hud_moving())lut_hud_draw_cost(elapsed);
                 if (elapsed > max_draw_ms) max_draw_ms = elapsed;
                 if (trace_frames)
                     fprintf(stderr, "PANEL_DRAW pid=%ld ref_ms=%lld evt_ms=%lld draw_ms=%lld damage_us=%llu raster_us=%llu upload_us=%llu raster_px=%llu upload_px=%llu rotate_us=%llu put_us=%llu flush_us=%llu sync_us=%lld\n",
@@ -3043,7 +3119,7 @@ int main(int argc, char **argv) {
              * one target period after this frame's own deadline, measured from
              * the loop tick rather than from the draw start, so a normal paint
              * does not skip a whole frame. */
-            if ((events && !mfw_services) || painted || refresh) next_frame = tick + NX_UI_FRAME_MS;
+            if ((events && !mfw_services) || painted || refresh) next_frame = tick + frame_ms;
             if (trace_frames && (events || painted || refresh))
                 fprintf(stderr, "PANEL_FRAME pid=%ld dequeued_ms=%lld submitted_ms=%lld events=%d painted=%d exposed=%d\n",
                     (long)getpid(), input_dequeued, now_ms(), events, painted, refresh);
@@ -3051,6 +3127,7 @@ int main(int argc, char **argv) {
         if (shot && render_count) { snapshot(shot); break; }
         if (quit) break;
         tick = now_ms(); pending = XPending(display);
+        hud_closing=lut_mode&&lut_hud&&lut_hud_leaving&&!panel_input.unmapped;
         delay_reason = "none";
         if (child) { delay = 100; delay_reason = "child"; }
         if(service_power_active && service_power_due()-tick<delay) {
@@ -3079,19 +3156,19 @@ int main(int argc, char **argv) {
             { delay = started + lifetime - tick; delay_reason = "lifetime"; }
         /* A hidden panel waiting for its backend cannot draw. Its stale frame
          * deadline must not turn the child wait into a zero-timeout spin. */
-        if (!queue.close_requested) {
+        if (!queue.close_requested||hud_closing) {
             if (pending && next_frame - tick < delay) { delay = next_frame - tick; delay_reason = "pending_frame"; }
             /* A paint needs both deadlines. Waking on the older frame
              * deadline while the hold is active would busy-loop in select. */
             long long paint_due = next_frame > lut_paint_hold ? next_frame : lut_paint_hold;
-            if (dirty && paint_due > tick && paint_due - tick < delay)
+            if ((dirty||lut_hud_moving()) && paint_due - tick < delay)
                 { delay = paint_due - tick; delay_reason = "paint_due"; }
             /* A coalesced reference rebuild must still run once the burst ends,
              * even when nothing else asks for a paint. It cannot run while a
              * backend child or a commit owns the engine, so an already expired
              * rebuild deadline must not keep select at zero timeout: the child
              * reap tick is the wake source until the rebuild is possible. */
-            if (!child && !queue.commit_requested && lut_mode && (lut_reference_dirty || lut_reference_final)
+            if (!child && !queue.commit_requested && lut_mode && !lut_carousel && (lut_reference_dirty || lut_reference_final)
                 && lut_reference_due > tick && lut_reference_due - tick < delay)
                 { delay = lut_reference_due - tick; delay_reason = "reference_due"; }
             /* The HUD preview debounce is a real timer: a wheel step can end the
@@ -3103,6 +3180,10 @@ int main(int argc, char **argv) {
              * may end with no further X event. */
             if (lut_mode && lut_hud && lut_prefetch_due > tick && lut_prefetch_due - tick < delay)
                 { delay = lut_prefetch_due - tick; delay_reason = "lut_prefetch_due"; }
+            if(lut_mode&&lut_carousel&&lut_hud_can_idle()&&lut_hud_idle_due-tick<delay)
+                { delay=lut_hud_idle_due-tick;delay_reason="hud_idle"; }
+        }else if(!child&&!queue.commit_requested){
+            delay=0;delay_reason="close";
         }
         if (delay < 0) delay = 0;
         if (!delay) {
@@ -3147,6 +3228,7 @@ int main(int argc, char **argv) {
     nx_panel_input_restore_focus(&panel_input);
     nx_panel_input_drain_s1(&panel_input, request_s1_close);
     nk_xlib_shutdown(); nk_xfont_del(display, font);nk_xfont_del(display,hint_font);
+    nk_xfont_del(display,lut_hud_title_font);
     alarm(0);
     nx_panel_input_close_evdev(&panel_input);
     alarm(5);
