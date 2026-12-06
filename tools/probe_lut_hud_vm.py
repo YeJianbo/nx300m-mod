@@ -200,7 +200,20 @@ run_variant() {
 }
 noop() { :; }
 # Tap the next look in the right-hand lane and use the bottom Fn action.
-pick_card() { /perf/close.arm tap 650 99; }
+pick_card() {
+    # Capturing the first frame can outlast the idle timer under QEMU.
+    # A tap in the compact HUD wakes it before the card can be selected.
+    for press in 1 2; do
+        /perf/close.arm tap 650 99
+        for attempt in 1 2 3 4 5 6; do
+            if grep -q 'LUT_CHOICE event=select index=1 ' "/var/run/hud-$label.log"; then return; fi
+            /rescue/busybox usleep 80000
+        done
+    done
+    echo "The next carousel card was not selected ($label)"
+    cat "/var/run/hud-$label.log"
+    exit 1
+}
 open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 201; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
