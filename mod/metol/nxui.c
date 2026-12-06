@@ -109,9 +109,9 @@ static struct nx_lut_tune lut_origin_tune;
 static int lut_reference_scene,lut_reference_original,lut_reference_press,lut_list_open,lut_list_cursor;
 static int lut_fn_down;
 #define NX_HUD_H 224
-#define NX_CAROUSEL_H 196
+#define NX_CAROUSEL_H 220
 #define NX_HUD_TUNE_H 344
-#define NX_HUD_BADGE_H 48
+#define NX_HUD_BADGE_H 86
 static int lut_hud,lut_hud_drawer,lut_hud_group_menu;
 static int lut_carousel,lut_hud_compact;
 static void lut_hud_enter(void);

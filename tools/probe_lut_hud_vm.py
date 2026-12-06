@@ -12,7 +12,7 @@ Eight captures from the same guest and the same nxui.arm:
 * shutter_restore: preview ON, S1 close        -> preview undo scheduled
 
 Each capture records the real X window geometry from the server, so the
-196/344/48 heights and the x=0 bottom pinning are verified from X, not from the
+220/344/86 heights and the x=0 bottom pinning are verified from X, not from the
 image. The preview-off variants assert the engine was never called and no
 card state was written; the hot variant asserts the RAM-only path was used.
 The settled strip and tune frames are also checked for glyph pixels in the
@@ -200,7 +200,7 @@ run_variant() {
 noop() { :; }
 # Tap the next look in the right-hand lane and use the bottom Fn action.
 pick_card() { /perf/close.arm tap 650 99; }
-open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 175; }
+open_drawer() { pick_card; /rescue/busybox usleep 260000; /perf/close.arm tap 700 201; }
 step_card() { /perf/close.arm key Right; }
 step_group() { /perf/close.arm key Down; }
 browse() {
@@ -230,7 +230,7 @@ immersive() {
     while :; do
         /perf/close.arm geometry /perf/immersive-compact.geometry
         read compact rest < /perf/immersive-compact.geometry
-        [ "$compact" != 48 ] || break
+        [ "$compact" != 86 ] || break
         n=$((n+1))
         [ "$n" -lt 15 ] || { cat /perf/$label.log "/var/run/hud-$label.log"; exit 1; }
         /rescue/busybox usleep 100000
@@ -423,7 +423,7 @@ def main():
     vm.prepare()
     nxui = ROOT / 'outputs/metol/nxui.arm'
     report = dict(passed=False,
-                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 196, compact 48, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
+                  scope='Native ARM nxui + ARM Xvfb: original HUD 224, carousel 220, compact 86, tune 344, classic 480; key/touch, boundary, group memory, hot preview and shutter undo',
                   candidate_sha256=hashlib.sha256(nxui.read_bytes()).hexdigest(),
                   captures={})
     started = False
@@ -495,13 +495,13 @@ def main():
             capture = report['captures'][label]
             if capture['height'] != 800 or capture['x']:
                 raise RuntimeError(f'{label} strip is not a full-width bottom window')
-        if hud['width'] != 196:
-            raise RuntimeError('Carousel is not 196 px')
+        if hud['width'] != 220:
+            raise RuntimeError('Carousel is not 220 px')
         legacy = report['captures']['legacy']
         if legacy['width'] != 224 or legacy['after_height'] != 224:
             raise RuntimeError('Original floating layout did not retain its 224 px geometry')
         for label in ('immersive', 'motion_off'):
-            if report['captures'][label]['after_height'] != 196:
+            if report['captures'][label]['after_height'] != 220:
                 raise RuntimeError(f'{label} did not restore the carousel')
         report['idle_and_wake'] = execution['output'].count('HUD_IMMERSIVE_WAKE=PASS') == 2
         if not report['idle_and_wake']:
@@ -543,16 +543,16 @@ def main():
         # glyphs in the action row even though the geometry is correct. Check
         # the settled frame: the pre-tap snapshot still shows the first draw,
         # which Nuklear emits as a damaged sliver before the full strip exists.
-        # The footer band (y 161..196) carries the three actions and the
+        # The footer band (y 188..216) carries the three actions and the
         # tune frame's slider band (y 50..286) carries eight label glyphs.
         from PIL import Image
         with Image.open(out / 'hud.ppm') as raw:
             strip = raw.rotate(90, expand=True).convert('RGB')
-            if strip.crop((20, 50, 240, 132)).getbbox() is not None:
+            if strip.crop((20, 53, 240, 161)).getbbox() is not None:
                 raise RuntimeError('Carousel draws a neighbouring card to the left of its first item')
         report['first_item_left_lane_empty'] = True
-        for source, bands in (('hud-after.pam', ((0, 0, 800, 36), (0, 42, 800, 140),
-                                                    (0, 161, 800, 196))),
+        for source, bands in (('hud-after.pam', ((0, 0, 800, 42), (0, 52, 800, 162),
+                                                    (0, 188, 800, 216))),
                               ('drawer-after.pam', ((0, 0, 800, 44), (0, 50, 800, 286),
                                                        (0, 292, 800, 344)))):
             with Image.open(load_frame(out / source)) as raw:
