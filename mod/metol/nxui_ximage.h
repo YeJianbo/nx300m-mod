@@ -63,6 +63,9 @@ typedef struct XFont {
     FT_Face ft;
     void *mapping;
     size_t mapping_size;
+    FT_Face latin;
+    void *latin_mapping;
+    size_t latin_mapping_size;
     int ascent, height;
     struct nk_user_font handle;
     /* Four-way bounded cache plus direct O(1) ASCII slot table. */
@@ -183,8 +186,12 @@ static struct nx_cpu_glyph *nx_cpu_get_glyph(XFont *font, nk_rune rune) {
     free(slot->coverage);memset(slot,0,sizeof *slot);
     slot->rune=rune;slot->used=++font->clock;slot->valid=1;
     if(rune<128u)font->ascii[rune]=slot;
-    if(FT_Load_Char(font->ft,rune,FT_LOAD_RENDER|FT_LOAD_TARGET_NORMAL))return slot;
-    FT_GlyphSlot glyph=font->ft->glyph;FT_Bitmap *bitmap=&glyph->bitmap;
+    const FT_Int32 flags=FT_LOAD_RENDER|FT_LOAD_TARGET_NORMAL;
+    FT_Face face=font->ft;
+    FT_UInt latin_index=font->latin&&rune<0x0370?FT_Get_Char_Index(font->latin,rune):0;
+    if(latin_index&&!FT_Load_Glyph(font->latin,latin_index,flags))face=font->latin;
+    else if(FT_Load_Char(face,rune,flags))return slot;
+    FT_GlyphSlot glyph=face->glyph;FT_Bitmap *bitmap=&glyph->bitmap;
     slot->advance=glyph->advance.x>>6;slot->left=glyph->bitmap_left;slot->top=glyph->bitmap_top;
     slot->w=bitmap->width;slot->h=bitmap->rows;
     if(!slot->w||!slot->h)return slot;
@@ -243,6 +250,20 @@ static XFont *nx_cpu_font_sized(const char *path, unsigned pixels) {
     font->handle.width = nx_cpu_text_width;
     return font;
 }
+static XFont *nx_cpu_font_with_latin(const char *path,unsigned pixels,const char *latin_path) {
+    XFont *font=nx_cpu_font_sized(path,pixels);
+    if(!font)return NULL;
+    if(nx_cpu_font_acquire_file(latin_path,&font->latin_mapping,&font->latin_mapping_size))return font;
+    if(FT_New_Memory_Face(font->library,font->latin_mapping,(FT_Long)font->latin_mapping_size,0,&font->latin)||
+       FT_Set_Pixel_Sizes(font->latin,0,pixels)){
+        if(font->latin)FT_Done_Face(font->latin);
+        nx_cpu_font_release_file(font->latin_mapping,font->latin_mapping_size);
+        font->latin=NULL;
+        font->latin_mapping=NULL;
+        font->latin_mapping_size=0;
+    }
+    return font;
+}
 static XFont *nx_cpu_font(const char *path) {return nx_cpu_font_sized(path,28);}
 static XFont *nk_xfont_create(Display *dpy, const char *name) {
     (void)dpy; (void)name;
@@ -252,6 +273,8 @@ static void nk_xfont_del(Display *dpy, XFont *font) {
     (void)dpy;
     if (!font) return;
     for(unsigned i=0;i<256;i++)for(unsigned j=0;j<4;j++)free(font->glyphs[i][j].coverage);
+    if(font->latin)FT_Done_Face(font->latin);
+    nx_cpu_font_release_file(font->latin_mapping,font->latin_mapping_size);
     FT_Done_Face(font->ft);
     nx_cpu_font_release_file(font->mapping,font->mapping_size);
     if (!--nx_cpu_library_users) { FT_Done_FreeType(nx_cpu_library);nx_cpu_library=NULL; }

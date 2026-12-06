@@ -342,9 +342,19 @@ static void lut_hud_enter(void) {
     lut_hud_slide_dir=lut_hud_slide_pos=lut_hud_edge_hold=lut_hud_edge_dir=0;
     long long now=now_ms();
     lut_hud_idle_due=now+1500;
-    /* Use the existing mapped stock font file and glyph cache. */
-    if(!lut_hud_title_font)lut_hud_title_font=nx_cpu_font_sized(panel_font_source,32);
-    if(!lut_hud_ui_font)lut_hud_ui_font=nx_cpu_font_sized(panel_font_source,20);
+    /* English and numerals use the camera's own Helvetica. The stock SDIC
+     * face keeps full coverage for Chinese LUT names and symbols. */
+    const char *regular="/usr/share/fonts/HelveticaNeueRegular.ttf";
+    const char *medium="/usr/share/fonts/HelveticaNeueMedium.ttf";
+    if(!lut_hud_title_font)lut_hud_title_font=nx_cpu_font_with_latin(panel_font_source,32,medium);
+    if(!lut_hud_card_font)lut_hud_card_font=nx_cpu_font_with_latin(panel_font_source,22,regular);
+    if(!lut_hud_ui_font)lut_hud_ui_font=nx_cpu_font_with_latin(panel_font_source,19,regular);
+    if(getenv("NX_PANEL_TRACE")){
+        fprintf(stderr,"LUT_HUD typography title=%s card=%s ui=%s\n",
+            lut_hud_title_font&&lut_hud_title_font->latin?"HelveticaNeueMedium":"SDIC",
+            lut_hud_card_font&&lut_hud_card_font->latin?"HelveticaNeueRegular":"SDIC",
+            lut_hud_ui_font&&lut_hud_ui_font->latin?"HelveticaNeueRegular":"SDIC");
+    }
     lut_hud_animate(&lut_hud_visibility,1,now,160);
 }
 static void lut_hud_activity(void) {
@@ -1010,21 +1020,33 @@ static void lut_label_fit(char *text,size_t capacity,int budget,const struct nk_
 /* Split a UTF-8 label into up to two readable lines inside a wide HUD card,
  * keeping whole runes and preferring space boundaries before ellipsizing row 2. */
 static void lut_hud_split_name(const char *src,int budget,const struct nk_user_font *font,
-    char *line1,size_t line1_cap,char *line2,size_t line2_cap) {
+    char *line1,size_t line1_cap,char *line2,size_t line2_cap,int balance) {
     line1[0]=0;line2[0]=0;
     if(!src||!*src||!font||budget<=0)return;
     int len=(int)strlen(src);
-    if(lut_text_width(font,src,len)<=budget){
+    float full=lut_text_width(font,src,len);
+    if(full<=budget){
         snprintf(line1,line1_cap,"%s",src);return;
     }
-    int best=0,space_cut=0;
+    int best=0,space_cut=0,balanced=0,word_cut=0;
+    float balanced_diff=budget,word_diff=budget,previous=0;
     for(int pos=0;pos<len;){
         int next=pos+1;
         while(next<len&&((unsigned char)src[next]&0xc0)==0x80)next++;
-        if(lut_text_width(font,src,next)<=budget){
-            best=next;
-            if(src[next-1]==' ')space_cut=next;
-        }else break;
+        float prefix=lut_text_width(font,src,next);
+        if(prefix>budget)break;
+        best=next;
+        int space=src[next-1]==' ';
+        if(space)space_cut=next;
+        if(balance&&next<len&&full-prefix<=budget){
+            float first=space?previous:prefix,second=full-prefix;
+            float diff=first>second?first-second:second-first;
+            if(diff<balanced_diff){balanced=next;balanced_diff=diff;}
+            int word=space||src[next-1]=='-'||
+                ((unsigned char)src[pos]>=0xe3&&(unsigned char)src[next]>=0xe3);
+            if(word&&diff<word_diff){word_cut=next;word_diff=diff;}
+        }
+        previous=prefix;
         pos=next;
     }
     if(best<=0){
@@ -1035,12 +1057,12 @@ static void lut_hud_split_name(const char *src,int budget,const struct nk_user_f
         lut_label_fit(line2,line2_cap,budget,font);
         return;
     }
-    int cut=(space_cut>best/2)?space_cut:best;
-    int copy1=cut<(int)line1_cap-1?cut:(int)line1_cap-1;
+    int cut=word_cut?word_cut:balanced?balanced:(space_cut>best/2)?space_cut:best;
+    size_t copy1=NK_MIN((size_t)cut,line1_cap-1);
     /* When the buffer, not the budget, limits line 1, step back to a rune start
      * so the truncated tail is never half a character. */
     while(copy1>0&&((unsigned char)src[copy1]&0xc0)==0x80)copy1--;
-    memcpy(line1,src,(size_t)copy1);line1[copy1]=0;
+    memcpy(line1,src,copy1);line1[copy1]=0;
     while(copy1>0&&line1[copy1-1]==' ')line1[--copy1]=0;
     const char *rest=src+cut;
     while(*rest==' ')rest++;
@@ -1098,6 +1120,22 @@ static struct lut_hud_ink lut_hud_text_ink(const struct nk_user_font *handle,con
     }
     return bottom>top?(struct lut_hud_ink){top,bottom-top}:(struct lut_hud_ink){0,0};
 }
+static void lut_hud_key_label(struct nk_command_buffer *canvas,struct nk_rect pill,
+    const char *label,const struct nk_user_font *font,float opacity) {
+    /* Share one baseline across the Latin key and the Chinese action. */
+    const char *action=strchr(label,' ');
+    int key_len=(int)(action-label);
+    char key[8];
+    memcpy(key,label,(size_t)key_len);key[key_len]=0;
+    ++action;
+    float key_w=lut_text_width(font,key,key_len),gap=7.0f;
+    float action_w=lut_text_width(font,action,(int)strlen(action));
+    struct lut_hud_ink ink=lut_hud_text_ink(font,label);
+    float x=pill.x+(pill.w-key_w-gap-action_w)*.5f;
+    float y=pill.y+(pill.h-ink.height)*.5f-ink.top;
+    lut_hud_text(canvas,nk_rect(x,y,key_w,font->height),key,font,lut_hud_fade(hud_text,opacity));
+    lut_hud_text(canvas,nk_rect(x+key_w+gap,y,action_w,font->height),action,font,lut_hud_fade(hud_secondary,opacity));
+}
 static const char *lut_hud_carousel_name(int index) {
     if(!index)return "原厂直出";
     const char *name=recipes[index].label;
@@ -1123,7 +1161,7 @@ static void lut_hud_chevron(struct nk_command_buffer *canvas,struct nk_rect r,in
 }
 static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
     float opacity,int primary,long long now,const struct nk_user_font *title,
-    const struct nk_user_font *wrapped,const struct nk_user_font *small) {
+    const struct nk_user_font *regular,const struct nk_user_font *small) {
     float distance=slot<0?-slot:slot;
     if(distance>1.36f||index<0)return;
     float scale=primary?1.0f:(lut_hud_motion_quality?0.0f:NK_MIN(.3f,1.0f-NK_MIN(distance,1.0f)));
@@ -1151,10 +1189,10 @@ static void lut_hud_card(struct nk_command_buffer *canvas,int index,float slot,
     int budget=(int)(width*(primary?.35f:.28f))-28;
     const char *label=lut_hud_carousel_name(index);
     if(name->budget!=budget||strcmp(name->label,label)){
-        const struct nk_user_font *label_font=primary?title:small;
-        if(primary&&lut_text_width(title,label,(int)strlen(label))>budget)label_font=wrapped;
+        const struct nk_user_font *label_font=primary?title:regular;
+        if(primary&&lut_text_width(title,label,(int)strlen(label))>budget)label_font=regular;
         snprintf(name->label,sizeof name->label,"%s",label);
-        lut_hud_split_name(label,budget,label_font,name->first,sizeof name->first,name->second,sizeof name->second);
+        lut_hud_split_name(label,budget,label_font,name->first,sizeof name->first,name->second,sizeof name->second,1);
         name->font=label_font;
         name->ink[0]=lut_hud_text_ink(label_font,name->first);
         name->ink[1]=lut_hud_text_ink(label_font,name->second);
@@ -1365,6 +1403,7 @@ static void draw_lut_hud(void) {
     const struct nk_user_font *hud_font=ctx->style.font;
     const struct nk_user_font *saved_font=hud_font;
     const struct nk_user_font *title_font=lut_hud_title_font?&lut_hud_title_font->handle:saved_font;
+    const struct nk_user_font *card_font=lut_hud_card_font?&lut_hud_card_font->handle:panel_hint_font();
     struct nk_style_button saved_button=ctx->style.button;
     struct nk_vec2 saved_padding=ctx->style.window.padding;
     struct nk_vec2 saved_group_padding=ctx->style.window.group_padding;
@@ -1717,7 +1756,7 @@ static void draw_lut_hud(void) {
                 }
                 nk_style_set_font(ctx,hint_font);
             }else if(lut_carousel){
-                lut_hud_draw_cards(canvas,now,opacity,title_font,panel_hint_font(),hint_font,!disabled&&
+                lut_hud_draw_cards(canvas,now,opacity,title_font,card_font,hint_font,!disabled&&
                     (!child||busy_kind==6||busy_kind==7)&&!queue.commit_requested&&!queue.close_requested);
             }else{
                 /* Three 250x114 single-layer translucent cards directly over transparent ground. */
@@ -1750,7 +1789,7 @@ static void draw_lut_hud(void) {
                         nk_style_set_font(ctx,saved_font);
                         lut_hud_split_name(line,NX_HUD_CARD_W-28,ctx->style.font,
                                            hud_name1[index],sizeof hud_name1[index],
-                                           hud_name2[index],sizeof hud_name2[index]);
+                                           hud_name2[index],sizeof hud_name2[index],0);
                         snprintf(hud_name_key[index],sizeof hud_name_key[index],"%s",recipes[index].key);
                         hud_name_valid[index]=1;
                     }
@@ -1806,9 +1845,10 @@ static void draw_lut_hud(void) {
                 if(cell&&!lut_carousel)nk_fill_rect(canvas,lut_hud_rect(nk_rect(cxp-1,foot_y+8,1,30)),0,nk_rgba(120,132,148,110));
                 if(lut_carousel&&!foot_labels[cell][0])continue;
                 struct nk_style_button foot=ctx->style.button;
+                struct nk_rect chip={0};
                 if(lut_carousel){
                     float chip_x=cell==0?edge:cell==2?right-pill_w[cell]:(width-pill_w[cell])*.5f;
-                    struct nk_rect chip=lut_hud_rect(nk_rect(chip_x,foot_y,pill_w[cell],29));
+                    chip=lut_hud_rect(nk_rect(chip_x,foot_y,pill_w[cell],29));
                     nk_fill_rect(canvas,chip,14,bar);
                     nk_stroke_rect(canvas,chip,14,1,lut_hud_fade(nk_rgba(226,235,235,101),opacity));
                     lut_hud_place(chip_x,foot_y,pill_w[cell],29);
@@ -1816,8 +1856,9 @@ static void draw_lut_hud(void) {
                 }else lut_hud_place(cxp+2,foot_y+1,cell_w-4,44);
                 ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(0,0,0,0));
                 ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=
-                    lut_carousel?text:(!lut_hud_group_menu&&cell==2&&!can_tune?text_dim:nk_rgb(236,242,250));
+                    lut_carousel?nk_rgba(0,0,0,0):(!lut_hud_group_menu&&cell==2&&!can_tune?text_dim:nk_rgb(236,242,250));
                 int hit=nk_button_label(ctx,foot_labels[cell]);
+                if(lut_carousel)lut_hud_key_label(canvas,chip,foot_labels[cell],hint_font,opacity);
                 ctx->style.button=foot;
                 if(hit){
                     if(lut_hud_group_menu){
@@ -1842,7 +1883,7 @@ static void draw_lut_hud(void) {
             const char *name=lut_hud_carousel_name(selected);
             snprintf(line,sizeof line,"%s",name);
             float max_badge_w=width*(5.0f/12.0f);
-            lut_label_fit(line,sizeof line,(int)max_badge_w-40,saved_font);
+            lut_label_fit(line,sizeof line,(int)max_badge_w-40,card_font);
             lut_hud_build_cards();
             char position[96];
             if(selected)
@@ -1850,16 +1891,16 @@ static void draw_lut_hud(void) {
                          lut_hud_position(),NK_MAX(0,lut_hud_count-1));
             else snprintf(position,sizeof position,"0/%d",NK_MAX(0,lut_hud_count-1));
             float badge_w=NK_MIN(max_badge_w,NK_MAX(244.0f,40+NK_MAX(
-                lut_text_width(saved_font,line,(int)strlen(line)),
+                lut_text_width(card_font,line,(int)strlen(line)),
                 lut_text_width(hint_font,position,(int)strlen(position)))));
             struct nk_rect badge=nk_layout_space_rect_to_screen(ctx,nk_rect(
                 (width-badge_w)*.5f,(float)height-84,badge_w,68));
             nk_fill_rect(canvas,badge,10,lut_hud_pane(HUD_ALPHA_FOOT,badge_alpha));
-            struct lut_hud_ink name_ink=lut_hud_text_ink(saved_font,line);
+            struct lut_hud_ink name_ink=lut_hud_text_ink(card_font,line);
             struct lut_hud_ink info_ink=lut_hud_text_ink(hint_font,position);
             float gap=8.0f,y=badge.y+(badge.h-name_ink.height-gap-info_ink.height)*.5f;
-            lut_hud_text(canvas,nk_rect(badge.x,y-name_ink.top,badge.w,saved_font->height),
-                         line,saved_font,lut_hud_fade(hud_text,badge_alpha));
+            lut_hud_text(canvas,nk_rect(badge.x,y-name_ink.top,badge.w,card_font->height),
+                         line,card_font,lut_hud_fade(hud_text,badge_alpha));
             lut_hud_text(canvas,nk_rect(badge.x,y+name_ink.height+gap-info_ink.top,badge.w,hint_font->height),
                          position,hint_font,lut_hud_fade(hud_secondary,badge_alpha));
         }

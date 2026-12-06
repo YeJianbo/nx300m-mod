@@ -113,7 +113,7 @@ class TextOnlyCards(unittest.TestCase):
         self.assertIn('nk_push_scissor(canvas,clip);', cards)
         card = block(panel, 'static void lut_hud_card(')
         self.assertIn('lut_hud_split_name(label,budget,label_font', card)
-        self.assertIn('primary?title:small', card)
+        self.assertIn('primary?title:regular', card)
 
     def test_hud_preview_child_does_not_cover_panel(self):
         draw = block(text(PANEL), 'static void draw_lut_hud(void) {')
