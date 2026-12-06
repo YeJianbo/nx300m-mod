@@ -581,6 +581,17 @@ def main():
                              if min(pixel[:3]) > 200)
                 if bright < 50:
                     raise RuntimeError(f'{source} {box} has no glyph pixels ({bright})')
+            if source == 'hud-after.pam':
+                centres = []
+                for left, right in ((49,129), (498,595), (599,691), (696,767)):
+                    rows = [y for y in range(18,46)
+                            if any(min(pixel)>145 for pixel in image.crop((left,y,right,y+1)).get_flattened_data())]
+                    if not rows:
+                        raise RuntimeError(f'Carousel toolbar label {left}:{right} is missing')
+                    centres.append((rows[0]+rows[-1])/2)
+                if max(centres)-min(centres)>1 or any(abs(y-31)>1 for y in centres):
+                    raise RuntimeError(f'Carousel toolbar label centres differ: {centres}')
+                report['toolbar_ink_centres_px'] = centres
         report['passed'] = True
     finally:
         if started:

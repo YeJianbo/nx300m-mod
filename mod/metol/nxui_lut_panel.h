@@ -1076,6 +1076,7 @@ enum { HUD_ALPHA_SIDE=153, HUD_ALPHA_CENTER=181, HUD_ALPHA_TOP=175,
        HUD_ALPHA_FOOT=146, HUD_ALPHA_TUNE=102 };
 enum { HUD_CARD_TOP=64, HUD_CARD_HEIGHT=88, HUD_CARD_BOTTOM=HUD_CARD_TOP+HUD_CARD_HEIGHT,
        HUD_NAV_MID=166, HUD_FOOT_INSET=48 };
+enum { HUD_TOOLBAR_Y=13, HUD_TOOLBAR_H=37 };
 static const struct nk_color hud_accent={98,247,246,255};
 static const struct nk_color hud_text={247,252,252,255};
 static const struct nk_color hud_secondary={196,215,217,255};
@@ -1119,6 +1120,32 @@ static struct lut_hud_ink lut_hud_text_ink(const struct nk_user_font *handle,con
         label+=consumed;n-=consumed;
     }
     return bottom>top?(struct lut_hud_ink){top,bottom-top}:(struct lut_hud_ink){0,0};
+}
+static void lut_hud_center_ink(struct nk_command_buffer *canvas,struct nk_rect box,
+    const char *label,const struct nk_user_font *font,struct nk_color color) {
+    struct lut_hud_ink ink=lut_hud_text_ink(font,label);
+    box.y+=(box.h-ink.height)*.5f-ink.top;
+    box.h=font->height;
+    lut_hud_text(canvas,box,label,font,color);
+}
+static void lut_hud_toolbar_label(struct nk_command_buffer *canvas,struct nk_rect box,
+    const char *label,const struct nk_user_font *font,struct nk_color color,int split) {
+    /* The star, Han glyphs and Helvetica capitals have different ascenders.
+     * Center each visible run on the same line as the toolbar separators. */
+    const char *tail=split?strchr(label,' '):NULL;
+    char lead[8];
+    if(!tail||(size_t)(tail-label)>=sizeof lead){
+        lut_hud_center_ink(canvas,box,label,font,color);
+        return;
+    }
+    int length=(int)(tail-label);
+    memcpy(lead,label,(size_t)length);lead[length]=0;
+    ++tail;
+    float lead_w=lut_text_width(font,lead,length),gap=7.0f;
+    float tail_w=lut_text_width(font,tail,(int)strlen(tail));
+    float x=box.x+(box.w-lead_w-gap-tail_w)*.5f;
+    lut_hud_center_ink(canvas,nk_rect(x,box.y,lead_w,box.h),lead,font,color);
+    lut_hud_center_ink(canvas,nk_rect(x+lead_w+gap,box.y,tail_w,box.h),tail,font,color);
 }
 static void lut_hud_key_label(struct nk_command_buffer *canvas,struct nk_rect pill,
     const char *label,const struct nk_user_font *font,float opacity) {
@@ -1589,8 +1616,10 @@ static void draw_lut_hud(void) {
             lut_hud_build_cards();
             int total=lut_hud_count;
             const char *group_name=lut_category_label(lut_category), *caret=lut_hud_group_menu?"▲":"▼";
-            if(lut_carousel)snprintf(line,sizeof line,"%s (%d)",group_name,total?total-1:0);
-            else snprintf(line,sizeof line,"分组: %s (%d) %s",group_name,total?total-1:0,caret);
+            if(lut_carousel){
+                snprintf(line,sizeof line,"%s (%d)",group_name,total?total-1:0);
+                lut_label_fit(line,sizeof line,310-44,hud_font);
+            }else snprintf(line,sizeof line,"分组: %s (%d) %s",group_name,total?total-1:0,caret);
             float group_text_w=lut_text_width(hud_font,line,(int)strlen(line));
             float hud_group_w=NK_MIN(310.0f,NK_MAX(lut_carousel?135.0f:180.0f,
                 group_text_w+(lut_carousel?44.0f:28.0f)));
@@ -1605,18 +1634,18 @@ static void draw_lut_hud(void) {
                     ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=lut_carousel?text:nk_rgb(236,242,250);
                 }
                 if(lut_carousel){
-                    struct nk_rect chip=lut_hud_rect(nk_rect(edge,13,hud_group_w,37));
+                    struct nk_rect chip=lut_hud_rect(nk_rect(edge,HUD_TOOLBAR_Y,hud_group_w,HUD_TOOLBAR_H));
                     nk_fill_rect(canvas,chip,6,pane);
                     nk_stroke_rect(canvas,chip,6,1,lut_hud_fade(nk_rgba(226,235,235,90),opacity));
-                    ctx->style.button.text_alignment=NK_TEXT_LEFT;
-                    ctx->style.button.padding=nk_vec2(19,1);
-                    struct nk_rect chevron=lut_hud_rect(nk_rect(edge+hud_group_w-30,29,10,5));
+                    lut_hud_center_ink(canvas,nk_rect(chip.x+19,chip.y,group_text_w,chip.h),line,hud_font,text);
+                    struct nk_rect chevron=nk_rect(chip.x+chip.w-30,chip.y+(chip.h-5)*.5f,10,5);
                     float low=chevron.y+(lut_hud_group_menu?0:5),high=chevron.y+(lut_hud_group_menu?5:0);
                     nk_stroke_line(canvas,chevron.x,high,chevron.x+5,low,1,text_dim);
                     nk_stroke_line(canvas,chevron.x+5,low,chevron.x+10,high,1,text_dim);
                 }
-                lut_hud_place(edge+(lut_carousel?0:6),lut_carousel?13:8,hud_group_w,lut_carousel?37:28);
-                if(nk_button_label(ctx,line)){
+                lut_hud_place(edge+(lut_carousel?0:6),lut_carousel?HUD_TOOLBAR_Y:8,
+                              hud_group_w,lut_carousel?HUD_TOOLBAR_H:28);
+                if(nk_button_label(ctx,lut_carousel?"":line)){
                     lut_hud_group_menu=!lut_hud_group_menu;
                     lut_hud_group_cursor=-1;
                     resize_panel();dirty=1;
@@ -1643,49 +1672,30 @@ static void draw_lut_hud(void) {
                 }
             }
             if(lut_carousel){
-                struct nk_rect chip=lut_hud_rect(nk_rect(action_x[0],13,right-action_x[0],37));
+                struct nk_rect chip=lut_hud_rect(nk_rect(action_x[0],HUD_TOOLBAR_Y,right-action_x[0],HUD_TOOLBAR_H));
                 nk_fill_rect(canvas,chip,6,pane);
                 nk_stroke_rect(canvas,chip,6,1,lut_hud_fade(nk_rgba(226,235,235,90),opacity));
                 for(int i=1;i<3;i++)
-                    nk_fill_rect(canvas,lut_hud_rect(nk_rect(action_x[i],23,1,17)),0,
+                    nk_fill_rect(canvas,nk_rect(chip.x+action_x[i]-action_x[0],chip.y+(chip.h-17)*.5f,1,17),0,
                                  lut_hud_fade(nk_rgba(196,215,217,66),opacity));
-            }
-            {
-                struct nk_style_button pv_style=ctx->style.button;
-                if(lut_preview_shown==NX_PREVIEW_ON){
-                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(lut_carousel?nk_rgba(0,0,0,0):nk_rgba(28,126,86,215));
-                    ctx->style.button.text_normal=lut_carousel?lut_hud_fade(nk_rgb(128,216,176),opacity):nk_rgb(255,255,255);
-                    if(lut_carousel)ctx->style.button.text_hover=ctx->style.button.text_normal;
-                }else{
-                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(lut_carousel?nk_rgba(0,0,0,0):nk_rgba(36,42,52,175));
-                    ctx->style.button.text_normal=lut_carousel?text:nk_rgb(220,228,238);
-                    if(lut_carousel)ctx->style.button.text_hover=text;
-                }
-                lut_hud_place(action_x[0],lut_carousel?13:8,action_w[0],lut_carousel?37:28);
-                if(nk_button_label(ctx,action_labels[0]))lut_toolbar_activate(1);
-                ctx->style.button=pv_style;
-            }
-            {
-                struct nk_style_button fv_style=ctx->style.button;
-                if(lut_carousel)ctx->style.button.normal=ctx->style.button.hover=
-                    nk_style_item_color(nk_rgba(0,0,0,0));
-                if(selected&&lut_favorite[selected]){
-                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(
-                        lut_carousel?nk_rgba(0,0,0,0):nk_rgba(56,182,255,34));
-                    if(!lut_carousel){ctx->style.button.border=1;ctx->style.button.border_color=accent;}
-                    ctx->style.button.text_normal=nk_rgb(191,227,255);
-                }
-                lut_hud_place(action_x[1],lut_carousel?13:8,action_w[1],lut_carousel?37:28);
-                if(nk_button_label(ctx,action_labels[1]))lut_toggle_favorite();
-                ctx->style.button=fv_style;
-            }
-            if(lut_carousel){
-                struct nk_style_button off=ctx->style.button;
+                const struct nk_color colors[]={
+                    lut_preview_shown==NX_PREVIEW_ON?lut_hud_fade(nk_rgb(128,216,176),opacity):text,
+                    selected&&lut_favorite[selected]?lut_hud_fade(nk_rgb(191,227,255),opacity):text,
+                    selected?text_dim:accent
+                };
+                struct nk_style_button toolbar=ctx->style.button;
                 ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(0,0,0,0));
-                ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=
-                    selected?text_dim:accent;
-                lut_hud_place(action_x[2],13,action_w[2],37);
-                if(nk_button_label(ctx,action_labels[2])&&selected&&
+                int hit=-1;
+                for(int i=0;i<3;i++){
+                    lut_hud_place(action_x[i],HUD_TOOLBAR_Y,action_w[i],HUD_TOOLBAR_H);
+                    if(nk_button_label(ctx,""))hit=i;
+                    lut_hud_toolbar_label(canvas,nk_rect(chip.x+action_x[i]-action_x[0],chip.y,action_w[i],chip.h),
+                                          action_labels[i],hud_font,colors[i],i!=0);
+                }
+                ctx->style.button=toolbar;
+                if(hit==0)lut_toolbar_activate(1);
+                else if(hit==1)lut_toggle_favorite();
+                else if(hit==2&&selected&&
                    (!child||busy_kind==6||busy_kind==7)&&!queue.commit_requested&&!queue.close_requested){
                     choose(0);
                     lut_hud_slide.duration=lut_hud_group_slide.duration=lut_hud_edge_hold=0;
@@ -1694,15 +1704,29 @@ static void draw_lut_hud(void) {
                     }
                     lut_hud_schedule_preview();
                 }
-                ctx->style.button=off;
             }else{
+                struct nk_style_button original=ctx->style.button;
+                int preview_on=lut_preview_shown==NX_PREVIEW_ON;
+                ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(
+                    preview_on?nk_rgba(28,126,86,215):nk_rgba(36,42,52,175));
+                ctx->style.button.text_normal=preview_on?nk_rgb(255,255,255):nk_rgb(220,228,238);
+                lut_hud_place(action_x[0],8,action_w[0],28);
+                if(nk_button_label(ctx,action_labels[0]))lut_toolbar_activate(1);
+                ctx->style.button=original;
+                if(selected&&lut_favorite[selected]){
+                    ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(nk_rgba(56,182,255,34));
+                    ctx->style.button.border=1;ctx->style.button.border_color=accent;
+                    ctx->style.button.text_normal=nk_rgb(191,227,255);
+                }
+                lut_hud_place(action_x[1],8,action_w[1],28);
+                if(nk_button_label(ctx,action_labels[1]))lut_toggle_favorite();
+                ctx->style.button=original;
                 lut_hud_place(action_x[2],8,action_w[2],28);
-                struct nk_style_button danger=ctx->style.button;
                 ctx->style.button.normal=ctx->style.button.hover=nk_style_item_color(
                     selected?nk_rgba(132,46,46,205):nk_rgba(44,48,56,170));
                 ctx->style.button.text_normal=nk_rgb(245,248,252);
                 if(nk_button_label(ctx,action_labels[2]))lut_toolbar_activate(0);
-                ctx->style.button=danger;
+                ctx->style.button=original;
             }
             if(lut_hud_group_menu){
                 /* Expanded 344 px translucent group grid supporting >20 groups cleanly
