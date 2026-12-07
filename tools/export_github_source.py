@@ -61,13 +61,39 @@ ONEOFF_CURATION_REVIEW_TOOLS = {
     'render_remaining_shortlist.py', 'review_all_luts.py',
     'review_unshortlisted_styles.py',
 }
+# Offline reverse-engineering evidence and one-off comparison scripts.
+INTERNAL_REVERSE_TOOLS = {
+    'analyze_capture_color.py', 'analyze_capture_core.py',
+    'analyze_capture_geometry.py', 'analyze_ipcm_general.py',
+    'analyze_ipcm_preview_fit.py', 'analyze_ricoh_sky_roi.py',
+    'analyze_stock_crash.py', 'audit_ipcm_preview.py',
+    'build_cxo_full_review.py', 'capture_status.py',
+    'compare_capture_raw.py', 'deployment_inventory.py',
+    'diagnose_quickshare_private_network.py', 'disassemble_stock.py',
+    'inspect_capture_association.py', 'inspect_capture_matrix.py',
+    'inspect_edge_abi.py', 'inspect_firmware.py',
+    'inspect_ipcm_frame.py', 'inspect_ipcm_pcse.py',
+    'inspect_ipcm_tonal.py', 'inspect_ipcs_clients.py',
+    'inspect_ipcs_session.py', 'inspect_isp_color_domain.py',
+    'inspect_jpeg_decode.py', 'inspect_keymap.py',
+    'inspect_lr_table_headers.py', 'inspect_lut.py',
+    'inspect_mode_context.py', 'inspect_mode_enums.py',
+    'inspect_native_style_pipeline.py', 'inspect_nx500_contrast.py',
+    'inspect_nx500_modes.py', 'inspect_nx500_rgb.py',
+    'inspect_nx500_sharpness.py', 'inspect_pp_cs_cache.py',
+    'inspect_raw_burst.py', 'inspect_rgb_target.py',
+    'inspect_runtime_interfaces.py', 'inspect_smartfilter_lut.py',
+    'inspect_smartfilter_pipeline.py', 'inspect_stock_ums_source.py',
+    'inspect_ycc_abi.py', 'ipcs_trace_preflight.sh',
+    'probe_capture_color.py',
+}
 SKIP_TOOLS = ({
     'inspect_codex_sessions.py', 'parse_transcript.py',
     'filter_prompts.py', 'search_iso_keywords.py',
     'inspect_lr_favorites.py', 'render_botanical_garden_rain.py',
 } | RETIRED_QUICKSHARE_TOOLS | ONEOFF_ANDROID_PATCHERS
   | ONEOFF_PHOTO_BATCH_TOOLS | ONEOFF_LIGHTROOM_TOOLS
-  | ONEOFF_CURATION_REVIEW_TOOLS)
+  | ONEOFF_CURATION_REVIEW_TOOLS | INTERNAL_REVERSE_TOOLS)
 PROCESS_DOC_PREFIXES = (
     'ACCEPTANCE_', 'AGENT_HANDOFF_', 'AGENT_WORKLOG_', 'BOOT_CALLER_ANALYSIS_',
     'CARD_DEPLOY_', 'DEPLOY_READY_', 'DEVICE_FEEDBACK_', 'DEVICE_STATUS_',
