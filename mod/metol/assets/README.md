@@ -23,5 +23,5 @@ Three images now contain 108,864 RGB bytes, down from 193,536. The menu
 redraws the selected reference when the image, table or tuning changes.
 These are visual comparison sources, not color calibration targets.
 
-Run `tools/export_ui_assets.py` to rebuild the RGB header from these PNGs.
+The RGB header is generated from these PNGs.
 That exporter also refreshes the camera lens list from NXConnect presets.

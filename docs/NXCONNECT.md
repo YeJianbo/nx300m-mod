@@ -25,4 +25,4 @@ cd mod/nxconnect/NXConnect
 ./gradlew :app:assembleDebug    # Windows 使用 gradlew.bat
 ```
 
-SDK 路径通过本地 `local.properties` 指定，签名配置见 `keystore.properties`；源码改造说明在 [mod/nxconnect/README.md](../mod/nxconnect/README.md)，整体进度见 [当前进展](DELIVERY.md)。
+SDK 路径通过本地 `local.properties` 指定，签名配置见 `keystore.properties`；源码改造说明在 [mod/nxconnect/README.md](../mod/nxconnect/README.md)，安装步骤见 [安装指南](INSTALL.md)。

@@ -1,6 +1,6 @@
 # NXConnect NX300M 适配工程
 
-基于 [Katsiy/NXConnectForNX500](https://github.com/Katsiy/NXConnectForNX500) 改造的 Android 客户端，当前源码版本 **0.22.0 / 90**。
+基于 [Katsiy/NXConnectForNX500](https://github.com/Katsiy/NXConnectForNX500) 改造的 Android 客户端，源码版本见应用的 Gradle 配置。
 
 ## 相比上游的改动亮点
 

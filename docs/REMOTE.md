@@ -35,15 +35,3 @@ http://<相机IP>:8781/remote/
 - **每秒局域网发现**：通过可用 IPv4 接口每秒向子网发送 64 字节 UDP `5681` 广播包（`NX_REMOTE|0.9|型号|固件|MAC|`），方便手机端自动扫出相机。媒体暂停期间停止广播，避免占用 SD 卡。
 
 ---
-
-## 三、开发源码与构建
-
-网页端来自 `WApaperplane/metol`，协议接口兼容 `mewlips/nx-remote-controller-mod` + Mongoose HTTP，改造源码均在 `mod/metol/remote/`：
-
-```powershell
-conda activate nx300m-mod
-python tools/build_remote.py              # 编译完整 ARM 服务端 + 网页资源（目标 GLIBC 2.4/2.7）
-python tools/build_remote.py --client-only # 只改 HTML/JS 时快速更新网页
-```
-
-本地开电脑模拟器联调网页时运行 `python tools/simulator.py --profile development`（加 `--host 0.0.0.0` 允许局域网手机访问电脑调试端口 `8765`）。
