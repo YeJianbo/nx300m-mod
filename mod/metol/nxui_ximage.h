@@ -133,7 +133,7 @@ typedef struct XSurface {
     Display *dpy;
     int screen, present_failed;
     GC gc;
-    unsigned int w, h, presents;
+    unsigned int w, h, alloc_w, alloc_h, alloc_bpl, presents;
     int rotated_ready, image_valid, force_full, skip_put;
     unsigned full_uploads, partial_uploads, skipped_uploads;
     unsigned long long uploaded_pixels;
@@ -146,6 +146,7 @@ typedef struct XSurface {
     int damage_count;
     uint32_t clear_color;
     uint32_t *pixels;
+    void *pixels_raw, *image_raw;
     XImage *image;
     XShmSegmentInfo shm_info;
     int shm_ready, shm_pending_sync;
@@ -289,8 +290,11 @@ static void nk_xsurf_free_image(XSurface *s) {
         s->shm_ready = 0;
         s->shm_pending_sync = 0;
     }
-    if (s->image) { XDestroyImage(s->image); s->image = NULL; }
-    free(s->pixels); s->pixels = NULL;
+    if (s->image) { s->image->data = NULL; XDestroyImage(s->image); s->image = NULL; }
+    free(s->image_raw); s->image_raw = NULL;
+    free(s->pixels_raw); s->pixels_raw = NULL;
+    s->pixels = NULL;
+    s->alloc_w = s->alloc_h = s->alloc_bpl = 0;
 }
 /* Samsung NX300M (X.Org 1.9.3) 实机在窗口映射后，局部 XShmPutImage 无法触发硬件屏幕刷新
  * （含单联合框，均复现"选择界面卡死、仅确认/返回有响应"）；仅走已实测稳定的 XPutImage。 */
@@ -301,23 +305,41 @@ static int nk_xsurf_shm_attach(XSurface *s, unsigned int w, unsigned int h) {
 static void nk_xsurf_resize(XSurface *s, unsigned int w, unsigned int h) {
     if (s->w == w && s->h == h && s->image) return;
     if (!w || !h || w > 800 || h > 800) { s->present_failed = 1; return; }
+    if (s->image && w <= s->alloc_w && h <= s->alloc_h && !s->present_failed) {
+        s->w = w; s->h = h;
+        s->image->width = (int)h;
+        s->image->height = (int)w;
+        s->rotated_ready = s->image_valid = 0;
+        s->left = s->top = 0; s->right = (int)w; s->bottom = (int)h;
+        return;
+    }
     nk_xsurf_free_image(s);
-    s->w = w; s->h = h; s->rotated_ready = s->image_valid = 0;
-    s->pixels = calloc((size_t)w * h, sizeof *s->pixels);
-    if (!s->pixels) { s->present_failed = 1; return; }
+    unsigned int alloc_w = w;
+    unsigned int alloc_h = (s->translucent && w == 800u && h < 344u) ? 344u : h;
+    unsigned int aligned_bpl = ((alloc_h * 4u) + 63u) & ~63u;
+    size_t px_bytes = (size_t)alloc_w * alloc_h * sizeof *s->pixels;
+    size_t img_bytes = (size_t)alloc_w * aligned_bpl;
+    s->pixels_raw = malloc(px_bytes + 63u);
+    s->image_raw = malloc(img_bytes + 63u);
+    if (!s->pixels_raw || !s->image_raw) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
+    s->pixels = (uint32_t *)(((uintptr_t)s->pixels_raw + 63u) & ~(uintptr_t)63u);
+    memset(s->pixels, 0, px_bytes);
     if (!nk_xsurf_shm_attach(s, w, h)) {
         s->image = XCreateImage(s->dpy, DefaultVisual(s->dpy, s->screen),
-            DefaultDepth(s->dpy, s->screen), ZPixmap, 0, NULL, h, w, 32, 0);
-        if (!s->image) { s->present_failed = 1; return; }
+            DefaultDepth(s->dpy, s->screen), ZPixmap, 0, NULL, h, w, 32, (int)aligned_bpl);
+        if (!s->image) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
         /* Verified camera layout; reject other storage instead of uploading a
          * misencoded frame. Xvfb also uses this format in the ARM checks. */
         if (s->image->bits_per_pixel != 32 || s->image->byte_order != LSBFirst ||
             s->image->red_mask != 0xff0000 || s->image->green_mask != 0xff00 || s->image->blue_mask != 0xff ||
-            s->image->bytes_per_line < (int)h * 4) { s->present_failed = 1; return; }
-        s->image->data = calloc(w, (size_t)s->image->bytes_per_line);
-        if (!s->image->data) s->present_failed = 1;
+            s->image->bytes_per_line < (int)h * 4) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
+        s->image->data = (char *)(((uintptr_t)s->image_raw + 63u) & ~(uintptr_t)63u);
+        memset(s->image->data, 0, img_bytes);
     }
-    s->left = s->top = 0; s->right = w; s->bottom = h;
+    s->w = w; s->h = h;
+    s->alloc_w = alloc_w; s->alloc_h = alloc_h; s->alloc_bpl = aligned_bpl;
+    s->rotated_ready = s->image_valid = 0;
+    s->left = s->top = 0; s->right = (int)w; s->bottom = (int)h;
 }
 /* 在 [0, 65025] 区间与 (t + 127) / 255 逐值严格相等，避免 Cortex-A9 软件除法。 */
 static inline unsigned nx_div255_round(unsigned t) {
@@ -369,6 +391,9 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
     unsigned a=c.a, inv=255u-a;
     unsigned src_r=c.r*a, src_g=c.g*a, src_b=c.b*a;
     uint32_t opaque_color = 0xff000000u|((uint32_t)c.r<<16)|((uint32_t)c.g<<8)|c.b;
+    unsigned src_a=s->translucent?a:255u;
+    uint32_t empty_color=(src_a<<24)|(nx_div255_round(src_r)<<16)|
+        (nx_div255_round(src_g)<<8)|nx_div255_round(src_b);
     for (int j=top; j<bottom; j++) {
         int inset=nx_cpu_corner_inset(r,j-y,h);
         int first=NK_MAX(left,x+inset),last=NK_MIN(right,x+w-inset);
@@ -380,6 +405,9 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
         }
         for (int i=first; i<last; i++) {
             uint32_t px=row[i];
+            /* The fade is drawn over cleared damage. Source-over an empty
+             * pixel is just the premultiplied tint shared by this row. */
+            if (!px) { row[i]=empty_color; continue; }
             unsigned out_a=s->translucent ? a+nx_div255_round((px>>24)*inv) : 255u;
             unsigned out_r=nx_div255_round(src_r+((px>>16)&255u)*inv);
             unsigned out_g=nx_div255_round(src_g+((px>>8)&255u)*inv);
@@ -539,6 +567,18 @@ static void nx_cpu_damage_push(struct nx_cpu_box *rects,int *count,struct nx_cpu
         rects[best_i]=rects[--(*count)];
     }
 }
+static inline uint32_t nx_cpu_bg_word(int translucent, struct nk_color clear) {
+    if (!translucent)
+        return 0xff000000u | ((uint32_t)clear.r << 16) | ((uint32_t)clear.g << 8) | clear.b;
+    if (clear.a == 0) return 0u;
+    if (clear.a == 255u)
+        return 0xff000000u | ((uint32_t)clear.r << 16) | ((uint32_t)clear.g << 8) | clear.b;
+    unsigned a = clear.a;
+    unsigned r = nx_div255_round((unsigned)clear.r * a);
+    unsigned g = nx_div255_round((unsigned)clear.g * a);
+    unsigned b = nx_div255_round((unsigned)clear.b * a);
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
 /* Keep owned copies: Nuklear reuses its command storage after nk_clear().
  * Compare command payloads and effective clips exactly, without pixel hashes.
  * Repainting non-overlapping damage boxes through intersecting commands preserves
@@ -549,12 +589,9 @@ static void nx_cpu_damage(XSurface *s,struct nk_color clear) {
     struct nx_cpu_box full={0,0,(int)s->w,(int)s->h},clip=full;
     size_t previous=0;frame->size=0;s->damage_count=0;
     /* The background word participates in the damage comparison. On a
-     * translucent surface it is the premultiplied transparent pixel (not an
-     * opaque black), so a cleared damage box reveals the liveview beneath. */
-    uint32_t color=s->translucent?
-        (clear.a==0&&!clear.r&&!clear.g&&!clear.b?0u:
-         ((uint32_t)clear.a<<24)|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b):
-        0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
+     * translucent surface it is premultiplied (typically 0x00000000), so a
+     * cleared damage box reveals the liveview beneath. */
+    uint32_t color=nx_cpu_bg_word(s->translucent,clear);
     int complete=!s->image_valid||s->force_full||s->clear_color!=color;
     s->clear_color=color;
     nk_foreach(cmd,&xlib.ctx) {
@@ -676,16 +713,22 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
             if (s->shm_ready && s->shm_pending_sync) { XSync(s->dpy, False); s->shm_pending_sync = 0; }
             int stride=s->image->bytes_per_line;
             char *base=s->image->data;
-            for (unsigned by=0;by<h;by+=16) {
-                unsigned by_end=NK_MIN(by+16,h);
-                unsigned rx0=h-by_end, rx1=h-by;
-                for (unsigned bx=0;bx<w;bx+=16) {
-                    unsigned bx_end=NK_MIN(bx+16,w);
-                    for (unsigned x=bx;x<bx_end;x++) {
-                        const uint32_t *src=s->pixels+(size_t)(by_end-1)*w+x;
-                        uint32_t *dst=(uint32_t *)(base+(size_t)x*stride)+rx0;
-                        for (unsigned rx=rx0;rx<rx1;rx++,src-=w,dst++)
-                            *dst=*src;
+            /* 8x8 tiled stack transpose keeps both src row reads and rotated
+             * XImage writes sequential along 32B cache lines on ARMv7. */
+            for (unsigned by=0;by<h;by+=8) {
+                unsigned by_end=NK_MIN(by+8,h);
+                unsigned rx0=h-by_end,bh=by_end-by;
+                for (unsigned bx=0;bx<w;bx+=8) {
+                    unsigned bx_end=NK_MIN(bx+8,w),bw=bx_end-bx;
+                    uint32_t tile[8][8];
+                    for (unsigned y=by;y<by_end;y++) {
+                        const uint32_t *src=s->pixels+(size_t)y*w+bx;
+                        unsigned ry=by_end-1-y;
+                        for (unsigned dx=0;dx<bw;dx++) tile[dx][ry]=src[dx];
+                    }
+                    for (unsigned dx=0;dx<bw;dx++) {
+                        uint32_t *dst=(uint32_t *)(base+(size_t)(bx+dx)*stride)+rx0;
+                        for (unsigned ry=0;ry<bh;ry++) dst[ry]=tile[dx][ry];
                     }
                 }
             }
@@ -798,10 +841,7 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
     /* Translucent surfaces clear damage boxes to fully transparent so the
      * hardware OSD shows liveview through them. The opaque path keeps the
      * exact previous background word. */
-    uint32_t background=s->translucent?
-        (clear.a==0&&!clear.r&&!clear.g&&!clear.b?0u:
-         ((uint32_t)clear.a<<24)|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b):
-        0xff000000u|((uint32_t)clear.r<<16)|((uint32_t)clear.g<<8)|clear.b;
+    uint32_t background=nx_cpu_bg_word(s->translucent,clear);
     int covered_by_first=0;
     nk_foreach(cmd,&xlib.ctx) {
         if(cmd->type==NK_COMMAND_NOP)continue;
@@ -824,9 +864,19 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
     for(int k=0;k<s->damage_count;k++) {
         struct nx_cpu_box dmg=s->damage_rects[k];
         if(!covered_by_first) {
-            for(int y=dmg.top;y<dmg.bottom;y++) {
-                uint32_t *row=s->pixels+(size_t)y*s->w;
-                for(int x=dmg.left;x<dmg.right;x++) row[x]=background;
+            if(!background) {
+                if(dmg.left==0&&dmg.right==(int)s->w) {
+                    memset(s->pixels+(size_t)dmg.top*s->w,0,(size_t)(dmg.bottom-dmg.top)*s->w*sizeof *s->pixels);
+                } else {
+                    size_t span_bytes=(size_t)(dmg.right-dmg.left)*sizeof *s->pixels;
+                    for(int y=dmg.top;y<dmg.bottom;y++)
+                        memset(s->pixels+(size_t)y*s->w+dmg.left,0,span_bytes);
+                }
+            } else {
+                for(int y=dmg.top;y<dmg.bottom;y++) {
+                    uint32_t *row=s->pixels+(size_t)y*s->w;
+                    for(int x=dmg.left;x<dmg.right;x++) row[x]=background;
+                }
             }
         }
         s->last_raster_pixels+=(unsigned long long)(dmg.right-dmg.left)*(unsigned long long)(dmg.bottom-dmg.top);

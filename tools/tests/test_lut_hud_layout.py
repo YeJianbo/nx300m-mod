@@ -28,7 +28,8 @@ PREVIEW = ROOT / 'mod' / 'deployment' / 'mfw' / 'smartfilter-live-preview.sh'
 
 
 def text(path):
-    return path.read_text(encoding='utf-8', newline='')
+    with path.open('r', encoding='utf-8', newline='') as source:
+        return source.read()
 
 
 def block(body, opener, closer='\n}'):

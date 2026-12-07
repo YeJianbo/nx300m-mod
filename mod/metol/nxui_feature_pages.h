@@ -48,7 +48,7 @@ static char feature_telnet_state[32],feature_telnet_address[64];
  * security marker so a preference changed while the AP is up cannot make the
  * pairing card claim the wrong QR type. Neither flag is the HTTP auth switch:
  * .state/remote-auth.enabled stays independent in both modes. */
-static int feature_hotspot_open,feature_hotspot_live_open;
+static int feature_hotspot_open,feature_hotspot_live_open,feature_hotspot_live_security_known;
 /* On-screen credential. The value comes from the HOTSPOT_CREDENTIALS line the
  * script prints on the child pipe; nxui masks it before anything reaches a log,
  * and this buffer is never written to a file. It is cleared when the page
@@ -57,7 +57,8 @@ static int feature_saved_value(const char *name,int fallback);
 static char feature_hotspot_password[24],feature_remote_address[32];
 static int feature_wifi_key_bind;
 static void feature_wireless_credentials_snapshot(void) {
-    if(mfw_preview!=7||strcmp(feature_hotspot_state,"on")!=0||feature_hotspot_live_open)
+    if(mfw_preview!=7||strcmp(feature_hotspot_state,"on")!=0||
+       !feature_hotspot_live_security_known||feature_hotspot_live_open)
         feature_hotspot_password[0]=0;
     feature_remote_address[0]=0;
     /* The pairing address is the hotspot address with the remote port; it is
@@ -68,6 +69,24 @@ static void feature_wireless_credentials_snapshot(void) {
     feature_wifi_key_bind=feature_saved_value("wifi-key-bind",0);
     if(feature_wifi_key_bind<0||feature_wifi_key_bind>2)feature_wifi_key_bind=0;
 }
+static int feature_hotspot_config_security(int *open) {
+    char line[256];int have_ssid=0,have_auth=0,have_wpa=0;
+    FILE *in=fopen("/var/run/nx300m-hotspot/runtime/hostapd.conf","r");
+    if(!in)return 0;
+    while(fgets(line,sizeof line,in)) {
+        line[strcspn(line,"\r\n")]=0;
+        if(!strncmp(line,"ssid=",5)&&line[5])have_ssid=1;
+        else if(!strcmp(line,"auth_algs=1"))have_auth=1;
+        else if(!strncmp(line,"wpa=",4)) {
+            if(strcmp(line,"wpa=2")){fclose(in);return 0;}
+            have_wpa=1;
+        }
+    }
+    fclose(in);
+    if(!have_ssid||!have_auth)return 0;
+    *open=!have_wpa;
+    return 1;
+}
 static void feature_wireless_snapshot(void) {
     char line[256];FILE *in;
     feature_hotspot_state[0]=feature_hotspot_ssid[0]=feature_hotspot_address[0]=0;
@@ -77,16 +96,19 @@ static void feature_wireless_snapshot(void) {
     in=fopen("/var/run/nx300m-hotspot/ssid","r");
     if(in){if(fgets(line,sizeof line,in)){line[strcspn(line,"\r\n")]=0;snprintf(feature_hotspot_ssid,sizeof feature_hotspot_ssid,"%.*s",39,line);}fclose(in);}
     feature_hotspot_open=feature_saved_value("hotspot-open",0)==1;
-    feature_hotspot_live_open=feature_hotspot_open;
+    feature_hotspot_live_open=0;feature_hotspot_live_security_known=0;
     in=fopen("/var/run/nx300m-hotspot/security","r");
     if(in){
         if(fgets(line,sizeof line,in)){
             line[strcspn(line,"\r\n")]=0;
-            if(!strcmp(line,"open"))feature_hotspot_live_open=1;
-            else if(!strcmp(line,"wpa2"))feature_hotspot_live_open=0;
+            if(!strcmp(line,"open")){feature_hotspot_live_open=1;feature_hotspot_live_security_known=1;}
+            else if(!strcmp(line,"wpa2")){feature_hotspot_live_open=0;feature_hotspot_live_security_known=1;}
         }
         fclose(in);
     }
+    if(!feature_hotspot_live_security_known&&*feature_hotspot_state&&
+       !strcmp(feature_hotspot_state,"on"))
+        feature_hotspot_live_security_known=feature_hotspot_config_security(&feature_hotspot_live_open);
     if(*feature_hotspot_state&&!strcmp(feature_hotspot_state,"on")){
         in=fopen("/var/run/nx300m-hotspot/address","r");
         if(in){if(fgets(line,sizeof line,in)){line[strcspn(line,"\r\n")]=0;snprintf(feature_hotspot_address,sizeof feature_hotspot_address,"%.*s",31,line);}fclose(in);}

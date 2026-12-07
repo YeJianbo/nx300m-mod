@@ -238,6 +238,7 @@ static void lut_step(int delta);
 static void confirm_lut(int target);
 static void lut_request_leave(int target);
 static void lut_save_navigation(void);
+static void lut_hud_name_cache_reset(void);
 static int lut_field_supported(int field);
 static int lut_in_group(int index);
 static int lut_item_in_category(int index,int category);
@@ -1082,6 +1083,7 @@ static int load_lut_choices(const char *path) {
     strcpy(recipes[0].key, "__off"); strcpy(recipes[0].label, "关");
     count = n+1;
     load_blend_choices();
+    lut_hud_name_cache_reset();
     selected = lut_draft = lut_edit = lut_category_focus = 0; lut_strength = 100;lut_toolbar_focus=-1;
     lut_preview_shown=-1;lut_preview_due=lut_preview_until=0;
     memset(&lut_tune,0,sizeof lut_tune);
@@ -2492,7 +2494,7 @@ int main(int argc, char **argv) {
     long long last_discrete_ms = 0;
     const char *delay_reason = "none";
     static const char *reason_names[] = {"none","child","apply_tick","preview_due","reference_press",
-        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due","hud_preview_due","hud_idle"};
+        "service_due","queue_due","lifetime","pending_frame","paint_due","reference_due","hud_preview_due","lut_prefetch_due","hud_idle","close"};
     static long long reason_count[sizeof reason_names / sizeof *reason_names];
     long long first_frame_boot_ms = -1;
     long long recipes_ready, display_ready, window_ready, font_ready, backend_ready;
@@ -3174,7 +3176,7 @@ int main(int argc, char **argv) {
             /* A paint needs both deadlines. Waking on the older frame
              * deadline while the hold is active would busy-loop in select. */
             long long paint_due = next_frame > lut_paint_hold ? next_frame : lut_paint_hold;
-            if ((dirty||lut_hud_moving()) && paint_due - tick < delay)
+            if ((dirty||lut_hud_moving()) && paint_due > tick && paint_due - tick < delay)
                 { delay = paint_due - tick; delay_reason = "paint_due"; }
             /* A coalesced reference rebuild must still run once the burst ends,
              * even when nothing else asks for a paint. It cannot run while a
