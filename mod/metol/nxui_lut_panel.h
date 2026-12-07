@@ -458,11 +458,18 @@ static void lut_key(KeySym key) {
     int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
     int up=key==XK_Up||key==XK_KP_Up,down=key==XK_Down||key==XK_KP_Down;
     int ok=key==XK_Return||key==XK_KP_Enter;
+    int custom=key==XK_KP_Delete;
     /* HUD: Fn toggles the tune drawer, ▲▼ switch groups (or fields while the
      * drawer is open), ◄►/wheel step cards (or values). Browsing is purely
      * local: nothing is submitted until OK, so the preview-off contract holds
      * without a separate code path. */
     if(lut_hud){
+        /* Every branch below reads only these keys. A key outside this set is
+         * ignored by the whole HUD map, so returning without dirty leaves the
+         * previous frame exact instead of rebuilding an identical command
+         * stream (the F5 case: 58 commands, zero damage). */
+        int hud_key=key==XF86XK_HomePage||key==XK_Menu||key==XK_Escape||left||right||up||down||ok||custom;
+        if(!hud_key)return;
         if(key==XF86XK_HomePage&&!lut_leave_dialog&&(!child||
            (lut_carousel==NX_HUD_THEME_SLIM&&(busy_kind==6||busy_kind==7)))){
             if(lut_carousel==NX_HUD_THEME_SLIM&&lut_hud_drawer)lut_hud_toggle_peek();

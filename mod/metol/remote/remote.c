@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include "xshm_capture.h"
 #include "mongoose.h"
 #include "nx_model.h"
 #include "status.h"
@@ -37,6 +38,9 @@ extern Bool XTestFakeKeyEvent(Display *, unsigned int, Bool, unsigned long);
 extern Bool XTestFakeButtonEvent(Display *, unsigned int, Bool, unsigned long);
 extern Bool XTestFakeMotionEvent(Display *, int, int, int, unsigned long);
 static Display *display;
+static struct nx_xshm_capture xshm_capture;
+static int xshm_verified;
+static int xshm_verify_attempts;
 static const char *media_root;
 static int media_paused;
 static struct mg_serve_http_opts assets;
@@ -194,58 +198,94 @@ static int inject_x11(const char *query) {
     return 200;
 }
 
-enum { WIDTH=800, HEIGHT=480, BW=80, BH=40, BLOCKS=WIDTH*HEIGHT/BW/BH };
-struct block { uint16_t x,y; uint32_t hash; unsigned char pixels[BW*BH*4]; };
-static struct block blocks[BLOCKS];
-static uint32_t frame_hashes[BLOCKS];
+#include "osd_blocks.h"
+/* Wire geometry is shared with the compositor header so both sides always
+ * describe the same grid. */
+enum { WIDTH=OSD_WIDTH, HEIGHT=OSD_HEIGHT, BW=OSD_BW, BH=OSD_BH, BLOCKS=OSD_BLOCKS };
 static long long frame_time;
 static int frame_ready;
 static int frame_overlay;
 #include "screen.h"
 #include "nv12_jpeg.h"
+/* Compare the first shared read with the core path on the actual server. A
+ * server that advertises MIT-SHM but returns a different image is disabled
+ * for the rest of this worker, so later captures use XGetImage. */
+static int same_image(const XImage *left,const XImage *right,int width,int height) {
+    /* 逐行按 width*4 比较；先要求 32bpp 且行跨足够，否则 16bpp 图会越读。 */
+    if (left->bits_per_pixel!=32 || right->bits_per_pixel!=32) return 0;
+    if (left->bytes_per_line!=right->bytes_per_line) return 0;
+    size_t row=(size_t)width*4;
+    if ((size_t)left->bytes_per_line<row || (size_t)right->bytes_per_line<row) return 0;
+    if (!left->data || !right->data) return 0;
+    for (int y=0;y<height;y++)
+        if (memcmp((const char *)left->data+(size_t)y*left->bytes_per_line,
+                   (const char *)right->data+(size_t)y*right->bytes_per_line,
+                   row)) return 0;
+    return 1;
+}
 /* overlay=0: composite X11 over the stock video plane, alpha forced opaque.
  * overlay=1: return the premultiplied X11 layer alone so a client that already
- * has the video (e.g. /liveview.mjpg) can draw it once. */
-static int capture(int overlay) {
+ * has the video (e.g. /liveview.mjpg) can draw it once.
+ *
+ * The worker writes the completed frame straight into its shared mapping; the
+ * parent only reads it after the result datagram, so there is no per-frame
+ * worker->shared or shared->parent copy. */
+static int capture(int overlay,struct block *frame,uint32_t *hashes) {
     int width=DisplayWidth(display,DefaultScreen(display)), height=DisplayHeight(display,DefaultScreen(display));
     if (!((width==480 && height==800) || (width==800 && height==480))) return 0;
     if (!overlay && !lcd_video_read(width,height)) return 0;
     opaque_windows(width,height);
-    XImage *image=XGetImage(display,DefaultRootWindow(display),0,0,width,height,AllPlanes,ZPixmap);
+    /* XShmGetImage avoids the per-frame core round trip; any unsupported or
+     * failed attach/get falls straight back to the original XGetImage path. */
+    XImage *image=nx_xshm_get_image(display,DefaultRootWindow(display),width,height,&xshm_capture);
+    int shared_image=image!=NULL;
+    if (!image)
+        image=XGetImage(display,DefaultRootWindow(display),0,0,width,height,AllPlanes,ZPixmap);
     if (!image) return 0;
-    if (image->bits_per_pixel!=32 || image->byte_order!=LSBFirst || image->red_mask!=0xff0000 || image->green_mask!=0xff00 || image->blue_mask!=0xff) { XDestroyImage(image);return 0; }
-    for (int i=0; i<BLOCKS; i++) { blocks[i].x=htons((i%(WIDTH/BW))*BW);blocks[i].y=htons((i/(WIDTH/BW))*BH);frame_hashes[i]=0; }
-    for (int y=0; y<HEIGHT; y++) for (int x=0; x<WIDTH; x++) {
-        int sx=width==480?479-y:x,sy=width==480?x:y;
-        unsigned char *pixel=(unsigned char *)image->data+sy*image->bytes_per_line+sx*4;
-        int bi=(y/BH)*(WIDTH/BW)+x/BW,at=((y%BH)*BW+x%BW)*4;
-        unsigned char *video=screen_video+(sy*width+sx)*3;
-        int alpha=screen_opaque[sy*width+sx]?255:pixel[3];
-        /* Evas RGB is premultiplied. Opaque black menus must cover video;
-         * the unused alpha byte of Metol's RGB window is handled above. */
-        unsigned char rgba[4];
-        if (overlay) {
-            /* Premultiplied X11 layer only; the client already has the video. */
-            rgba[0]=pixel[2];rgba[1]=pixel[1];rgba[2]=pixel[0];rgba[3]=(unsigned char)alpha;
+    if (shared_image && !xshm_verified) {
+        XImage *check=XGetImage(display,DefaultRootWindow(display),0,0,width,height,AllPlanes,ZPixmap);
+        if (!check) return 0;
+        if (same_image(image,check,width,height)) {
+            XDestroyImage(check);
+            xshm_verified=1;
         } else {
-            rgba[0]=clamp_rgb(pixel[2]+(video[0]*(255-alpha)+127)/255);
-            rgba[1]=clamp_rgb(pixel[1]+(video[1]*(255-alpha)+127)/255);
-            rgba[2]=clamp_rgb(pixel[0]+(video[2]*(255-alpha)+127)/255);
-            rgba[3]=255;
+            /* A changing screen can differ between the two reads. Use the
+             * core image for this frame and retry; only a persistent mismatch
+             * disables SHM for this worker. */
+            shared_image=0;
+            image=check;
+            if (++xshm_verify_attempts>=3) {
+                nx_xshm_release(&xshm_capture);
+                xshm_capture.failed=1;
+            }
         }
-        for (int k=0;k<4;k++) { blocks[bi].pixels[at+k]=rgba[k];frame_hashes[bi]+=rgba[k]+x+y; }
     }
-    XDestroyImage(image);
-    for (int i=0; i<BLOCKS; i++) blocks[i].hash=htonl(frame_hashes[i]);
-    frame_time=now_ms();frame_ready=1;frame_overlay=overlay;return 1;
+    if (image->bits_per_pixel!=32 || image->byte_order!=LSBFirst || image->red_mask!=0xff0000 || image->green_mask!=0xff00 || image->blue_mask!=0xff) {
+        if (shared_image) {
+            nx_xshm_release(&xshm_capture);
+            xshm_capture.failed=1;
+            shared_image=0;
+            image=XGetImage(display,DefaultRootWindow(display),0,0,width,height,AllPlanes,ZPixmap);
+            if (!image) return 0;
+        }
+        if (image->bits_per_pixel!=32 || image->byte_order!=LSBFirst || image->red_mask!=0xff0000 || image->green_mask!=0xff00 || image->blue_mask!=0xff) {
+            XDestroyImage(image);
+            return 0;
+        }
+    }
+    osd_compose_blocks((const unsigned char *)image->data,image->bytes_per_line,width,height,overlay,
+                       screen_opaque,screen_video,frame,hashes);
+    if (!shared_image) XDestroyImage(image);
+    return 1;
 }
-static void osd_reply(struct mg_connection *c,const uint32_t previous[BLOCKS]) {
-    int count=0;for (int i=0;i<BLOCKS;i++) if (previous[i]!=frame_hashes[i]) count++;
+static void osd_reply(struct mg_connection *c,const uint32_t previous[BLOCKS],
+                      const struct block frame[BLOCKS],const uint32_t hashes[BLOCKS]) {
+    int count=0;for (int i=0;i<BLOCKS;i++) if (previous[i]!=hashes[i]) count++;
     uint16_t header[4]={htons(WIDTH),htons(HEIGHT),htons(BW),htons(BH)};
     uint32_t end=0xffffffffU;
     mg_send_head(c,200,8+count*sizeof(struct block)+4,"Content-Type: text/plain; charset=x-user-defined\r\nCache-Control: no-store");
     mg_send(c,header,sizeof header);
-    for (int i=0;i<BLOCKS;i++) if (previous[i]!=frame_hashes[i]) mg_send(c,&blocks[i],sizeof blocks[i]);
+    for (int i=0;i<BLOCKS;i++) if (previous[i]!=hashes[i]) mg_send(c,&frame[i],sizeof frame[i]);
     mg_send(c,&end,sizeof end);
 }
 #define MJPEG_BOUNDARY "nx300mframe"
@@ -256,8 +296,14 @@ struct mjpeg_stream {
     unsigned width,height;
     int downsample;
     int have_frame;
+    /* frame_sec/nsec is the last frame this stream actually delivered. It is
+     * committed only after the whole chunk is queued, so a failed send leaves
+     * the stream looking at the previous frame and the next tick picks the new
+     * one up again instead of short-circuiting on its own read stamp. */
     unsigned long long frame_sec;
     long frame_nsec;
+    unsigned long long pending_sec;
+    long pending_nsec;
     unsigned long frames;
     int reported;
 };
@@ -265,33 +311,32 @@ struct mjpeg_stream {
  * re-encode the same NV12 frame, so N viewers cost N full soft-JPEG passes on
  * one ARMv7 core. The key is the source timestamp plus the encode parameters:
  * a cached JPEG is only reused when all of them still match, so a new frame
- * or a changed quality can never be served stale bytes. */
+ * or a changed quality can never be served stale bytes.
+ *
+ * The cached bytes are not a private copy: they are the encoder's own output
+ * buffer, which nv12_jpeg.h guarantees to hold the last encoded JPEG until the
+ * next encode or free. `valid` is cleared before every encode, so a failed or
+ * partial encode can never be served from the cache, and clearing it first is
+ * also what makes the aliased pointer safe: whenever `valid` is set, the last
+ * encode succeeded and its bytes are still in place. */
 struct mjpeg_cache_entry {
-    unsigned char *jpeg;
-    size_t size,capacity;
+    size_t size;
     unsigned long long sec;
     long nsec;
     unsigned width,height;
     int downsample;
     int quality;
+    int valid;
 };
 static struct mjpeg_cache_entry mjpeg_cache;
 static struct nv12_jpeg_encoder mjpeg_encoder;
-static unsigned char *mjpeg_send_buf;
-static size_t mjpeg_send_cap;
-static int mjpeg_cache_put(unsigned long long sec,long nsec,unsigned width,unsigned height,
-                           int downsample,int quality,const unsigned char *jpeg,size_t size) {
-    if (size>mjpeg_cache.capacity) {
-        unsigned char *grown=realloc(mjpeg_cache.jpeg,size);
-        if (!grown) return 0;
-        mjpeg_cache.jpeg=grown;mjpeg_cache.capacity=size;
-    }
-    memcpy(mjpeg_cache.jpeg,jpeg,size);
+static void mjpeg_cache_store(unsigned long long sec,long nsec,unsigned width,unsigned height,
+                              int downsample,int quality,size_t size) {
     mjpeg_cache.size=size;
     mjpeg_cache.sec=sec;mjpeg_cache.nsec=nsec;
     mjpeg_cache.width=width;mjpeg_cache.height=height;
     mjpeg_cache.downsample=downsample;mjpeg_cache.quality=quality;
-    return 1;
+    mjpeg_cache.valid=1;
 }
 static int mjpeg_read_all(int fd,void *buffer,size_t bytes) {
     unsigned char *p=buffer;
@@ -325,11 +370,11 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     unsigned long long sec=(unsigned long long)before.st_mtim.tv_sec;
     long nsec=before.st_mtim.tv_nsec;
     if (stream->have_frame&&sec==stream->frame_sec&&nsec==stream->frame_nsec) return 2;
-    if (mjpeg_cache.jpeg&&mjpeg_cache.sec==sec&&mjpeg_cache.nsec==nsec&&
+    if (mjpeg_cache.valid&&mjpeg_cache.sec==sec&&mjpeg_cache.nsec==nsec&&
         mjpeg_cache.width==window->video.width&&mjpeg_cache.height==window->video.height&&
         mjpeg_cache.downsample==stream->downsample&&mjpeg_cache.quality==quality) {
         stream->width=mjpeg_cache.width;stream->height=mjpeg_cache.height;
-        stream->frame_sec=sec;stream->frame_nsec=nsec;
+        stream->pending_sec=sec;stream->pending_nsec=nsec;
         return 3;
     }
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
@@ -361,8 +406,8 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     if (read(fd,&extra,1)!=0) {close(fd);return 0;}
     close(fd);
     stream->width=info.width;stream->height=info.height;
-    stream->frame_sec=(unsigned long long)after.st_mtim.tv_sec;
-    stream->frame_nsec=after.st_mtim.tv_nsec;
+    stream->pending_sec=(unsigned long long)after.st_mtim.tv_sec;
+    stream->pending_nsec=after.st_mtim.tv_nsec;
     return 1;
 }
 static void mjpeg_tick(struct mg_connection *c) {
@@ -380,10 +425,13 @@ static void mjpeg_tick(struct mg_connection *c) {
         }
         return;
     }
-    const unsigned char *jpeg_src=mjpeg_cache.jpeg;
+    const unsigned char *jpeg_src=mjpeg_encoder.output.data;
     size_t jpeg_size=mjpeg_cache.size;
     if (read==1) {
         const unsigned char *encoded=NULL;unsigned long encoded_size=0;
+        /* The cache aliases the encoder buffer, so it stops being valid the
+         * moment a new encode starts touching those bytes. */
+        mjpeg_cache.valid=0;
         if (!nv12_jpeg_encoder_encode(&mjpeg_encoder,stream->frame,stream->width,stream->height,quality,
                                       stream->downsample,&encoded,&encoded_size)) {
             if (!stream->reported) {
@@ -393,24 +441,39 @@ static void mjpeg_tick(struct mg_connection *c) {
             return;
         }
         jpeg_src=encoded;jpeg_size=(size_t)encoded_size;
-        (void)mjpeg_cache_put(stream->frame_sec,stream->frame_nsec,stream->width,stream->height,
-                              stream->downsample,quality,encoded,(size_t)encoded_size);
+        mjpeg_cache_store(stream->pending_sec,stream->pending_nsec,stream->width,stream->height,
+                          stream->downsample,quality,(size_t)encoded_size);
     }
     char header[256];
     int header_size=snprintf(header,sizeof header,
         "--%s\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n",
         MJPEG_BOUNDARY,(unsigned long)jpeg_size);
     if (header_size<=0||header_size>=(int)sizeof header||jpeg_size>(size_t)-1-(size_t)header_size-2) return;
-    size_t total=(size_t)header_size+jpeg_size+2;
-    if (total>mjpeg_send_cap) {
-        unsigned char *grown=realloc(mjpeg_send_buf,total);
-        if (!grown) return;
-        mjpeg_send_buf=grown;mjpeg_send_cap=total;
+    /* One HTTP chunk carrying part header + JPEG + CRLF, wire bytes unchanged.
+     * The framing goes straight into the send mbuf instead of through a staging
+     * copy of the whole frame. Capacity for the entire chunk is reserved first:
+     * mg_send grows send_mbuf on demand and silently drops the bytes when that
+     * realloc fails, which would leave a chunk header announcing a payload the
+     * peer never receives. After the reservation every append below is a plain
+     * memcpy into existing capacity, so a short write cannot happen. */
+    size_t payload=(size_t)header_size+jpeg_size+2;
+    char chunk_size[32];
+    int chunk_header=snprintf(chunk_size,sizeof chunk_size,"%lX\r\n",(unsigned long)payload);
+    if (chunk_header<=0||(size_t)chunk_header>=sizeof chunk_size) return;
+    size_t need=(size_t)chunk_header+payload+2;
+    if (c->send_mbuf.size-c->send_mbuf.len<need) {
+        mbuf_resize(&c->send_mbuf,c->send_mbuf.len+need);
+        if (c->send_mbuf.size-c->send_mbuf.len<need) return;
     }
-    memcpy(mjpeg_send_buf,header,(size_t)header_size);
-    memcpy(mjpeg_send_buf+header_size,jpeg_src,jpeg_size);
-    memcpy(mjpeg_send_buf+header_size+jpeg_size,"\r\n",2);
-    mg_send_http_chunk(c,(const char *)mjpeg_send_buf,total);
+    mg_send(c,chunk_size,chunk_header);
+    mg_send(c,header,header_size);
+    mg_send(c,jpeg_src,(int)jpeg_size);
+    mg_send(c,"\r\n",2);
+    mg_send(c,"\r\n",2);
+    /* The chunk is fully queued: only now may the delivered stamp advance.
+     * Committing it earlier would make the next tick short-circuit on a frame
+     * the peer never received. */
+    stream->frame_sec=stream->pending_sec;stream->frame_nsec=stream->pending_nsec;
     stream->have_frame=1;stream->frames++;stream->reported=0;
 }
 static void mjpeg_release(struct mg_connection *c) {
@@ -428,10 +491,14 @@ static void mjpeg_request(struct mg_connection *c,struct http_message *h) {
         stream->downsample=!strcmp(value,"1")||!strcasecmp(value,"true");
     c->user_data=stream;
     c->flags&=~MG_F_USER_1; /* a streaming response must outlive the request */
+    /* Every header line ends with CRLF except the last one: mg_send_response_line
+     * appends that CRLF itself, and a trailing one here closes the header block
+     * before mg_send_head writes Transfer-Encoding, which put that line and the
+     * chunk framing into the body. */
     mg_send_head(c,200,-1,
         "Content-Type: multipart/x-mixed-replace; boundary=" MJPEG_BOUNDARY "\r\n"
         "Cache-Control: no-store\r\n"
-        "X-Accel-Buffering: no\r\n");
+        "X-Accel-Buffering: no");
     mg_set_timer(c,mg_time());
 }
 #include "x11_worker.h"
@@ -1342,5 +1409,5 @@ int main(int argc,char **argv) {
         nx_discovery_poll(media_paused);
         xw_input_watchdog();
     }
-    usb_storage_shutdown();custom_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_send_buf);mjpeg_send_buf=NULL;free(mjpeg_cache.jpeg);mjpeg_cache.jpeg=NULL;mg_mgr_free(&manager);xw_shutdown();return result;
+    usb_storage_shutdown();custom_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);mg_mgr_free(&manager);xw_shutdown();return result;
 }

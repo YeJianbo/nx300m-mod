@@ -67,11 +67,10 @@ static void xw_child(int fd,pid_t parent) {
         do { received=recv(fd,&command,sizeof command,0); } while (received<0 && errno==EINTR);
         if (received!=sizeof command) _exit(0);
         if (command.kind==XW_CAPTURE) {
-            if (capture(command.overlay)) {
-                memcpy(xw.shared->blocks,blocks,sizeof blocks);
-                memcpy(xw.shared->hashes,frame_hashes,sizeof frame_hashes);
+            /* capture() writes the completed blocks and hashes directly into
+             * the shared mapping. The result datagram below publishes them. */
+            if (capture(command.overlay,xw.shared->blocks,xw.shared->hashes))
                 result.code=200;
-            }
         } else if (command.kind==XW_INPUT) result.code=inject_x11(command.query);
         else if (command.kind==XW_RELEASE) { release_inputs_x11();result.code=200; }
         if (send(fd,&result,sizeof result,MSG_NOSIGNAL)!=sizeof result) _exit(0);
@@ -100,7 +99,8 @@ static int xw_start(void) {
 static void xw_complete(int code,int fn,int shutter) {
     struct xw_job *job=&xw.jobs[0];
     if (job->connection) {
-        if (code==200 && job->command.kind==XW_CAPTURE) osd_reply(job->connection,job->previous);
+        if (code==200 && job->command.kind==XW_CAPTURE)
+            osd_reply(job->connection,job->previous,xw.shared->blocks,xw.shared->hashes);
         else if (code==200) reply(job->connection,200,"{\"ok\":true}");
         else if (code==400) reply(job->connection,400,"{\"error\":\"invalid or unmapped input\"}");
         else reply(job->connection,503,"{\"error\":\"X11 operation unavailable or timed out\",\"code\":\"x11_unavailable\"}");
@@ -132,8 +132,6 @@ static void xw_poll(void) {
         if (size==sizeof result) {
             if (now_ms()>=xw.jobs[0].deadline) { xw_fail();return; }
             if (result.code==200 && xw.jobs[0].command.kind==XW_CAPTURE) {
-                memcpy(blocks,xw.shared->blocks,sizeof blocks);
-                memcpy(frame_hashes,xw.shared->hashes,sizeof frame_hashes);
                 frame_ready=1;frame_time=now_ms();frame_overlay=xw.jobs[0].command.overlay;
             }
             xw_complete(result.code,result.fn,result.shutter);

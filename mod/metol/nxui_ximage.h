@@ -416,6 +416,46 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
         }
     }
 }
+/* One source-over word over a constant destination. Exactly the arithmetic
+ * nx_cpu_rect() applies per pixel, so a bulk row fill and the per-pixel blend
+ * produce the same bytes including the premultiplied alpha byte. */
+static uint32_t nx_cpu_blend_word(uint32_t dst,struct nk_color c,int translucent) {
+    unsigned a=c.a, inv=255u-a, px=dst;
+    unsigned out_a=translucent?a+nx_div255_round((px>>24)*inv):255u;
+    unsigned out_r=nx_div255_round((unsigned)c.r*a+((px>>16)&255u)*inv);
+    unsigned out_g=nx_div255_round((unsigned)c.g*a+((px>>8)&255u)*inv);
+    unsigned out_b=nx_div255_round((unsigned)c.b*a+(px&255u)*inv);
+    if(out_a>255u)out_a=255u;
+    return (out_a<<24)|(out_r<<16)|(out_g<<8)|out_b;
+}
+/* The carousel backdrop is a full-width translucent ramp drawn over a damage
+ * box that was just cleared, so every pixel in the row still holds the same
+ * background word: compute the blend once per row and store it. */
+static void nx_cpu_row_fill(XSurface *s,int y,int first,int last,struct nk_color c,
+    uint32_t background) {
+    if(first>=last)return;
+    uint32_t word=nx_cpu_blend_word(background,c,s->translucent);
+    uint32_t *row=s->pixels+(size_t)y*s->w;
+    for(int i=first;i<last;i++)row[i]=word;
+}
+/* A command whose colour is fully transparent draws nothing, so it must not
+ * disqualify the untouched-damage fast path. */
+static int nx_cpu_invisible(const struct nk_command *cmd) {
+    switch(cmd->type) {
+    case NK_COMMAND_RECT_FILLED:
+        return ((const struct nk_command_rect_filled *)cmd)->color.a==0;
+    case NK_COMMAND_RECT_MULTI_COLOR: {
+        const struct nk_command_rect_multi_color *c=(const void *)cmd;
+        return c->left.a==0&&c->right.a==0&&c->top.a==0&&c->bottom.a==0;
+    }
+    case NK_COMMAND_RECT: return ((const struct nk_command_rect *)cmd)->color.a==0;
+    case NK_COMMAND_LINE: return ((const struct nk_command_line *)cmd)->color.a==0;
+    case NK_COMMAND_TRIANGLE_FILLED: return ((const struct nk_command_triangle_filled *)cmd)->color.a==0;
+    case NK_COMMAND_CIRCLE_FILLED: return ((const struct nk_command_circle_filled *)cmd)->color.a==0;
+    case NK_COMMAND_TEXT: return ((const struct nk_command_text *)cmd)->foreground.a==0;
+    default: return 0;
+    }
+}
 static void nx_cpu_rounded_stroke(XSurface *s,const struct nk_command_rect *c) {
     int n=c->line_thickness;
     int radius=NK_MIN(c->rounding,NK_MIN(c->w/2,c->h/2));
@@ -884,8 +924,13 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
     s->raster_pixels+=s->last_raster_pixels;
     for(int k=0;k<s->damage_count;k++) {
         struct nx_cpu_box dmg=s->damage_rects[k];
+        /* The box was just filled with the background word and no command has
+         * touched it yet, so the first full-width translucent fill in it can
+         * compute the blend once per row instead of per pixel. */
+        int fresh=1;
         s->left=dmg.left;s->top=dmg.top;s->right=dmg.right;s->bottom=dmg.bottom;
-        nk_foreach(cmd,&xlib.ctx) switch(cmd->type) {
+        nk_foreach(cmd,&xlib.ctx) {
+        switch(cmd->type) {
         case NK_COMMAND_NOP: break;
         case NK_COMMAND_SCISSOR: {
             const struct nk_command_scissor *c=(const void *)cmd;
@@ -902,7 +947,14 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
             /* The carousel uses a vertical alpha ramp over a single tint. */
             int span=NK_MAX(1,c->h-1),delta=(int)c->bottom.a-c->left.a;
             struct nk_color tint=c->left;
-            for(int j=NK_MAX(s->top,c->y);j<NK_MIN(s->bottom,c->y+c->h);j++){
+            int top=NK_MAX(s->top,c->y),bottom=NK_MIN(s->bottom,c->y+c->h);
+            int first=NK_MAX(s->left,c->x),last=NK_MIN(s->right,c->x+c->w);
+            if(fresh&&first<last) {
+                for(int j=top;j<bottom;j++){
+                    tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
+                    nx_cpu_row_fill(s,j,first,last,tint,background);
+                }
+            } else for(int j=top;j<bottom;j++){
                 tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
                 nx_cpu_rect(s,c->x,j,c->w,1,0,tint);
             }
@@ -947,6 +999,8 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         } break;
         default:
             fprintf(stderr,"PANEL_PRESENT unsupported_command=%d\n",cmd->type);s->present_failed=1;break;
+        }
+        if(cmd->type!=NK_COMMAND_NOP&&cmd->type!=NK_COMMAND_SCISSOR&&!nx_cpu_invisible(cmd))fresh=0;
         }
     }
     nk_clear(&xlib.ctx);

@@ -2829,7 +2829,12 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            if ((event.type == KeyPress && !mfw_services) ||
+            /* The carousel HUD owns its key map (lut_key), so a key outside
+             * that map cannot change a single pixel: it must not schedule a
+             * rebuild. lut_key() raises dirty only for keys it consumes. Every
+             * other mode keeps the unconditional press repaint. */
+            if ((event.type == KeyPress && !mfw_services &&
+                 !(lut_mode && lut_hud && lut_carousel)) ||
                 ((event.type == ButtonPress || event.type == ButtonRelease) &&
                  (!mfw_services || event.xbutton.button == 1))) dirty = 1;
             if (event.type == ClientMessage && (Atom)event.xclient.data.l[0] == wm_delete) close_choice();

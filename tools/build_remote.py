@@ -118,7 +118,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
  mod/metol/remote/remote.c mod/metol/remote/compat.c "$src/nx_model.c" "$src/status.c" "$src/util.c" "$src/command.c" "$mg/mongoose.c" \
  work/reference/metol/test_server/nxui/nxui_model.c \
  work/reference/metol/test_server/filmlab/src/crt0_arm.S \
- "$rf/usr/lib/libX11.so.6" "$rf/usr/lib/libXtst.so.6" "$rf/usr/lib/libjpeg.so.8" \
+ "$rf/usr/lib/libX11.so.6" "$rf/usr/lib/libXext.so.6" "$rf/usr/lib/libXtst.so.6" "$rf/usr/lib/libjpeg.so.8" \
  "$rf/lib/libpthread.so.0" "$rf/lib/librt.so.1" "$rf/lib/libc-2.13.so" -lgcc \
  -o outputs/metol/remote/nx-remote-controller.arm
 "$tc/bin/arm-linux-gnueabi-readelf" -V outputs/metol/remote/nx-remote-controller.arm > outputs/metol/remote/versions.txt

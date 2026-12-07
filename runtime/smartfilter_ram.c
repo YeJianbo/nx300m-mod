@@ -18,6 +18,12 @@ static int syscall6(unsigned number,unsigned a,unsigned b,unsigned c,unsigned d,
 #ifdef NX_SFR_TEST_SYSCALL
     return nx_sfr_test_syscall(number,a,b,c,d,e,f);
 #else
+    /* The numbers passed in are ARM EABI (tid=224, futex=240). Building this
+     * translation unit for another target would silently issue unrelated
+     * syscalls, so refuse at compile time. */
+    #if !defined(__arm__) && !defined(__thumb__)
+    #error "smartfilter_ram.c injects ARM EABI syscall numbers; build it for ARM only"
+    #endif
     register unsigned r0 __asm__("r0")=a, r1 __asm__("r1")=b, r2 __asm__("r2")=c;
     register unsigned r3 __asm__("r3")=d, r4 __asm__("r4")=e, r5 __asm__("r5")=f;
     register unsigned r7 __asm__("r7")=number;
@@ -30,19 +36,35 @@ static unsigned tid(void *unused) { (void)unused; return (unsigned)syscall6(224,
 static unsigned session_ms(void);
 static void sync_sensor_fps(unsigned s2_active);
 #endif
+/* A callback can only own a trace record while the window is armed: freeze and
+ * disable close admission first, and a record bound before it is committed by
+ * the same callback before any other thread can run. Skip the thread-id lookup
+ * (an svc) and the scope scan when no record can exist. */
+static int trace_active(void) {
+    struct nx_sft_timing *t=&nx_sfr_runtime.timing;
+    return nx_sfr_config.timing_enabled&&get(&t->enabled)&&get(&t->armed)&&!get(&t->frozen);
+}
+/* The caller already paid for the thread id; reuse it for the record lookup. */
+static struct nx_sft_record *trace_current_at(unsigned owner_tid) {
+    return nx_sft_current(&nx_sfr_runtime.timing,owner_tid);
+}
 struct nx_sft_record *nx_sfr_trace_current(void) {
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
-    if(!nx_sfr_config.timing_enabled||!get(&s->timing.next_frame)) return (void *)0;
-    return nx_sft_current(&s->timing,tid((void *)0));
+    if(!trace_active()||!get(&s->timing.next_frame)) return (void *)0;
+    return trace_current_at(tid((void *)0));
 }
 static struct nx_sft_record *trace_callback(void) { return nx_sfr_trace_current(); }
-static struct nx_sft_record *reserve_trace(unsigned kind,unsigned self) {
+static struct nx_sft_record *reserve_trace_at(unsigned kind,unsigned self,unsigned owner_tid) {
     struct nx_sfr_config *c=&nx_sfr_config;
     struct nx_sft_timing *t=&nx_sfr_runtime.timing;
-    if(!c->timing_enabled||!get(&t->enabled)||!get(&t->armed)||get(&t->frozen)) return (void *)0;
-    struct nx_sft_record *r=nx_sft_reserve(t,kind,tid((void *)0),c->generation,c->strength,self);
+    if(!trace_active()) return (void *)0;
+    struct nx_sft_record *r=nx_sft_reserve(t,kind,owner_tid,c->generation,c->strength,self);
     if(r) r->captures_begin=get(&nx_sfr_runtime.captures);
     return r;
+}
+static struct nx_sft_record *reserve_trace(unsigned kind,unsigned self) {
+    if(!trace_active()) return (void *)0;
+    return reserve_trace_at(kind,self,tid((void *)0));
 }
 static int probe_owns(struct nx_sft_record *r) {
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
@@ -99,6 +121,7 @@ static int probe_begin(struct nx_sft_record *r) {
     return 0;
 }
 static void commit_trace(struct nx_sft_record *r,int rc) {
+    if(!r) return;                       /* nested effect commits pass NULL */
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
     nx_sft_commit(&s->timing,r,rc,get(&s->s2_fault)|get(&s->bridge.fault),get(&s->captures));
     /* Nested effect commits pass NULL. Only the bound outer FRAME may publish
@@ -131,9 +154,13 @@ static unsigned bypass_path(struct nx_sft_record *r) {
     if(!nx_sfr_config.strength) return NX_SFT_PATH_STRENGTH_ZERO;
     return NX_SFT_PATH_BUSY;
 }
+/* Repeat observations are the normal case, so only a changed value touches the
+ * two state words. Plain loads keep the same final counts and masks. */
 static void observe(volatile unsigned *calls,volatile unsigned *last,volatile unsigned *mask,unsigned value) {
-    __sync_fetch_and_add(calls,1); put(last,value);
-    __sync_fetch_and_or(mask,1U<<(value<31?value:31));
+    unsigned bit=1U<<(value<31?value:31);
+    __sync_fetch_and_add(calls,1);
+    if(get(last)!=value) put(last,value);
+    if(!(get(mask)&bit)) __sync_fetch_and_or(mask,bit);
 }
 static void enter(void) { __sync_fetch_and_add(&nx_sfr_runtime.inflight,1); }
 static void leave(void) { __sync_fetch_and_sub(&nx_sfr_runtime.inflight,1); }
@@ -316,9 +343,11 @@ static int ensure_body(struct nx_sft_record *r) {
     }
     return 0;
 }
-static int ensure(void) {
-    struct nx_sft_record *r=nx_sfr_trace_current();
-    struct nx_sft_record *owned=r?(void *)0:reserve_trace(NX_SFT_INITIALIZATION,0);
+/* The preview path already owns caller_tid and its trace record, so it never
+ * repeats the gettid svc or the scope scan. The stock Create path has neither
+ * and resolves them here. */
+static int ensure_at(struct nx_sft_record *r,unsigned caller_tid) {
+    struct nx_sft_record *owned=r?(void *)0:reserve_trace_at(NX_SFT_INITIALIZATION,0,caller_tid);
     if(!r) r=owned;
     struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_ENSURE);
     int rc=ensure_body(r);
@@ -326,21 +355,36 @@ static int ensure(void) {
     commit_trace(owned,rc);
     return rc;
 }
+static int ensure(void) {
+    /* One thread id serves both the bound-record lookup and the reserve that
+     * follows when this thread has no record yet. A zero id is only reachable
+     * when diagnostics are off, where reserve_trace_at refuses without a lookup. */
+    unsigned caller_tid=0;
+    struct nx_sft_record *r=(void *)0;
+    if(trace_active()) {
+        caller_tid=tid((void *)0);
+        if(get(&nx_sfr_runtime.timing.next_frame)) r=trace_current_at(caller_tid);
+    }
+    return ensure_at(r,caller_tid);
+}
 void nx_sfr_preview(void *self,void *image,void *data,unsigned mode) {
     enter();
-    struct nx_sft_record *r=reserve_trace(NX_SFT_FRAME,(unsigned)self);
+    /* One thread id serves the trace record, the S2 origin lookup and ensure;
+     * S1 without diagnostics never needs it. */
+    unsigned caller_tid=(nx_sfr_config.profile==NX_SFR_S2||trace_active())?tid((void *)0):0U;
+    struct nx_sft_record *r=reserve_trace_at(NX_SFT_FRAME,(unsigned)self,caller_tid);
     struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_PREVIEW);
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
     observe(&s->preview_calls,&s->preview_last,&s->preview_mask,mode);
     void (*original)(void *,void *,void *,unsigned)=(void *)nx_sfr_config.original[NX_SFR_PREVIEW];
-    struct nx_sfr_origin *o=nx_sfr_config.profile==NX_SFR_S2?origin(tid((void *)0),0):(void *)0;
+    struct nx_sfr_origin *o=nx_sfr_config.profile==NX_SFR_S2?origin(caller_tid,0):(void *)0;
     int synthetic=o&&get(&o->pending);
     if(o) put(&o->pending,0);
     if(synthetic) __sync_fetch_and_add(&o->active,1);
     int host=nx_sfr_config.enabled&&mode==NX_SFR_LIVEVIEW_MODE&&
         (nx_sfr_config.profile==NX_SFR_S1||(synthetic&&!get(&s->s2_fault)));
     if(synthetic) __sync_fetch_and_add(&s->s2_frames,1);
-    int rc=host?ensure():-1;
+    int rc=host?ensure_at(r,caller_tid):-1;
     if(host) put(&s->ensure_last,(unsigned)rc);
     /* When not admitted, the original smartFilter still builds ADE_Image and
      * completes the original callback. Its effect hook recognises managed work
@@ -356,8 +400,15 @@ void nx_sfr_preview(void *self,void *image,void *data,unsigned mode) {
 }
 int nx_sfr_effect(unsigned mode,void *image) {
     enter();
-    struct nx_sft_record *r=nx_sfr_trace_current();
-    struct nx_sft_record *record_owner=r?(void *)0:reserve_trace(NX_SFT_FRAME,0);
+    /* Resolve the thread id once: the enclosing preview record lookup and the
+     * fallback reserve when the frame storage is full share this callback. */
+    unsigned owner_tid=0;
+    struct nx_sft_record *r=(void *)0;
+    if(trace_active()) {
+        owner_tid=tid((void *)0);
+        if(get(&nx_sfr_runtime.timing.next_frame)) r=trace_current_at(owner_tid);
+    }
+    struct nx_sft_record *record_owner=r?(void *)0:reserve_trace_at(NX_SFT_FRAME,0,owner_tid);
     if(!r) r=record_owner;
     struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_EFFECT);
     observe(&nx_sfr_runtime.effect_calls,&nx_sfr_runtime.effect_last,&nx_sfr_runtime.effect_mask,mode);
@@ -464,18 +515,12 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
         unsigned state=get(liveview+0x34/4);
         __sync_fetch_and_add(&s->create_calls,1);
         put(&s->create_native_state,state);
-        if(state==1||state==2) {
+        if((state==1||state==2)&&(get(&s->initialized)!=2||
+           (c->session_mode&&get(&s->session_initialized)!=2)||get(&s->bridge.fault))) {
             __sync_fetch_and_add(&s->create_deferred,1);
             int want_fps=c->enabled&&c->strength&&c->insert_enabled&&!get(&s->s2_fault)&&
                 !get(&s->bridge.fault)&&!get(&s->control_pause);
             sync_sensor_fps((unsigned)want_fps);
-            /* A stopped Create owned by a still capture is transient: the same
-             * retained topology resumes on the following running Create.
-             * Clearing s2_path here made every capture look like a topology
-             * mismatch, so the frame callback queued another 0x39 rebuild
-             * (51 refreshes for 36 captures) right as the user took the next
-             * shot. Keep the path while a capture/lease/hold window is open;
-             * a stock-side stop outside that window still forces the rebuild. */
             if(!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->capture_hold_ms))
                 put(&s->s2_path,0);
             goto stock;
@@ -588,21 +633,42 @@ static int fps_pending(unsigned wanted) {
     unsigned target=saved&&saved<limit?saved:limit;
     return target!=cur;
 }
-/* Defer post-capture LUT rebuild until still RAW/YCC/JPEG encoding counters
- * finish and a brief write-start window elapses, preventing 0x39 teardown from
- * competing with shutter-to-card-LED encoding. */
-static int capture_settling(const struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
-    unsigned hold=get(&s->capture_hold_ms);
+/* Still RAW/YCC/JPEG counters. Each pair is begin/end; unequal means the
+ * corresponding stage has not retired its current photograph yet. Only the
+ * factory counters are read, never written: they are the same busy state the
+ * frame callback already gates on, so the controller dispatch and the frame
+ * path can share one intent. */
+static int capture_encode_busy(const struct nx_sfr_config *c) {
     const volatile unsigned *cc=(void *)0;
     if(c->capture_counter_ptr) cc=(const volatile unsigned *)*c->capture_counter_ptr;
-    int enc_busy=cc&&(get(&cc[1])!=get(&cc[3])||get(&cc[7])!=get(&cc[8])||get(&cc[10])!=get(&cc[11]));
+    return cc&&(get(&cc[1])!=get(&cc[3])||get(&cc[7])!=get(&cc[8])||get(&cc[10])!=get(&cc[11]));
+}
+/* Defer post-capture LUT rebuild until still RAW/YCC/JPEG encoding counters
+ * finish and a brief write-start window elapses, preventing 0x39 teardown from
+ * competing with shutter-to-card-LED encoding. The 2.5 s window bounds the
+ * quiet part only: encoding that is still busy after it keeps the guard,
+ * because a topology rebuild in that state is the hazard this function exists
+ * to avoid. */
+static int capture_settling(const struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
+    unsigned hold=get(&s->capture_hold_ms);
+    int enc_busy=capture_encode_busy(c);
     if(!hold&&!enc_busy) return 0;
+    /* While the encoder is busy the answer is "defer" regardless of elapsed
+     * time, so only an unstamped hold needs a clock read here. */
+    if(enc_busy) {
+        if(!hold) {
+            unsigned t=session_ms();
+            put(&s->capture_hold_ms,t?t:1U);
+        }
+        __sync_fetch_and_add(&s->refresh_deferred,1);
+        return 1;
+    }
     unsigned now=session_ms();
     if(!now) now=1U;
     if(!hold) { put(&s->capture_hold_ms,now); hold=now; }
     unsigned elapsed=now-hold;
-    if(elapsed>=4000U) { put(&s->capture_hold_ms,0); return 0; }
-    if(enc_busy||elapsed<600U) {
+    if(elapsed>=2500U) { put(&s->capture_hold_ms,0); return 0; }
+    if(elapsed<120U) {
         __sync_fetch_and_add(&s->refresh_deferred,1);
         return 1;
     }
@@ -616,15 +682,12 @@ static int capture_settling(const struct nx_sfr_config *c,struct nx_sfr_runtime 
  * request and never a torn one. A rejected request is dropped, never
  * half-applied; the loader observes the stalled generation and reports
  * honestly instead of claiming the new look is displayed. */
-static unsigned mail_hash(const struct nx_sfr_mailbox *m) {
-    /* FNV-1a over the contiguous payload: generation..table end. The struct
-     * layout has no padding in this range and the loader zeroes it first. */
-    const unsigned char *p=(const unsigned char *)&m->generation;
-    const unsigned char *end=(const unsigned char *)(m->table+NX_SF_TABLE_WORDS);
-    unsigned h=2166136261U;
-    while(p<end) { h^=*p++; h*=16777619U; }
-    return h;
-}
+/* FNV-1a over the contiguous payload: generation..table end. The struct
+ * layout has no padding in this range and the loader zeroes it first. The
+ * snapshot folds the same bytes while copying, so the frame thread reads the
+ * 4.4 KB request once instead of copying it and walking it again. */
+#define NX_SFR_FNV_OFFSET 2166136261U
+#define NX_SFR_FNV_PRIME 16777619U
 /* Snapshot length: everything after seq through the table end. The producer
  * publishes exactly this range in one poke_free before the single-word seq
  * store, so a stable snapshot of it is the producer's complete request. */
@@ -650,7 +713,7 @@ static int mail_table_valid(const unsigned short *table) {
 static struct nx_sfr_mailbox mail_snap;
 static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     struct nx_sfr_mailbox *m=&s->mail;
-    unsigned generation=0;
+    unsigned generation=0,hash=0;
     int stable=0;
     for(unsigned attempt=0;attempt<NX_SFR_MAIL_SNAPSHOT_TRIES&&!stable;attempt++) {
         generation=get(&m->seq);
@@ -659,7 +722,13 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
             const volatile unsigned char *src=(const volatile unsigned char *)m+NX_SFR_MAIL_BODY_OFFSET;
             unsigned char *dst=(unsigned char *)&mail_snap+NX_SFR_MAIL_BODY_OFFSET;
             unsigned n=mail_body_bytes();
-            while(n--) *dst++=*src++;
+            /* The producer hashes generation..table end, not the checksum
+             * field itself, so copy that field unhashed first. */
+            unsigned lead=(unsigned)sizeof(unsigned);
+            while(lead--) *dst++=*src++;
+            hash=NX_SFR_FNV_OFFSET;
+            n-=sizeof(unsigned);
+            while(n--) { unsigned char b=*src++; *dst++=b; hash^=b; hash*=NX_SFR_FNV_PRIME; }
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if(get(&m->seq)!=generation) continue;        /* seq cleared or updated under us */
@@ -667,7 +736,7 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
         stable=1;
     }
     if(!stable) return;                              /* retry next boundary */
-    int ok=generation&&generation!=c->generation&&mail_snap.checksum==mail_hash(&mail_snap)&&
+    int ok=generation&&generation!=c->generation&&mail_snap.checksum==hash&&
         mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&mail_snap.strength<=100&&
         (mail_snap.fps_limit==0||mail_snap.fps_limit==30||mail_snap.fps_limit==45||mail_snap.fps_limit==60);
     if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); nx_sfr_mail_clear_if_same(&m->seq,generation); return; }
@@ -709,15 +778,20 @@ void nx_sfr_frame_callback(void *self,int which,void *image,void *data,unsigned 
      * boundary needs the preview path idle (no capture, no pending topology
      * operation, healthy session) — exactly where the refresh queue below is
      * allowed to act. */
-    if(which==1&&c->profile==NX_SFR_S2&&!c->probe_once&&get(&s->initialized)==2&&
-       !get(&s->control_pause)&&!get(&s->captures)&&!get(&s->b2y_leases)&&
-       !get(&s->refresh_pending)&&!get(&s->refresh_queued)) {
-        unsigned st=s->session.state,seq=get(&s->mail.seq);
-        if(seq&&seq!=c->generation&&
-           (st==NX_IPS_IDLE||st==NX_IPS_READY)&&s->session.held<2) mail_consume(c,s);
+    if(which!=1||c->profile!=NX_SFR_S2||c->probe_once) { leave(); return; }
+    /* One snapshot of the admission state serves both gates. A capture or
+     * control transition racing this read is re-checked by the controller
+     * before it dispatches, and a stale busy value waits one frame. */
+    unsigned idle=!get(&s->control_pause)&&!get(&s->captures)&&!get(&s->b2y_leases);
+    unsigned pending=get(&s->refresh_pending);
+    if(idle&&!pending&&!get(&s->refresh_queued)&&get(&s->initialized)==2) {
+        unsigned seq=get(&s->mail.seq);
+        if(seq&&seq!=c->generation) {
+            unsigned st=s->session.state;
+            if((st==NX_IPS_IDLE||st==NX_IPS_READY)&&s->session.held<2) mail_consume(c,s);
+        }
     }
-    if(which==1&&c->profile==NX_SFR_S2&&!c->probe_once&&!get(&s->control_pause)&&
-       !get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->refresh_pending)) {
+    if(idle&&!pending) {
         unsigned wanted=refresh_goal(),key=(c->generation<<1)|wanted;
         /* A cap change arrives as a config poke (generation++), so the rate
          * difference is the only signal; the safe switch point is the same
@@ -779,8 +853,20 @@ int nx_sfr_message_handle(void *self) {
         if(!get(&s->refresh_pending)&&!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->control_pause)&&
            c->profile==NX_SFR_S2&&!c->probe_once&&real_mode()==15&&refresh_running()) {
             unsigned wanted=refresh_goal();
-            put(&s->refresh_attempt,(c->generation<<1)|wanted);
-            if(wanted!=get(&s->s2_path)||fps_pending(wanted)) {
+            /* The frame callback saw an idle encoder, but the controller can
+             * consume this request later. Re-read the same factory counters
+             * here: a rebuild authorized while encoding is busy is exactly
+             * what the settling window forbids. Only the enable direction is
+             * gated; closing the preview keeps the stock direct path. A
+             * rejected request releases the queue slot, leaves the expected
+             * goal (s2_path/fps) in place and does not record refresh_attempt,
+             * so the next frame retries. */
+            if(wanted&&capture_encode_busy(c)) {
+                __sync_fetch_and_add(&s->refresh_deferred,1);
+                s->refresh_error=-12;
+            }
+            else if(wanted!=get(&s->s2_path)||fps_pending(wanted)) {
+                put(&s->refresh_attempt,(c->generation<<1)|wanted);
                 void *liveview=c->liveview_instance();
                 /* Native Start does not refresh its cached SmartFilter mode.
                  * After a native-first Create that cache can already equal
@@ -794,6 +880,7 @@ int nx_sfr_message_handle(void *self) {
                     c->liveview_change_state(liveview,14);
                 } else s->refresh_error=-11;
             }
+            else put(&s->refresh_attempt,(c->generation<<1)|wanted);
         }
         put(&s->refresh_queued,0);
     }
