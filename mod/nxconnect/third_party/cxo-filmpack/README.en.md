@@ -11,7 +11,7 @@ An Android photo editor for RAW development, film color, grain and finishing.
 
 [](LICENSE)
 
-**[Download 1.0.1](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.0.1)** · [简体中文](README.md) · [Release notes](docs/releases/1.0.1.md) · [Report an issue](https://github.com/Macchen666816/CXO-FilmPack/issues)
+**[Download 1.0.1](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.0.1)** · [简体中文](README.md) · [Report an issue](https://github.com/Macchen666816/CXO-FilmPack/issues)
 
 </div>
 
@@ -102,7 +102,7 @@ Before the first build, download `native-grain8-v1.cxograinpack` from the Releas
 | `glass-catalog` | Glass interface components |
 | `docs` | Technical records and demo images |
 
-The stable APK is written to `app/build/outputs/apk/stable/app-stable.apk`. See the [release guide](release/README.md) for signing configuration. Keys and passwords are not included. `stable` is the only release line; `preview` and `publicBeta` are archived.
+The stable APK is written to `app/build/outputs/apk/stable/app-stable.apk`. Keys and passwords are not included. `stable` is the only release line; `preview` and `publicBeta` are archived.
 
 Some numerical checks depend on native reference evidence held on the development machine. Running the complete `:core:check` suite after cloning requires those research datasets; building the app does not require running that suite.
 

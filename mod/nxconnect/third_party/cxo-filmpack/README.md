@@ -11,7 +11,7 @@ Android 胶片照片编辑器 · RAW 显影 · 颗粒 · 后处理
 
 [](LICENSE)
 
-**[下载 1.0.1](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.0.1)** · [English](README.en.md) · [更新记录](docs/releases/1.0.1.md) · [反馈问题](https://github.com/Macchen666816/CXO-FilmPack/issues)
+**[下载 1.0.1](https://github.com/Macchen666816/CXO-FilmPack/releases/tag/v1.0.1)** · [English](README.en.md) · [反馈问题](https://github.com/Macchen666816/CXO-FilmPack/issues)
 
 </div>
 
@@ -102,7 +102,7 @@ K40 和 ARM64 模拟器已完成导入、胶片、颗粒、后处理、JPEG / TI
 | `glass-catalog` | 玻璃界面组件 |
 | `docs` | 技术记录与演示图片 |
 
-正式版输出位于 `app/build/outputs/apk/stable/app-stable.apk`。签名配置见 [发布说明](release/README.md)；密钥与密码不随仓库提供。`stable` 是唯一正式发布线，`preview` / `publicBeta` 已归档。
+正式版输出位于 `app/build/outputs/apk/stable/app-stable.apk`；密钥与密码不随仓库提供。`stable` 是唯一正式发布线，`preview` / `publicBeta` 已归档。
 
 部分数值验证依赖开发机上的原版对照证据，克隆仓库后执行完整 `:core:check` 需要对应研究数据；应用构建不要求运行这些验证。
 

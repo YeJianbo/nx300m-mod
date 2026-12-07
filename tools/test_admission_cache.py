@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -202,14 +203,35 @@ def wsl_sh(script: str, check: bool = True):
 
 class AdmissionCacheTests(unittest.TestCase):
     @classmethod
+    def make_temp_dir(cls, template: str) -> str:
+        result = wsl_sh(f'mktemp -d -- {template}')
+        directory = result.stdout.decode('utf-8').strip()
+        cls.addClassCleanup(wsl_sh, f'rm -rf -- {shlex.quote(directory)}', check=False)
+        return directory
+
+    @classmethod
     def setUpClass(cls):
-        res = wsl_sh('mktemp -d /tmp/nx-admission-cache-test-XXXXXX')
-        cls.tmp = res.stdout.decode('utf-8').strip()
+        tmpdir = os.environ.get('TMPDIR')
+        template = (shlex.quote(host_path(tmpdir).rstrip('/') + '/nx-admission-cache-test-XXXXXX')
+                    if tmpdir else '"${TMPDIR:-/tmp}/nx-admission-cache-test-XXXXXX"')
+        cls.tmp = cls.make_temp_dir(template)
         cls.src = f'{cls.tmp}/harness.c'
-        cls.bin_a = f'{cls.tmp}/loader_a'
-        cls.bin_b = f'{cls.tmp}/loader_b'
+
+        # Preserve the fixture location on noexec mounts; only relocate binaries.
+        probe = shlex.quote(f'{cls.tmp}/can-exec')
+        tested = wsl_sh(f"set -e\nprintf '#!/bin/sh\\nexit 0\\n' > {probe}\nchmod +x {probe}\n{probe}",
+                        check=False)
+        exec_dir = cls.tmp
+        if tested.returncode == 126:
+            template = shlex.quote(host_path(ROOT) + '/.nx-admission-exec-XXXXXX')
+            exec_dir = cls.make_temp_dir(template)
+        else:
+            tested.check_returncode()
+        cls.bin_a = f'{exec_dir}/loader_a'
+        cls.bin_b = f'{exec_dir}/loader_b'
         inc = host_path(ROOT / 'runtime')
         setup = (
+            "set -e\n"
             f"cat <<'EOF' > {shlex.quote(cls.src)}\n{HARNESS_C}\nEOF\n"
             f"gcc -std=gnu99 -O2 -Wall -Wextra -Werror -DNX_ADMISSION_CACHE_BUILD=11111111U "
             f"-I{shlex.quote(inc)} {shlex.quote(cls.src)} -o {shlex.quote(cls.bin_a)}\n"
@@ -217,10 +239,6 @@ class AdmissionCacheTests(unittest.TestCase):
             f"-I{shlex.quote(inc)} {shlex.quote(cls.src)} -o {shlex.quote(cls.bin_b)}\n"
         )
         wsl_sh(setup)
-
-    @classmethod
-    def tearDownClass(cls):
-        wsl_sh(f'rm -rf {shlex.quote(cls.tmp)}', check=False)
 
     def setUp(self):
         self.boot_1 = '11111111-1111-4111-8111-111111111111\n'
