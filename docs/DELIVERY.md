@@ -19,7 +19,7 @@
 
 ### 3. 无线高速取景、相册与 NXConnect
 - **NV12 直出硬件 MJPEG 流**：`nx-remote-controller` 提供 `/liveview.mjpg`，直接把相机 `/var/run/nx300m-lcd-video-0.yuv` NV12 平面送进 `libjpeg.so.8` 硬编码长连接流，网页端将其作为底图层置于透明 X11 OSD `<canvas>` 之下；ARM VM 实测流量仅为旧未压缩 RGBA 方案的 `0.8%–2.0%`，CPU 降为 `23%–55%`。
-- **NXConnect Android（源码 `0.22.0 / 90`）**：已完成 One UI 8.5/9 界面重做、WLAN/NFC 配对发现、Basic Auth 凭据绑定、RAW+JPEG 配对浏览下载、Quick Share 加密发图、镜头 EXIF 回写和手机本地 `.cube` 管理库。
+- **NXConnect Android（源码 `0.22.0 / 90`）**：已完成 One UI 8.5/9 界面重做、WLAN/NFC 配对发现、Basic Auth 凭据绑定、RAW+JPEG 配对浏览下载、镜头 EXIF 回写和手机本地 `.cube` 管理库。
 
 ---
 

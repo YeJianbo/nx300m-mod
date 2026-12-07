@@ -15,15 +15,59 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIRS = ('docs', 'runtime', 'tools', 'mod/metol', 'mod/deployment',
-               'mod/quickshare', 'mod/nxconnect', 'looks/nx300-hard-mono')
+               'mod/nxconnect', 'looks/nx300-hard-mono')
 SKIP_DIRS = {'.git', '.gradle', '.kotlin', '.cxx', '.idea', '.vscode',
              '__pycache__', 'build', 'target', 'node_modules', '_host',
              'upstream-rquickshare', 'images', 'captures'}
 SKIP_NAMES = {'local.properties', 'keystore.properties', 'project.local.json',
               '.DS_Store', 'Thumbs.db', 'desktop.ini'}
-SKIP_TOOLS = {'inspect_codex_sessions.py', 'parse_transcript.py',
-              'filter_prompts.py', 'search_iso_keywords.py',
-              'inspect_lr_favorites.py', 'render_botanical_garden_rain.py'}
+RETIRED_QUICKSHARE_TOOLS = {
+    'quickshare_build.py', 'quickshare_kernel.py', 'quickshare_link.py',
+    'quickshare_phone_test.py', 'quickshare_rustc.py',
+}
+ONEOFF_ANDROID_PATCHERS = {
+    'add_color_studio_entry.py', 'generate_exposure_settings_dialog.py',
+    'update_viewer_activity.py', 'update_zoom_image_view.py',
+}
+ONEOFF_PHOTO_BATCH_TOOLS = {
+    'dump_1116_manifest.py', 'dump_1116_previews.py',
+    'export_1116_previews.py', 'export_1116_review.py',
+    'make_1116_contact.py', 'make_sample_catalog.py',
+    'preview_1116.py', 'render_rainy_botanical_garden.py',
+    'resize_1116_priority.py',
+}
+ONEOFF_LIGHTROOM_TOOLS = {
+    'build_143_lightroom.py', 'build_camera_favorites_left_panel.py',
+    'build_camera_favorites_lightroom.py', 'build_camera_favorites_lr.py',
+    'build_camera_favorites_params.py', 'build_full_lightroom_presets.py',
+    'build_full_lightroom_v2.py', 'build_lightroom_nested_presets.py',
+    'build_lightroom_parametric_presets.py', 'build_lr_template_looks.py',
+    'build_official_cube_to_xmp.py', 'build_supplement_lightroom_profiles.py',
+    'clone_working_lr_presets.py', 'convert_lr_presets_to_normal.py',
+    'fix_lightroom_look_compat.py', 'install_develop_presets.py',
+    'install_supplement_lightroom.py', 'wrap_lut_in_lightroom_look.py',
+}
+ONEOFF_CURATION_REVIEW_TOOLS = {
+    'analyze_lut_overlap.py', 'apply_camera_curation.py',
+    'audit_ricoh_looks.py', 'audit_selected_native_precision.py',
+    'build_curated_camera_palette.py', 'build_film_luts_reference_review.py',
+    'build_lut_selection_review.py', 'build_ricoh_blue_candidate.py',
+    'compare_ricoh_blue_candidate.py', 'deploy_curated_cc_card.py',
+    'import_local_looks.py', 'import_personal_lut_profiles.py',
+    'import_remaining_lumix_luts.py', 'make_all_cxo_selection.py',
+    'package_current_58_luts.py', 'refine_classic_chrome_candidate.py',
+    'render_camera_overlap_candidates.py', 'render_current_overlap_review.py',
+    'render_ektachrome_candidate_comparison.py', 'render_film_luts_reference.py',
+    'render_remaining_shortlist.py', 'review_all_luts.py',
+    'review_unshortlisted_styles.py',
+}
+SKIP_TOOLS = ({
+    'inspect_codex_sessions.py', 'parse_transcript.py',
+    'filter_prompts.py', 'search_iso_keywords.py',
+    'inspect_lr_favorites.py', 'render_botanical_garden_rain.py',
+} | RETIRED_QUICKSHARE_TOOLS | ONEOFF_ANDROID_PATCHERS
+  | ONEOFF_PHOTO_BATCH_TOOLS | ONEOFF_LIGHTROOM_TOOLS
+  | ONEOFF_CURATION_REVIEW_TOOLS)
 PROCESS_DOC_PREFIXES = (
     'ACCEPTANCE_', 'AGENT_HANDOFF_', 'AGENT_WORKLOG_', 'BOOT_CALLER_ANALYSIS_',
     'CARD_DEPLOY_', 'DEPLOY_READY_', 'DEVICE_FEEDBACK_', 'DEVICE_STATUS_',

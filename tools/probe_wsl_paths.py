@@ -6,7 +6,6 @@ import unittest
 from unittest.mock import patch
 
 import wsl_paths
-from quickshare_link import linux_path
 from stock_gallery_runtime import linux_source
 
 
@@ -18,9 +17,9 @@ class PathContracts(unittest.TestCase):
             (r'\\?\D:\camera\source.c', '/mnt/d/camera/source.c'),
             ('/opt/camera/中文.c', '/opt/camera/中文.c'),
             (r'/opt/a\b', r'/opt/a\b'),
-            (r'\\wsl.localhost\Debian\home\user\source.c', './local/developer/source.c'),
-            (r'\\wsl$\Debian\home\user\source.c', './local/developer/source.c'),
-            (r'\\?\UNC\wsl.localhost\Debian\home\user', './local/developer'),
+            (r'\\wsl.localhost\Debian\srv\example\source.c', '/srv/example/source.c'),
+            (r'\\wsl$\Debian\srv\example\source.c', '/srv/example/source.c'),
+            (r'\\?\UNC\wsl.localhost\Debian\srv\example', '/srv/example'),
             (r'\\wsl$\Debian', '/'),
             (Path('/opt/camera/source.c'), '/opt/camera/source.c'),
         ]
@@ -56,10 +55,6 @@ class PathContracts(unittest.TestCase):
                 wsl_paths.wsl_path(value)
 
     def test_argument_and_metadata_adapters(self):
-        for prefix in ('', '-L', '-Wl,--version-script=', '-Wl,-T,'):
-            self.assertEqual(linux_path(prefix + r'D:\source\test.c'), prefix + '/mnt/d/source/test.c')
-        for value in ('-static', '-Lrelative', '-Wl,-T,relative.ld', 'relative.o', '/tmp/object.o'):
-            self.assertEqual(linux_path(value), value)
         self.assertEqual(linux_source(''), Path(''))
         self.assertEqual(linux_source(r'D:\images\test.jpg'), Path('/mnt/d/images/test.jpg'))
 

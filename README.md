@@ -24,7 +24,7 @@
 | **实时取景预览** | 复用原厂 SmartFilter 在普通取景叠加 LUT，帧边界无停窗热切换风格，可单独关预览只给成片上色 | LUT 面板顶部「实时预览」开关 | **可用**（热切换 `stop_windows=0`） |
 | **MOD 主菜单** | 汇总 LUT 滤镜、镜头管理、曝光增强、手机连接（独立热点）、系统设置（Telnet/日志导出） | 取景界面长按 `Custom` | **可用**（未接入功能置灰禁用） |
 | **高速网页取景** | Wi-Fi 打开 `/liveview.mjpg` 硬件 JPEG 视频流叠加透明 OSD，比老 RGBA 传输省流约 98% | 连上相机网络后浏览器访问 `:8781/remote/` | **可用**（真机网页实流待多设备复测） |
-| **拍照设置与镜头** | ISO 步长、扩展 ISO、Auto ISO 上限、最快快门、无镜头释放、无镜头开 Wi-Fi 补丁、Quick Share 加密发图 | 主菜单对应入口 | **部分可用**（换手动镜头偏绿修复仍在完善） |
+| **拍照设置与镜头** | ISO 步长、扩展 ISO、Auto ISO 上限、最快快门、无镜头释放、无镜头开 Wi-Fi 补丁 | 主菜单对应入口 | **部分可用**（换手动镜头偏绿修复仍在完善） |
 
 ### Android 手机端（NXConnect）
 
@@ -76,7 +76,6 @@ flowchart LR
 | `mod/deployment/` | MFW 启动与服务脚本、`ram-stage` 内存搬运与 `smartfilter-probe-launcher` |
 | `runtime/` | ARM 纯 syscall RAM 加载器、拍照/预览 RAM Hook blob、共享准入缓存、硬件探针 |
 | `mod/nxconnect/` | NXConnect Android 客户端工程 |
-| `mod/quickshare/` | 相机端 Quick Share 核心实现（基于 rquickshare） |
 | `tools/` | 打包、安装器源码、`.cube` 转换工具与隔离 QEMU ARM VM 测试套件 |
 | `docs/` | 用户手册、安装说明与架构文档 |
 | `looks/` | 仓库自带原创 Hard Mono 风格（更多风格可通过 Windows 工作台自行导入） |
@@ -110,5 +109,5 @@ conda activate nx300m-mod
 | --- | --- |
 | **我是相机玩家，想直接安装开拍** | [上手使用指南](docs/USER_GUIDE.md) · [安装与无损升级](docs/INSTALL.md) · [Windows 工具与工作台](docs/WINDOWS_INSTALLER_PUBLIC.md) · [实机验机 5 步清单](docs/LUT_ON_CAMERA_TEST.md) |
 | **想玩转 LUT 与色彩调节** | [LUT 面板与微调原理](docs/LUT_PANEL.md) · [机内双风格融合 (B-9³)](docs/LUT_IN_CAMERA_BLEND.md) · [LUT 库管理工具](docs/LOOKS.md) · [D4 格式与校色探针](docs/LUT_CALIBRATION.md) |
-| **手机 App、网页取景与手动镜头** | [NXConnect Android](docs/NXCONNECT.md) · [网页取景与遥控服务](docs/REMOTE.md) · [Quick Share 传图](docs/QUICKSHARE.md) · [手动镜头扩展](docs/MANUAL_LENSES.md) |
+| **手机 App、网页取景与手动镜头** | [NXConnect Android](docs/NXCONNECT.md) · [网页取景与遥控服务](docs/REMOTE.md) · [手动镜头扩展](docs/MANUAL_LENSES.md) |
 | **开发原理、进展与授权协议** | [当前进展与实测边界](docs/DELIVERY.md) · [相机加载器架构](docs/LUT_MOD.md) · [IPCS Session 与热切换](docs/IPCS_SESSION.md) · [MFW 后台服务](docs/MFW_SERVICES.md) · [隔离 ARM VM](docs/ARM_VM.md) · [第三方许可](THIRD_PARTY.md) · [源码范围](SOURCE_SCOPE.md) |

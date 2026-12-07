@@ -173,8 +173,6 @@ def main(public=False, version='v0.1.0-preview.6', backend_profile='auto', reuse
     shutil.copy2(Path(sys.base_prefix) / 'LICENSE_PYTHON.txt', package / 'LICENSES/Python.txt')
     for license_file in (ROOT/'docs/licenses').glob('*.txt'):
         shutil.copy2(license_file,package/'LICENSES'/license_file.name)
-    shutil.copy2(ROOT/'mod/quickshare/LICENSE',package/'LICENSES/QuickShare-GPL-3.0.txt')
-    shutil.copy2(ROOT/'mod/quickshare/NOTICE.md',package/'LICENSES/QuickShare-NOTICE.md')
     with (package/'NOTICE.md').open('a',encoding='utf-8') as note:
         note.write('\nWindows LUT 工作台使用 LGPL-3.0-only 的 PySide6/Qt，并改编 MIT 许可的 hestela/lut-previewer 与 OwenWhw/CUBE-to-XMP；许可见 LICENSES/LUT-Client-NOTICES.txt。\n')
     if public:

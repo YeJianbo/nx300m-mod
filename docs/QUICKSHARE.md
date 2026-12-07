@@ -1,18 +1,9 @@
-# 相机 Quick Share
+# 相机 Quick Share（已停用）
 
-在相机端集成基于 [rquickshare](https://github.com/Martichou/rquickshare) 的快速分享协议，支持从相册入口直接把拍到的 JPEG 或 RAW 加密传给 Android 手机。
+基于 `rquickshare` 的相机端原生 Quick Share 原型（原 `mod/quickshare/`）已停用，并从当前公开源码快照与安装发布包中移除。
 
----
+## 当前兼容状态
 
-## 怎么用
-
-1. 当前版本通过已有 IP 局域网发现对方设备（蓝牙广播与 Wi-Fi Direct 自动建链尚未实现，因此需先让相机与接收端手机连在同一 Wi-Fi 或相机热点下）。
-2. 在相册分享入口挑选要发送的 JPEG/RAW 文件并选择目标手机，核对两端显示的 4 位 PIN 码确认即可传图。
-
----
-
-## 源码位置
-
-- 协议核心与相机端 CLI 位于 `mod/quickshare/`（GPL-3.0，来源声明见 [THIRD_PARTY.md](../THIRD_PARTY.md)）。
-- 相册入口适配代码与构建入口分别位于 `mod/metol/` 和 `tools/build_gallery_share.py`。
-- 目前 ARM 协议客户端在 QEMU 环境对 Android 手机传输测试通过；实体相机相册全链路实传仍待实机验证。
+- **发布包与启动**：`NX300M-MOD-SD`、`NX300M-MOD-Windows` 及当前部署打包流程不再包含 `nx-quickshare-armv7` 二进制或网页端 `quickshare.js` / `quickshare.css`。
+- **服务兼容字段**：`nx-remote-controller` 仍保留 `--quickshare-binary` 启动参数与 `/api/v1/camera/info` 中的 `quickshare_native`（无原生可执行文件时返回 `false`）及 `/api/v1/media/status` 中的 `quickshare_running` 兼容字段，不影响 NXConnect 常规 Wi-Fi 连接、照片下载、远程控制与 LUT 功能。
+- **照片传输替代路径**：请使用 [NXConnect Android](NXCONNECT.md) 或 [网页取景与相册服务](REMOTE.md) 浏览与下载 JPEG / RAW 照片。

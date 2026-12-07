@@ -7,7 +7,6 @@
 | Metol 适配 | [WApaperplane/metol](https://github.com/WApaperplane/metol)，`ddbe8b119e046798e557add13837834f5e8d90ac` | AGPL-3.0；NX300M UI、LUT 后端及服务集成见 `mod/metol/PORT.md` |
 | NXConnect | [Katsiy/NXConnectForNX500](https://github.com/Katsiy/NXConnectForNX500)，`4597f4483ffb544a444160bfb07930c767bc8f69` | AGPL-3.0-or-later；NX300M 连接、相册、遥控、One UI 风格界面与 LUT 管理适配；见 `mod/nxconnect/NOTICE` |
 | CXO FilmPack | [Macchen666816/CXO-FilmPack](https://github.com/Macchen666816/CXO-FilmPack)，v1.0.1（4ae863da） | 非商业许可；NXConnect 集成的范围与声明见 [NXConnect NOTICE](mod/nxconnect/NXConnect/NOTICE.md)。 |
-| Quick Share 核心 | [Martichou/rquickshare](https://github.com/Martichou/rquickshare)，`378d8ae969941bee4bf60ad34ac9cf8bb7005eb7` | GPL-3.0；保留修改后的 `core/`、CLI 和 NOTICE，不包含原始检出副本或桌面应用 |
 | jsmn | [zserge/jsmn](https://github.com/zserge/jsmn)，`25647e692c7906b96ffd2b05ca54c097948e879c` | MIT；许可见 `mod/metol/vendor/jsmn-LICENSE` |
 | SESL 图标 | [tribalfs/sesl-androidx](https://github.com/tribalfs/sesl-androidx) | Apache-2.0；改编范围见 NXConnect NOTICE，许可副本位于其 `licenses/` |
 | Gradle Wrapper | [Gradle](https://github.com/gradle/gradle) | Apache-2.0；保留 wrapper 启动文件，不包含 Gradle 分发包 |
