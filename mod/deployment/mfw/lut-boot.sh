@@ -309,15 +309,29 @@ case $preview in
         if [ "$fixture" != 1 ] && [ ! -e /var/run/nx300m-preview-backend ] && [ -x "$HERE/bin/lut_engine.arm" ]; then
             lv_wait=0
             lv_rc=0
-            while [ "$lv_wait" -lt 240 ]; do
-                lv_rc=0
-                "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
-                if [ "$lv_rc" = 0 ] || [ "$lv_rc" = 2 ] || [ -e /var/run/nx300m-preview-backend ]; then
-                    break
-                fi
-                lv_wait=$((lv_wait+1))
-                sleep 0.5 2>/dev/null || sleep 1
-            done
+            # One bounded process repeats the same read-only judgement every
+            # 500 ms. An engine without this control returns 2 immediately, so
+            # the per-sample loop below keeps the old contract for it.
+            "$HERE/bin/lut_engine.arm" wait-liveview 120000 >/dev/null 2>&1 || lv_rc=$?
+            case $lv_rc in
+                0) : ;;
+                3) lv_wait=240 ;;
+                129|130|143)
+                    # A stop delivered to the wait child is a stop for the
+                    # boot task, not a reason to replay 240 samples.
+                    exit "$lv_rc" ;;
+                *)
+                    lv_rc=0
+                    while [ "$lv_wait" -lt 240 ]; do
+                        lv_rc=0
+                        "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
+                        if [ "$lv_rc" = 0 ] || [ "$lv_rc" = 2 ] || [ -e /var/run/nx300m-preview-backend ]; then
+                            break
+                        fi
+                        lv_wait=$((lv_wait+1))
+                        sleep 0.5 2>/dev/null || sleep 1
+                    done ;;
+            esac
             boot_diag_sample post-lv "$camera" "lv_wait=$lv_wait lv_rc=$lv_rc"
         fi
         if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then

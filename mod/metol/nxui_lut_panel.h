@@ -271,13 +271,14 @@ static void lut_step(int delta) {
 }
 static void lut_set_category(int group) {
     if((child&&(!lut_carousel||(busy_kind!=6&&busy_kind!=7)))||queue.commit_requested||queue.close_requested)return;
-    if(group!=lut_category&&!lut_draft_stash())return;
-    if(group!=lut_category)lut_prefetch_cancel();
+    int changed=group!=lut_category,previous=selected;
+    if(changed&&!lut_draft_stash())return;
     lut_category=group;lut_category_focus=0;lut_toolbar_focus=-1;lut_edit=0;lut_tab_start=-1;lut_nav_dirty=dirty=1;
     /* Changing a group is local navigation, not a confirmed LUT request. */
     if(!lut_in_group(selected))for(int i=group>=2?1:0;i<count;i++)if(lut_in_group(i)) {
         choose(i);break;
     }
+    if(changed&&selected==previous)lut_prefetch_schedule();
     lut_list_cursor=0;for(int i=1;i<selected;i++)if(lut_in_group(i))lut_list_cursor++;
 }
 static void lut_next_category(int delta) {
@@ -925,6 +926,11 @@ static void lut_prefetch_schedule(void) {
     if(!lut_prefetch_ready()||lut_preview_shown!=NX_PREVIEW_ON)return;
     lut_prefetch_cancel();
     lut_prefetch_due=now_ms()+NX_LUT_PREFETCH_IDLE_MS;
+}
+/* Defer outstanding reads while editing without reopening a warm window. */
+static void lut_prefetch_postpone(void) {
+    if(lut_prefetch_due||(lut_prefetch_worker>0&&!lut_prefetch_worker_cancelled))
+        lut_prefetch_schedule();
 }
 static void lut_prefetch_load(const char *key,const char *name) {
     char path[NXUI_PATH];

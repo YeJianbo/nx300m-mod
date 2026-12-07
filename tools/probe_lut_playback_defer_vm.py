@@ -145,11 +145,13 @@ int main(void) {
     int rc_a=nx_lut_stage_with_strength(look_a,100,&ga);
     int rc_b=nx_lut_stage_with_strength(look_b,100,&gb);
     set_cam('L');
+    /* A second waiter may exit at the singleton lock before producing a skip
+     * log. The contract is one completed sync of the latest selection. */
     int d3=rc_a==0&&rc_b==0&&wait_pending("synced",30)&&pending_is("synced",&staged,&synced)&&
-        synced==gb&&chain_syncs()==1&&chain_contains(expected_b)&&
-        journal_count("preview-sync-complete")==completed_before+1&&journal_has("preview-sync-skipped");
+        staged==gb&&synced==gb&&chain_syncs()==1&&chain_contains(expected_b)&&
+        journal_count("preview-sync-complete")==completed_before+1;
     result("D3_rapid_reselect_converges_on_latest",d3,
-        "two deferred applies produced one sync of the newer generation; older worker skipped");
+        "two deferred applies converge on one completed sync of the newer generation");
     need(gb>ga,"d3_generations");
 
     /* D4: the user closes preview while a worker waits: cancelled, no chain. */

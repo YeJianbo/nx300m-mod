@@ -12,12 +12,21 @@ struct lcd_window { struct lcd_video video; uint32_t configured,visible,ring_siz
 struct lcd_state { uint32_t magic,version,sequence,reserved; struct lcd_window windows[4]; };
 static unsigned char screen_video[800*480*3], screen_opaque[800*480];
 static unsigned char clamp_rgb(int value) { return value<0?0:value>255?255:value; }
+/* Called once per MJPEG tick while a client is attached. stdio would fstat
+ * the stream, map a 4 KiB buffer and unmap it for a 384-byte read; the same
+ * bytes cost three syscalls when read directly. */
 static int lcd_state_read(struct lcd_state *state) {
-    FILE *file=fopen("/var/run/nx300m-lcd-state.bin","rb");
-    if (!file) return 0;
-    int ok=fread(state,1,sizeof *state,file)==sizeof *state;
-    fclose(file);
-    return ok && state->magic==0x434c584eU && state->version==1 ? 1 : -1;
+    int fd=open("/var/run/nx300m-lcd-state.bin",O_RDONLY|O_CLOEXEC);
+    if (fd<0) return 0;
+    unsigned char *bytes=(unsigned char *)state;
+    size_t used=0;
+    while (used<sizeof *state) {
+        ssize_t n=read(fd,bytes+used,sizeof *state-used);
+        if (n<=0) break;
+        used+=(size_t)n;
+    }
+    close(fd);
+    return used==sizeof *state && state->magic==0x434c584eU && state->version==1 ? 1 : -1;
 }
 static const char *lcd_video_source(void) {
     struct lcd_state state;

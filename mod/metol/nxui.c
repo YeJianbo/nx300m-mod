@@ -191,6 +191,7 @@ static void lut_hud_request_menu_restore(void);
 static void lut_prefetch_schedule(void);
 static void lut_prefetch_cancel(void);
 static void lut_prefetch_tick(long long now);
+static void lut_prefetch_postpone(void);
 static void lut_prefetch_summary(void);
 static int lut_tab_start=-1;
 static long long lut_reference_pressed_at;
@@ -963,7 +964,6 @@ static void preview_status(void) {
     else if (child && busy_kind == 1 && busy_recipe >= 0)
         snprintf(status, sizeof status, "%s：%s", backend_phase == 2 ? "正在确认预览" : "正在应用", recipes[busy_recipe].label);
     else snprintf(status, sizeof status, "%s：%s", live ? "准备预览" : "演示选择", recipes[selected].label);
-    if(lut_hud&&lut_preview_shown==NX_PREVIEW_ON)lut_prefetch_schedule();
     dirty = 1;
 }
 static int checked(const char *name) {
@@ -1235,7 +1235,10 @@ static void choose(int index) {
          * during preview. */
         if (queue.commit_requested || (child && busy_kind != 6 && busy_kind != 7)) return;
         int next=(index+count)%count;
-        if(next!=selected&&!lut_select_look(next))return;
+        if(next!=selected){
+            if(!lut_select_look(next))return;
+            lut_prefetch_schedule();
+        }
         nx_ui_log("LUT_CHOICE event=select index=%d key=%s running=%d",
                           selected, recipes[selected].key, queue.running);
         /* Browsing is local: drafts move with their own look and nothing is
@@ -1339,6 +1342,7 @@ static void change_lut_strength(int delta) {
     if (next == lut_strength) return;
     lut_strength = next;
     lut_draft=lut_current_dirty();lut_reference_dirty=1;
+    lut_prefetch_postpone();
     preview_status();
 }
 static void read_output(void) {
@@ -3188,8 +3192,9 @@ int main(int argc, char **argv) {
                 { delay = lut_reference_due - tick; delay_reason = "reference_due"; }
             /* The HUD preview debounce is a real timer: a wheel step can end the
              * input burst with no further X event, and nothing else would wake
-             * the loop to run lut_hud_preview_tick(). */
-            if (lut_mode && lut_hud_preview_due > tick && lut_hud_preview_due - tick < delay)
+             * the loop to run lut_hud_preview_tick(). An already expired deadline
+             * is still pending work, so wake now instead of waiting for input. */
+            if (lut_mode && lut_hud_preview_due && lut_hud_preview_due - tick < delay)
                 { delay = lut_hud_preview_due - tick; delay_reason = "hud_preview_due"; }
             /* The 16-slot prefetch cadence is also a real timer: a wheel burst
              * may end with no further X event. */

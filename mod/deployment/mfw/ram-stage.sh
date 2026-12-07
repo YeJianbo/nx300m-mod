@@ -380,7 +380,36 @@ if [ "$same" -eq 0 ] && [ -d "$ROOT" ]; then
     if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
         file_list=$stage/runtime-files.list
     fi
-    if verify_files "$ROOT"; then
+    # A resident file whose size differs from its source cannot pass the byte
+    # verifier, so do not spend that pass on a generation that is about to be
+    # replaced; the new stage still gets the complete verify below. Compare
+    # the resident generation itself: the stored manifest snapshot predates
+    # this invocation's copy and can disagree with the published bytes, so it
+    # cannot stand in for them. Only a size difference skips; equal sizes
+    # (mtime-only or same-size edits) keep the byte pass, and any entry that
+    # cannot be sized from RAM keeps it too, as do added or removed paths.
+    size_diff=0
+    ram_sizes=$STATE/verify.ram-sizes
+    set --
+    while IFS= read -r relative; do
+        set -- "$@" "$ROOT/$relative"
+    done < "$file_list"
+    if [ "$#" -gt 0 ] && stat -c '%s' "$@" > "$ram_sizes" 2>/dev/null; then
+        size_diff=$(awk -F: '
+            FNR==NR {
+                if (FNR==1) next
+                if ($2 !~ /^[0-9]+$/) bad=1
+                count++; source[count]=$2; next
+            }
+            { ram++; if ($0 !~ /^[0-9]+$/) bad=1; else if ($0 != source[ram]) diff=1 }
+            END {
+                if (bad || !count || ram != count) exit 2
+                print diff ? 1 : 0
+            }
+        ' "$manifest_now" "$ram_sizes" 2>/dev/null) || size_diff=0
+        case $size_diff in 0|1) ;; *) size_diff=0 ;; esac
+    fi
+    if [ "$size_diff" -eq 0 ] && verify_files "$ROOT"; then
         if [ "$defer_assets" -eq 0 ] ||
            { [ ! -L "$ROOT/.runtime-core.list" ] && [ ! -L "$ROOT/.runtime-deferred.list" ] &&
              cmp -s "$stage/.runtime-core.list" "$ROOT/.runtime-core.list" &&

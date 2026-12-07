@@ -367,6 +367,64 @@ static int preview_hot_restore(const char *path,unsigned int strength) {
     printf("LUT_PREVIEW_HOT_RESTORE path=%s strength=%u rc=%d\n",path,strength,result);
     return result;
 }
+/* Bounded in-process equivalent of the boot shell's liveview poll loop.
+ * Each sample re-scans the camera PID and re-reads the same application,
+ * thread and native-state fields as liveview-ready; the preview backend
+ * marker keeps its existing meaning (another actor already restored it).
+ * Exit codes match the existing control: 0 ready/backend present, 3 not
+ * ready within the budget (retryable), 2 bad arguments. */
+static volatile sig_atomic_t liveview_wait_signal;
+static void liveview_wait_stop(int signal_number) { liveview_wait_signal=signal_number; }
+static int liveview_wait(unsigned long long budget_ms) {
+    static const int signals[]={SIGTERM,SIGINT,SIGHUP};
+    struct sigaction handler,previous[3];
+    memset(&handler,0,sizeof handler);
+    handler.sa_handler=liveview_wait_stop;
+    sigemptyset(&handler.sa_mask);
+    for(size_t i=0;i<sizeof signals/sizeof signals[0];i++)
+        if(sigaction(signals[i],&handler,&previous[i])) return 2;
+    unsigned long long started=nx_lut_control_ms(),waited=0;
+    int ready=0,backend=0;unsigned samples=0;
+    for(;;) {
+        unsigned long long now=nx_lut_control_ms();
+        /* nx_lut_control_ms() returns 0 when both clocks fail; the sleep
+         * accumulator then keeps the deadline bounded. The sample cap is
+         * independent of both clocks, and the old loop's final 500 ms is
+         * kept without turning the boundary into a 241st check. */
+        unsigned long long elapsed=now>started?now-started:waited;
+        if(samples>=240) {
+            if(elapsed<budget_ms) {
+                unsigned long long left=budget_ms-elapsed;
+                long sleep_ms=(long)(left<500?left:500);
+                struct timespec pause={0,sleep_ms*1000000};
+                while(nanosleep(&pause,&pause)&&errno==EINTR&&!liveview_wait_signal) {}
+                waited+=(unsigned long long)sleep_ms;
+            }
+            break;
+        }
+        ready=nx_lut_liveview_ready(nx_lut_camera_pid_scan());
+        samples++;
+        if(ready) break;
+        if(!access("/var/run/nx300m-preview-backend",F_OK)) {backend=1;break;}
+        if(liveview_wait_signal) break;
+        now=nx_lut_control_ms();
+        elapsed=now>started?now-started:waited;
+        if(elapsed>=budget_ms) break;
+        unsigned long long left=budget_ms-elapsed;
+        long sleep_ms=(long)(left<500?left:500);
+        struct timespec pause={0,sleep_ms*1000000};
+        while(nanosleep(&pause,&pause)&&errno==EINTR&&!liveview_wait_signal) {}
+        waited+=(unsigned long long)sleep_ms;
+    }
+    int stopped=(int)liveview_wait_signal;
+    for(size_t i=0;i<sizeof signals/sizeof signals[0];i++) sigaction(signals[i],&previous[i],NULL);
+    if(stopped) { signal(stopped,SIG_DFL); raise(stopped); }
+    unsigned long long ended=nx_lut_control_ms();
+    unsigned long long elapsed=ended>started?ended-started:waited;
+    printf("{\"liveview_wait\":%s,\"backend\":%s,\"samples\":%u,\"elapsed_ms\":%llu}\n",
+           ready?"true":"false",backend?"true":"false",samples,elapsed);
+    return (ready||backend)?0:3;
+}
 static int action(int argc,char **argv) {
     if (argc<2) return 2;
     if(!strcmp(argv[1],"boot")) {
@@ -412,6 +470,11 @@ static int action(int argc,char **argv) {
         if (argc!=2) return 2;
         int ready=nx_lut_hook_ready();printf("{\"ready\":%s}\n",ready?"true":"false");
         return ready?0:3;
+    }
+    if (!strcmp(argv[1],"wait-liveview")) {
+        unsigned long long budget=0;
+        if (argc!=3 || !nx_lut_u64(argv[2],&budget) || budget>120000) return 2;
+        return liveview_wait(budget);
     }
     if (!strcmp(argv[1],"liveview-ready")) {
         if (argc!=2) return 2;
@@ -607,7 +670,8 @@ int main(int argc,char **argv) {
         if(strcmp(argv[2],"0")&&strcmp(argv[2],"1"))return 2;
         return nx_lut_preview_preference((unsigned)(argv[2][0]-'0'))?0:4;
     }
-    if (argc>=2 && (!strcmp(argv[1],"ready") || !strcmp(argv[1],"liveview-ready"))) return action(argc,argv);
+    if (argc>=2 && (!strcmp(argv[1],"ready") || !strcmp(argv[1],"liveview-ready") ||
+                    !strcmp(argv[1],"wait-liveview"))) return action(argc,argv);
     if (argc>=2 && !strcmp(argv[1],"stage-state")) return stage_state();
     /* The preview wrapper already owns its control lock. Generating a
      * private identity table does not need the shared engine lock. */
