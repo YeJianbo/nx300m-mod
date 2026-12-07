@@ -10,6 +10,24 @@ static size_t feature_wifi_escape(const char *src,char *dst,size_t cap) {
     return j;
 }
 
+/* Overwrite a buffer that held the pairing password. A plain memset on a local
+ * whose lifetime ends right there can be dropped by the optimizer, so the wipe
+ * goes through a volatile pointer and stays in the binary. */
+static void feature_wifi_wipe(void *buf,size_t len) {
+    volatile unsigned char *p=(volatile unsigned char *)buf;
+    while(len--)*p++=0;
+}
+
+/* Show the pairing address without assuming one fixed scheme. The panel builds
+ * "http://<address>:8781", but the same caption must not mangle a value that
+ * already differs (empty, bare host, or another scheme). */
+static const char *feature_wireless_display_address(const char *value) {
+    static const char http[]="http://";
+    if(!value||!*value)return NULL;
+    if(!strncmp(value,http,sizeof http-1))return value+(sizeof http-1);
+    return value;
+}
+
 /* The credential QR is encoded once per credential pair, not once per paint.
  * Only the module bitmap and a short fingerprint are cached; the Wi-Fi payload
  * (which contains the password) is never kept here. The password itself stays
@@ -58,20 +76,23 @@ static const struct nx_qr *feature_wireless_qr_get(const char *ssid,const char *
     if(len<=0||len>=(int)sizeof payload){
         feature_wireless_qr_cache.key=key;
         feature_wireless_qr_cache.failed=1;
-        memset(payload,0,sizeof payload);
+        feature_wifi_wipe(payload,sizeof payload);
+        feature_wifi_wipe(esc_pass,sizeof esc_pass);
         return NULL;
     }
     struct nx_qr qr={0};
     if(!nx_qr_encode(payload,&qr)){
         feature_wireless_qr_cache.key=key;
         feature_wireless_qr_cache.failed=1;
-        memset(payload,0,sizeof payload);
+        feature_wifi_wipe(payload,sizeof payload);
+        feature_wifi_wipe(esc_pass,sizeof esc_pass);
         return NULL;
     }
     feature_wireless_qr_cache.valid=1;
     feature_wireless_qr_cache.key=key;
     feature_wireless_qr_cache.qr=qr;
-    memset(payload,0,sizeof payload);
+    feature_wifi_wipe(payload,sizeof payload);
+    feature_wifi_wipe(esc_pass,sizeof esc_pass);
     return &feature_wireless_qr_cache.qr;
 }
 
@@ -235,9 +256,10 @@ static void feature_draw_wireless_card(void) {
         feature_wireless_wrap(x+16,218,w-32,58,"选「显示热点密码」查看二维码。",white);
     }
     const char *labels[]={"网络","密码","App 地址"};
+    const char *remote=feature_wireless_display_address(feature_remote_address);
     const char *values[]={feature_hotspot_ssid[0]?feature_hotspot_ssid:"未读到名称",
         feature_hotspot_password[0]?feature_hotspot_password:"未显示",
-        feature_remote_address[0]?feature_remote_address+7:"未读到地址"};
+        remote?remote:"未读到地址"};
     for(int i=0;i<3;i++){
         float y=detail_y+i*29;
         feature_wireless_caption(x+14,y,92,labels[i],soft);

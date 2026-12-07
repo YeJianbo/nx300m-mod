@@ -83,6 +83,30 @@ static inline int nx_qr_penalty(const struct nx_qr *q) {
                 pen += 3;
         }
     }
+    /* Rule 3: 1:1:3:1:1 finder-like patterns, in rows and columns. Without
+     * this rule the mask choice is not ISO-compliant and can prefer a symbol
+     * whose data area imitates a finder pattern; independent decoders then
+     * mis-detect the symbol (measured: two byte payloads decoded under all
+     * masks except the one this encoder picked). */
+    static const unsigned char pat_light_first[11] = {1,0,1,1,1,0,1,0,0,0,0};
+    static const unsigned char pat_dark_first[11] = {0,0,0,0,1,0,1,1,1,0,1};
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x + 11 <= n; x++) {
+            int row_light = 1, row_dark = 1, col_light = 1, col_dark = 1;
+            for (int k = 0; k < 11; k++) {
+                int rv = q->modules[y * n + x + k] & 1;
+                int cv = q->modules[(x + k) * n + y] & 1;
+                if (rv != pat_light_first[k]) row_light = 0;
+                if (rv != pat_dark_first[k]) row_dark = 0;
+                if (cv != pat_light_first[k]) col_light = 0;
+                if (cv != pat_dark_first[k]) col_dark = 0;
+            }
+            if (row_light) pen += 40;
+            if (row_dark) pen += 40;
+            if (col_light) pen += 40;
+            if (col_dark) pen += 40;
+        }
+    }
     /* Rule 4: dark ratio deviation */
     int dark = 0;
     for (int i = 0; i < n * n; i++) dark += (q->modules[i] & 1);
@@ -191,7 +215,6 @@ static inline int nx_qr_encode(const char *text, struct nx_qr *out) {
         nx_qr_set(&base, func, i, 6, (i & 1) == 0);
         nx_qr_set(&base, func, 6, i, (i & 1) == 0);
     }
-    nx_qr_set(&base, func, 8, size - 8, 1);
     for (int i = 0; i < 9; i++) {
         if (!func[8 * size + i]) nx_qr_set(&base, func, i, 8, 0);
         if (!func[i * size + 8]) nx_qr_set(&base, func, 8, i, 0);
@@ -200,6 +223,11 @@ static inline int nx_qr_encode(const char *text, struct nx_qr *out) {
         nx_qr_set(&base, func, i, 8, 0);
         nx_qr_set(&base, func, 8, i, 0);
     }
+    /* ISO/IEC 18004 fixes one dark module at row size-8, column 8, inside the
+     * second format strip. The clear loop above sweeps that row/column, so the
+     * module must be re-asserted afterwards: setting it earlier left it light
+     * for every version. func=1 keeps it out of the data mask. */
+    nx_qr_set(&base, func, 8, size - 8, 1);
 
     /* Zig-zag data placement */
     int total_bits = (dc + ec) * 8;

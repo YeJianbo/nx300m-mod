@@ -34,7 +34,13 @@ extern int old_sscanf(const char *,const char *,...) __asm__("sscanf");
 #define strtoul old_strtoul
 #define strtol old_strtol
 #define sscanf old_sscanf
+/* Reuse the shared verified-file proof cache; cold misses still run the
+ * original full-file SHA-256 and post-read identity check. */
+#define NX_ADMISSION_CACHE_BUILD 0x53525431U
+static int admission_file_hash_path(int,unsigned,const char *,const char *);
+#define NX_LOADER_FILE_HASH_PATH admission_file_hash_path
 #include "live_loader_core.h"
+#include "smartfilter_admission_cache.h"
 
 struct runtime_config {uint32_t magic,abi;volatile uint32_t bootstrapped;
     uint32_t select_slot,orig_select,wrapper_addr,pt_func;
@@ -58,7 +64,7 @@ static int executable(unsigned pid,struct stat64 *st,int auth,const struct admit
     if(strcmp(exe,want))return 0;
     int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return 0;
     int ok=!__fxstat64(3,fd,st)&&S_ISREG(st->st_mode);
-    if(ok&&auth&&!t->fixture)ok=file_hash(fd,STOCK_APP_SIZE,STOCK_APP_SHA);
+    if(ok&&auth&&!t->fixture)ok=admission_file_hash_path(fd,STOCK_APP_SIZE,STOCK_APP_SHA,exe);
     close(fd);return ok;
 }
 static int same_file(const struct stat64 *a,const struct stat64 *b) {
@@ -113,7 +119,9 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
     memset(t,0,sizeof *t);t->mem=t->libc.fd=t->ecore.fd=-1;
     if(!fixture_manifest(t))return 0;
     struct thread id;char path[64];
-    if(!task_identity(pid,pid,&id)||!executable(pid,&t->executable,auth,t)||!load_maps(pid))return 0;
+    if(!task_identity(pid,pid,&id))return 0;
+    admission_cache_begin(pid,id.start,t->fixture);
+    if(!executable(pid,&t->executable,auth,t)||!load_maps(pid))return 0;
     t->start=id.start;
     snprintf(path,sizeof path,"/proc/%u/mem",pid);t->mem=open(path,O_RDONLY|O_CLOEXEC);if(t->mem<0)return 0;
     /* B1: libc must be opened and verified for remote_syscall's svc. The
@@ -162,6 +170,7 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
         if(!t->installed){t->region=0;t->installed=0;}
     }}
     if(!verify_stock_bytes(t))return 0;
+    if(auth)admission_cache_save();
     return 1;
 }
 static int cacheflush(struct stopped *thread,uint32_t svc,uint32_t address,unsigned size) {

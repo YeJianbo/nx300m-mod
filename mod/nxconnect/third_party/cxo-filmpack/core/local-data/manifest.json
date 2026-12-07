@@ -1,11 +1,11 @@
 {
   "asset": {
-    "path": "/Users/chenyixuan/AndroidStudioProjects/CXO FilmPack/local-data/portra400-49.fplut",
+    "path": "local-data/portra400-49.fplut",
     "bytes": 1412278,
     "sha256": "9adc3e57db1b830f806d3ac70b214a4aa9b744b3dc1d99462051a270c6676eec"
   },
   "golden": {
-    "path": "/Users/chenyixuan/AndroidStudioProjects/CXO FilmPack/local-data/heldout.golden",
+    "path": "local-data/heldout.golden",
     "sha256": "d97b10a1c5a0f787d87409793228c78e47482136b87ae0c570971e4a89789fb6",
     "samples": 4096,
     "columns": "input,expected tetra native/sRGB,expected tri native/sRGB,observed native/sRGB; 7 RGB triples"

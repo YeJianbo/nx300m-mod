@@ -22,6 +22,7 @@ static int lcd_state_read(struct lcd_state *state) {
     size_t used=0;
     while (used<sizeof *state) {
         ssize_t n=read(fd,bytes+used,sizeof *state-used);
+        if (n<0 && errno==EINTR) continue;
         if (n<=0) break;
         used+=(size_t)n;
     }

@@ -1,6 +1,12 @@
 /* Shared original-ELF admission and ARM ptrace pure-syscall backend. */
 #ifndef NX_LIVE_LOADER_CORE_H
 #define NX_LIVE_LOADER_CORE_H
+/* This backend ptraces ARM processes and issues raw ARM EABI numbers
+ * (clock_gettime=263, gettid=224, futex=240). Compiling it for a host target
+ * would silently address different syscalls. */
+#if !defined(__arm__) && !defined(__thumb__)
+#error "live_loader_core.h is an ARM-only ptrace backend"
+#endif
 #include <sys/time.h>
 enum { MAX_MAPS=2048, MAX_THREADS=1024 };
 struct mapping { uint32_t lo, hi, offset; unsigned devmajor, devminor;
@@ -34,7 +40,13 @@ static void sha_block(struct sha *s) {
 }
 static void sha_feed(struct sha *s,const void *data,unsigned n) {
     const unsigned char *p=data;s->bytes+=n;
-    while(n--) {s->block[s->fill++]=*p++;if(s->fill==64){sha_block(s);s->fill=0;}}
+    if(s->fill) {
+        unsigned take=64-s->fill;if(take>n)take=n;
+        memcpy(s->block+s->fill,p,take);s->fill+=take;p+=take;n-=take;
+        if(s->fill==64){sha_block(s);s->fill=0;}
+    }
+    while(n>=64) {memcpy(s->block,p,64);sha_block(s);p+=64;n-=64;}
+    if(n){memcpy(s->block,p,n);s->fill=n;}
 }
 static int file_hash(int fd,unsigned size,const char *expected) {
     struct sha s={{0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19},{0},0,0};
@@ -466,9 +478,23 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
                 s->signal,s->event,saved_errno);
         errno=saved_errno;
     }
+    (void)timed_out;
     if(!s->stopped){transaction_poisoned=1;return 0;}
-    while(ptrace(PTRACE_SETREGS,s->tid,NULL,&original)<0||ptrace(PTRACE_GETREGS,s->tid,NULL,&check)<0||memcmp(&original,&check,sizeof original)){
+    /* Bounded retry: a kernel that keeps refusing SETREGS/GETREGS would spin
+     * here forever, flooding stderr while the target stays stopped. Eight
+     * attempts is far above the observed one or two, so a healthy restore
+     * always fits and a refusing one poisons the transaction instead. */
+    for(unsigned restore_attempt=0;ptrace(PTRACE_SETREGS,s->tid,NULL,&original)<0||
+        ptrace(PTRACE_GETREGS,s->tid,NULL,&check)<0||memcmp(&original,&check,sizeof original);
+        restore_attempt++){
         if(errno==ESRCH){transaction_poisoned=1;return 0;}
+        if(restore_attempt>=8){
+            transaction_poisoned=1;
+            fprintf(stderr,"RECOVERY_PENDING: register restoration refused after %u attempts errno=%d; transaction poisoned.\n",
+                    restore_attempt,(int)errno);
+            fflush(stderr);
+            return 0;
+        }
         abort_requested=1;fprintf(stderr,"RECOVERY_PENDING: original ARM register restoration not yet verified.\n");fflush(stderr);
         ptrace(PTRACE_INTERRUPT,s->tid,NULL,NULL);wait_stop(s,1500);
     }

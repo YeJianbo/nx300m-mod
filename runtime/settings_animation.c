@@ -30,7 +30,13 @@ extern int old_sscanf(const char *,const char *,...) __asm__("sscanf");
 #define strtoul old_strtoul
 #define strtol old_strtol
 #define sscanf old_sscanf
+/* Reuse the shared verified-file proof cache; cold misses still run the
+ * original full-file SHA-256 and post-read identity check. */
+#define NX_ADMISSION_CACHE_BUILD 0x53414e31U
+static int admission_file_hash_path(int,unsigned,const char *,const char *);
+#define NX_LOADER_FILE_HASH_PATH admission_file_hash_path
 #include "live_loader_core.h"
+#include "smartfilter_admission_cache.h"
 
 struct animation_config {uint32_t magic,abi,mode,active,active_mode;};
 struct admitted {int mem;struct image libc;struct stat64 executable;unsigned long long start;uint32_t region;struct animation_config config;};
@@ -45,7 +51,7 @@ static int executable(unsigned pid,struct stat64 *st,int authenticate) {
     if(strcmp(exe,"/usr/bin/di-camera-app-nx300"))return 0;
     int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return 0;
     int ok=!__fxstat64(3,fd,st)&&S_ISREG(st->st_mode)&&st->st_size==STOCK_APP_SIZE;
-    if(ok&&authenticate)ok=file_hash(fd,STOCK_APP_SIZE,STOCK_APP_SHA);
+    if(ok&&authenticate)ok=admission_file_hash_path(fd,STOCK_APP_SIZE,STOCK_APP_SHA,exe);
     close(fd);return ok;
 }
 static int same_file(const struct stat64 *a,const struct stat64 *b) {
@@ -60,7 +66,9 @@ static int app_bytes(const struct admitted *t,uint32_t at,unsigned n) {
 static int inspect(unsigned pid,struct admitted *t,int authenticate) {
     memset(t,0,sizeof *t);t->mem=t->libc.fd=-1;
     struct thread id;char path[64];
-    if(!task_identity(pid,pid,&id)||!executable(pid,&t->executable,authenticate)||!load_maps(pid))return 0;
+    if(!task_identity(pid,pid,&id))return 0;
+    admission_cache_begin(pid,id.start,0);
+    if(!executable(pid,&t->executable,authenticate)||!load_maps(pid))return 0;
     t->start=id.start;
     snprintf(path,sizeof path,"/proc/%u/mem",pid);t->mem=open(path,O_RDONLY|O_CLOEXEC);if(t->mem<0)return 0;
     uint32_t draw[2],start[2];
@@ -88,6 +96,7 @@ static int inspect(unsigned pid,struct admitted *t,int authenticate) {
            !image_open(pid,"libc.so.6",STOCK_LIBC_SIZE,STOCK_LIBC_SHA,&t->libc))return 0;
         if(!code_check(t->mem,t->libc.bias+STOCK_SVC,stock_svc))return 0;
     }
+    if(authenticate)admission_cache_save();
     return 1;
 }
 static int cacheflush(struct stopped *thread,uint32_t svc,uint32_t address,unsigned size) {

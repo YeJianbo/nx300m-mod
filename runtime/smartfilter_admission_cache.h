@@ -83,11 +83,33 @@ static int admission_path_valid(const char *path) {
     }
     return 1;
 }
+static int admission_sha_valid(const char *sha) {
+    if(!sha) return 0;
+    for(unsigned i=0;i<64;i++) {
+        unsigned char c=(unsigned char)sha[i];
+        if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F'))) return 0;
+    }
+    return sha[64]==0;
+}
 static int admission_same_file(const struct stat64 *a,const struct stat64 *b) {
     return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_mode==b->st_mode&&
         a->st_size==b->st_size&&a->st_mtim.tv_sec==b->st_mtim.tv_sec&&
         a->st_mtim.tv_nsec==b->st_mtim.tv_nsec&&a->st_ctim.tv_sec==b->st_ctim.tv_sec&&
         a->st_ctim.tv_nsec==b->st_ctim.tv_nsec;
+}
+/* A signal mid-read or mid-write must not be mistaken for a short cache file.
+ * Both calls below carry a fixed-size struct, so an exact-length loop is the
+ * whole contract. */
+static int admission_io_exact(int fd,void *buffer,size_t length,int writing) {
+    size_t done=0;
+    while(done<length) {
+        ssize_t n=writing?write(fd,(char *)buffer+done,length-done)
+                         :read(fd,(char *)buffer+done,length-done);
+        if(n<0) { if(errno==EINTR) continue; return 0; }
+        if(!n) return 0;
+        done+=(size_t)n;
+    }
+    return 1;
 }
 static void admission_cache_init_empty(struct nx_sfr_file_cache *cache,int fixture,const char boot[40]) {
     memset(cache,0,sizeof *cache);
@@ -102,7 +124,7 @@ static int admission_cache_read_disk(struct nx_sfr_file_cache *out,int fixture,c
     struct stat64 st; struct nx_sfr_file_cache saved;
     int ok=!__fxstat64(3,fd,&st)&&S_ISREG(st.st_mode)&&
         st.st_uid==geteuid()&&!(st.st_mode&077)&&st.st_size==(off_t)sizeof saved&&
-        read(fd,&saved,sizeof saved)==(ssize_t)sizeof saved;
+        admission_io_exact(fd,&saved,sizeof saved,0);
     close(fd);
     if(!ok || saved.magic!=NX_ADMISSION_CACHE_MAGIC || saved.schema!=NX_ADMISSION_CACHE_SCHEMA ||
        saved.fixture!=(unsigned)fixture || saved.count>NX_ADMISSION_CACHE_SLOTS ||
@@ -110,7 +132,7 @@ static int admission_cache_read_disk(struct nx_sfr_file_cache *out,int fixture,c
     for(unsigned i=0;i<saved.count;++i) {
         const struct nx_sfr_file_proof *p=&saved.proof[i];
         if(!memchr(p->path,0,NX_ADMISSION_CACHE_PATH_MAX) || !admission_path_valid(p->path) ||
-           memchr(p->sha,0,sizeof p->sha)!=p->sha+64 || !S_ISREG(p->file.st_mode)) return 0;
+           !admission_sha_valid(p->sha) || !S_ISREG(p->file.st_mode)) return 0;
     }
     *out=saved;
     return 1;
@@ -160,8 +182,8 @@ static void admission_cache_begin(unsigned pid,unsigned long long start,int fixt
 }
 static int admission_file_hash_path(int fd,unsigned size,const char *expected,const char *canonical_path) {
     struct stat64 before,after;
-    if(fd<0 || !expected || __fxstat64(3,fd,&before) || !S_ISREG(before.st_mode) ||
-       before.st_size!=(off_t)size) return 0;
+    if(fd<0 || !admission_sha_valid(expected) || __fxstat64(3,fd,&before) ||
+       !S_ISREG(before.st_mode) || before.st_size!=(off_t)size) return 0;
     int cacheable=admission_cache_active && admission_path_valid(canonical_path);
     if(cacheable) {
         for(unsigned i=0;i<admission_cache.count;++i) {
@@ -225,7 +247,7 @@ static void admission_cache_save(void) {
         if(fd>=0 || errno!=EEXIST) break;
     }
     if(fd>=0) {
-        int ok=write(fd,&merged,sizeof merged)==(ssize_t)sizeof merged;
+        int ok=admission_io_exact(fd,&merged,sizeof merged,1);
         if(close(fd)) ok=0;
         if(!ok || rename(temporary,admission_cache_path)) unlink(temporary);
         else {

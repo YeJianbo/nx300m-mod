@@ -47,8 +47,10 @@ static int lut_live_poll(long long tick,int active) {
         f->width=__atomic_load_n(&p->width,__ATOMIC_RELAXED);
         f->height=__atomic_load_n(&p->height,__ATOMIC_RELAXED);
         f->timestamp=__atomic_load_n(&p->timestamp,__ATOMIC_RELAXED);
-        for(unsigned i=0;i<NX_MENU_FRAME_PIXELS;i++)f->y[i]=__atomic_load_n(&p->y[i],__ATOMIC_RELAXED);
-        for(unsigned i=0;i<NX_MENU_FRAME_PIXELS/2;i++)f->uv[i]=__atomic_load_n(&p->uv[i],__ATOMIC_RELAXED);
+        /* Bounded by the seqlock sequence+fence recheck below, so bulk copies
+         * avoid 115k per-byte atomic loads per frame. */
+        memcpy(f->y,(const void *)p->y,sizeof f->y);
+        memcpy(f->uv,(const void *)p->uv,sizeof f->uv);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if(seq==__atomic_load_n(&p->sequence,__ATOMIC_ACQUIRE)&&f->width&&f->height&&
            f->width<=NX_MENU_FRAME_W&&f->height<=NX_MENU_FRAME_H&&!((f->width|f->height)&1)&&now-f->timestamp<=1000U) {

@@ -32,7 +32,6 @@ class MjpegStream(
         /** 读超时：服务端空闲时只发头不发帧，不能无限等。 */
         const val READ_TIMEOUT_MS = 8_000
 
-        private const val BOUNDARY = "nx300mframe"
     }
 
     /** 当前连接；[close] 可从其他线程断开阻塞读取。 */
@@ -140,6 +139,12 @@ class MjpegStream(
         var index = 2
         while (index + 9 < data.size) {
             if (data[index] != 0xFF.toByte()) { index++; continue }
+            // Fill bytes: 0xFF may repeat before the marker code (ITU T.81
+            // B.1.1.2). Skip the extra prefix bytes instead of reading the
+            // second 0xFF as a marker and then misusing the next bytes as a
+            // segment length.
+            while (index + 1 < data.size && data[index + 1] == 0xFF.toByte()) index++
+            if (index + 1 >= data.size) return null
             var marker = data[index + 1].toInt() and 0xFF
             index += 2
             if (marker == 0xD8 || marker == 0xD9 || marker in 0xD0..0xD7) continue

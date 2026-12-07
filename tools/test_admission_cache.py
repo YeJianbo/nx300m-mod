@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host C harness tests for the cross-loader shared admission file-hash cache."""
+
 import hashlib
 import json
 from pathlib import Path
@@ -7,7 +8,8 @@ import shlex
 import subprocess
 import unittest
 
-from wsl_paths import wsl_path
+import host_shell
+from host_shell import host_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -195,12 +197,7 @@ int main(int argc, char **argv) {
 
 
 def wsl_sh(script: str, check: bool = True):
-    return subprocess.run(
-        ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-s'],
-        input=script.encode('utf-8'),
-        capture_output=True,
-        check=check,
-    )
+    return host_shell.sh(script, check=check)
 
 
 class AdmissionCacheTests(unittest.TestCase):
@@ -211,7 +208,7 @@ class AdmissionCacheTests(unittest.TestCase):
         cls.src = f'{cls.tmp}/harness.c'
         cls.bin_a = f'{cls.tmp}/loader_a'
         cls.bin_b = f'{cls.tmp}/loader_b'
-        inc = wsl_path(ROOT / 'runtime')
+        inc = host_path(ROOT / 'runtime')
         setup = (
             f"cat <<'EOF' > {shlex.quote(cls.src)}\n{HARNESS_C}\nEOF\n"
             f"gcc -std=gnu99 -O2 -Wall -Wextra -Werror -DNX_ADMISSION_CACHE_BUILD=11111111U "
@@ -244,28 +241,22 @@ class AdmissionCacheTests(unittest.TestCase):
         self.cache_file = f'{self.cache_dir}/nx300m-admission-files.cache'
         self.file_a = f'{self.case_dir}/files/libiq-fw-slpcam.so'
         self.file_b = f'{self.case_dir}/files/libudd.so.3.1'
-        subprocess.run(
-            ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c',
-             f'cat > {shlex.quote(self.file_a)}'],
-            input=self.data_a, check=True,
-        )
-        subprocess.run(
-            ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c',
-             f'cat > {shlex.quote(self.file_b)}'],
-            input=self.data_b, check=True,
-        )
+        host_shell.run(['sh', '-c', f'cat > {shlex.quote(self.file_a)}'],
+                       input_data=self.data_a)
+        host_shell.run(['sh', '-c', f'cat > {shlex.quote(self.file_b)}'],
+                       input_data=self.data_b)
 
     def _run(self, binary: str, pid: int, start: int, items, *, boot_id=None, fixture=0, delay_ms=0, save=1):
         boot = boot_id or self.boot_1
         args = [
-            'wsl.exe', '-d', 'Debian', '-u', 'root', '-e',
             'env', f'NX_ADMISSION_CACHE_DIR={self.cache_dir}', f'NX_ADMISSION_TEST_BOOT_ID={boot}',
             binary, str(pid), str(start), str(fixture), str(delay_ms), str(save),
         ]
         for path, size, sha in items:
             args.extend([path, str(size), sha])
-        res = subprocess.run(args, capture_output=True, text=True)
-        data = json.loads(res.stdout.strip()) if res.stdout.strip() else {}
+        res = host_shell.run(args, check=False)
+        text = res.stdout
+        data = json.loads(text.strip()) if text.strip() else {}
         return res.returncode, data, res.stderr
 
     def test_1_cross_process_hit_and_metrics(self):
@@ -324,11 +315,8 @@ class AdmissionCacheTests(unittest.TestCase):
         self.assertEqual(d_mut['hits'], 0)
         self.assertEqual(d_mut['file_hash_calls'], 1)
 
-        subprocess.run(
-            ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c',
-             f'cat > {shlex.quote(self.file_a)}'],
-            input=self.data_a + b'tail', check=True,
-        )
+        host_shell.run(['sh', '-c', f'cat > {shlex.quote(self.file_a)}'],
+                       input_data=self.data_a + b'tail')
         rc_sz, d_sz, _ = self._run(self.bin_b, 1002, 20, [(self.file_a, self.size_a, self.sha_a)])
         self.assertNotEqual(rc_sz, 0)
         self.assertEqual(d_sz['hits'], 0)
@@ -379,19 +367,17 @@ class AdmissionCacheTests(unittest.TestCase):
 
     def test_9_concurrent_two_process_merge_write(self):
         cmd_a = [
-            'wsl.exe', '-d', 'Debian', '-u', 'root', '-e',
             'env', f'NX_ADMISSION_CACHE_DIR={self.cache_dir}', f'NX_ADMISSION_TEST_BOOT_ID={self.boot_1}',
             self.bin_a, '3001', '100', '0', '50', '1',
             self.file_a, str(self.size_a), self.sha_a,
         ]
         cmd_b = [
-            'wsl.exe', '-d', 'Debian', '-u', 'root', '-e',
             'env', f'NX_ADMISSION_CACHE_DIR={self.cache_dir}', f'NX_ADMISSION_TEST_BOOT_ID={self.boot_1}',
             self.bin_b, '3002', '200', '0', '50', '1',
             self.file_b, str(self.size_b), self.sha_b,
         ]
-        p_a = subprocess.Popen(cmd_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        p_b = subprocess.Popen(cmd_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p_a = host_shell.popen(cmd_a, text=True)
+        p_b = host_shell.popen(cmd_b, text=True)
         out_a, err_a = p_a.communicate(timeout=20)
         out_b, err_b = p_b.communicate(timeout=20)
         self.assertEqual(p_a.returncode, 0, err_a)

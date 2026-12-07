@@ -36,9 +36,11 @@ import com.nxwa.nxconnect.net.StockRvfConnection
 import com.nxwa.nxconnect.remote.KeyMap
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -56,7 +58,21 @@ import kotlinx.coroutines.withTimeoutOrNull
 class RemoteActivity : AppCompatActivity() {
 
     companion object {
-        /** S1 按下后到 S2 之间的等待：让相机进入"半按对焦"状态 */
+        /**
+         * 退出清理专用作用域：页面销毁后仍要把 S2/S1 松开和相机屏幕恢复发出去。
+         * lifecycleScope 在 onDestroy 时已取消，主线程也不能再用 runBlocking 等网络，
+         * 否则断 Wi-Fi 或相机关机时退出会卡住。
+         */
+        private val exitCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** 清理序列本身（逐条重查连接归属、每条带自己的请求时限）。 */
+        private val exitCleanup = CameraExitCleanup(exitCleanupScope, ::logExitCleanup)
+
+        private fun logExitCleanup(message: String) {
+            NxApp.log(message)
+        }
+
+        /** S1 按下后到 S2 之间的等待：让相机进入“半按对焦”状态 */
         private const val AF_PRESS_WAIT_MS = 450L
 
         /** S2 触发后的等待：等相机完成一次曝光与写卡 */
@@ -212,6 +228,17 @@ class RemoteActivity : AppCompatActivity() {
     /** 相机 LCD 当前是否被我们关掉了（用于判断需不需要恢复） */
     @Volatile
     private var cameraLcdOffed = false
+
+    /**
+     * 本次曝光绑定的连接：松键必须回到按下时那条，而不是退出时可能已换掉的那条。
+     */
+    private var bulbCamera: NxCamera? = null
+
+    /** 关掉相机屏幕时用的连接：恢复屏幕必须回到同一条。 */
+    private var lcdCamera: NxCamera? = null
+
+    /** 正在进行或已完成的松键任务；恢复屏幕要排在它之后。 */
+    private var bulbReleaseJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1743,6 +1770,8 @@ class RemoteActivity : AppCompatActivity() {
         b.bulbInfo.visibility = View.VISIBLE
         lifecycleScope.launch {
             val cam = NxApp.camera ?: run { endBulbUi(); return@launch }
+            // 松键绑定到真正按下快门的那条连接。
+            bulbCamera = cam
             try {
                 withContext(Dispatchers.IO) {
                     cam.keyDown(KeyMap.S1)
@@ -1757,6 +1786,7 @@ class RemoteActivity : AppCompatActivity() {
                     try {
                         withContext(Dispatchers.IO) { cam.lcd(on = false) }
                         cameraLcdOffed = true
+                        lcdCamera = cam
                         NxApp.log("B 门：已关闭相机屏幕")
                     } catch (e: Exception) {
                         NxApp.log("关闭相机屏幕失败（不影响曝光）：${e.message}")
@@ -1765,15 +1795,15 @@ class RemoteActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 NxApp.log("B 门启动失败：${e.message}")
                 toast(getString(R.string.bulb_failed, e.message ?: "未知错误"))
-                // 失败也要把可能已按下的键松开，避免相机停在半按状态
-                try {
-                    withContext(Dispatchers.IO) {
-                        cam.keyUp(KeyMap.S2)
-                        cam.keyUp(KeyMap.S1)
-                    }
-                } catch (ignored: Exception) {
-                    // 忽略
-                }
+                // 失败也要把可能已按下的键松开，避免相机停在半按状态。
+                // 走同一个应用级清理：页面刚好在这时被销毁也不会丢松键。
+                bulbReleaseJob = exitCleanup.run(
+                    shutterCam = cam,
+                    releaseShutter = true,
+                    lcdCam = null,
+                    restoreLcd = false,
+                    isCurrent = { isExitConnectionCurrent(it) },
+                )
                 endBulbUi()
             }
         }
@@ -1784,45 +1814,31 @@ class RemoteActivity : AppCompatActivity() {
         if (!bulbRunning) return
         bulbRunning = false
         val elapsed = System.currentTimeMillis() - bulbStartedAt
-        lifecycleScope.launch {
-            val cam = NxApp.camera
-            try {
-                if (cam != null) {
-                    withContext(Dispatchers.IO) {
-                        cam.keyUp(KeyMap.S2)
-                        delay(120)
-                        cam.keyUp(KeyMap.S1)
-                    }
-                }
-                NxApp.log("B 门结束：S2 松开 → S1 松开，曝光 ${formatDuration(elapsed)}")
-                toast(getString(R.string.bulb_done, formatDuration(elapsed)))
-            } catch (e: Exception) {
-                NxApp.log("B 门结束时松键失败：${e.message}")
-                toast("B 门结束异常：${e.message}")
-            } finally {
-                // 无论成败都要把相机屏幕恢复，否则用户会以为相机死机了
-                restoreCameraLcd()
-                endBulbUi()
-            }
-        }
-    }
-
-    /**
-     * 恢复相机屏幕（仅在确实是我们关掉的时候才发恢复指令，避免误动用户手动关掉的屏）。
-     * 用 NonCancellable 保证即使页面正在销毁也能发出去。
-     */
-    private fun restoreCameraLcd() {
-        if (!cameraLcdOffed) return
-        val cam = NxApp.camera ?: run { cameraLcdOffed = false; return }
+        // 松键与屏幕恢复交给应用级作用域：页面刚好在这时被销毁时，
+        // lifecycleScope 会被取消，未发出的 S1/S2 会连同任务一起丢掉，快门就停在按下状态。
+        // 这里用 job.join() 只等完成信号来更新界面，等待期间不阻塞主线程。
+        val shutterCam = bulbCamera ?: NxApp.camera
+        // lcdCamera 在关屏成功后才会写入；个别旧状态（例如上一次版本留下的
+        // cameraLcdOffed=true）没有它时，回退到同一曝光连接，避免关掉的屏幕没人恢复。
+        val lcdCam = lcdCamera ?: shutterCam
+        val restoreLcd = cameraLcdOffed
         cameraLcdOffed = false
-        try {
-            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                runCatching { cam.lcd(on = true) }
-                    .onFailure { NxApp.log("恢复相机屏幕失败：${it.message}") }
-                    .onSuccess { NxApp.log("B 门：已恢复相机屏幕") }
-            }
-        } catch (e: Exception) {
-            NxApp.log("恢复相机屏幕异常：${e.message}")
+        bulbCamera = null
+        lcdCamera = null
+        val job = exitCleanup.run(
+            shutterCam = shutterCam,
+            releaseShutter = shutterCam != null,
+            lcdCam = lcdCam,
+            restoreLcd = restoreLcd,
+            isCurrent = { isExitConnectionCurrent(it) },
+        )
+        bulbReleaseJob = job
+        lifecycleScope.launch {
+            // 页面销毁会取消这里，但不会取消应用级作用域里的松键序列。
+            job.join()
+            NxApp.log("B 门结束：S2 松开 → S1 松开，曝光 ${formatDuration(elapsed)}")
+            toast(getString(R.string.bulb_done, formatDuration(elapsed)))
+            endBulbUi()
         }
     }
 
@@ -1880,33 +1896,42 @@ class RemoteActivity : AppCompatActivity() {
         stockActionJob?.cancel()
         closeStockVideo()
         stopPreviewForLifecycle()
-        // 页面被销毁时若还在长曝光，必须把快门松开，否则相机会一直开着快门
-        if (bulbRunning) {
-            bulbRunning = false
-            bulbTicker?.cancel()
-            val cam = NxApp.camera
-            if (cam != null) {
-                try {
-                    kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                        runCatching { cam.keyUp(KeyMap.S2) }
-                        runCatching { cam.keyUp(KeyMap.S1) }
-                    }
-                    NxApp.log("页面销毁时仍在 B 门曝光，已强制松开快门")
-                } catch (e: Exception) {
-                    NxApp.log("强制松开 B 门快门失败：${e.message}")
-                }
-            }
-        }
-        // 页面销毁时若相机屏幕还关着，要恢复，否则用户会以为相机坏了
-        restoreCameraLcd()
+        // 页面被销毁时若还在长曝光，必须把快门松开，否则相机会一直开着快门；
+        // 相机屏幕若还关着也要恢复。两件事都交给应用级作用域：
+        // 断 Wi-Fi 或相机已关机时页面必须立即退出，不能像 runBlocking 那样卡住主线程；
+        // 网络正常时命令仍会完整发出（S2 松开 → 120ms → S1 松开 → 屏幕恢复）。
+        val releaseBulb = bulbRunning
+        val restoreLcd = cameraLcdOffed
+        val shutterCam = bulbCamera ?: NxApp.camera
+        val lcdCam = lcdCamera ?: shutterCam
+        bulbRunning = false
+        bulbTicker?.cancel()
+        bulbTicker = null
+        cameraLcdOffed = false
+        bulbCamera = null
+        lcdCamera = null
+        exitCleanup.run(
+            shutterCam = shutterCam,
+            releaseShutter = releaseBulb,
+            lcdCam = lcdCam,
+            restoreLcd = restoreLcd,
+            isCurrent = { isExitConnectionCurrent(it) },
+            // 若 stopBulb 刚发起松键，LCD 恢复要排在它后面，不能和 S1 抢跑。
+            after = bulbReleaseJob,
+        )
         super.onDestroy()
     }
+
+    /** 退出清理是否仍属于当前连接；连接已更换时旧会话的松键/恢复不再发送。 */
+    private fun isExitConnectionCurrent(cam: NxCamera): Boolean =
+        NxApp.camera === cam
 
     private fun loadStatus() {
         lifecycleScope.launch {
             val cam = NxApp.camera ?: return@launch
             try {
                 val s = withContext(Dispatchers.IO) { cam.status() }
+                if (NxApp.camera !== cam) return@launch
                 val parts: List<String> = buildList {
                     s.mode?.takeIf { it != "UNKNOWN" }?.let { this.add("模式 $it") }
                     s.drive?.takeIf { it != "UNKNOWN" }?.let { this.add("驱动 $it") }

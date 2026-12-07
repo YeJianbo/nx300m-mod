@@ -54,22 +54,23 @@ static inline int nx_tune_load(const char *root,const char *id,struct nx_lut_tun
     *t=next;if(strength)*strength=s;return 1;
 }
 static inline void nx_tune_table(const uint16_t *source,uint16_t *out,const struct nx_lut_tune *t) {
+    static const float INV1023=1.0f/1023.0f;
     if(nx_tune_zero(t)){memcpy(out,source,4380);return;}
     for(unsigned i=0;i<729;i++) {
-        double rgb[3]={source[i]/1023.0,source[730+i]/1023.0,source[1460+i]/1023.0};
-        double y=.2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
-        double low=(1-y)*(1-y),high=y*y;
-        double tone=(y-.5)*(1+.05*t->value[1])+.5+.02*t->value[0]
-            +.02*t->value[5]*low+.02*t->value[6]*high;
-        double sat=1+.05*t->value[2];
+        float rgb[3]={source[i]*INV1023,source[730+i]*INV1023,source[1460+i]*INV1023};
+        float y=.2126f*rgb[0]+.7152f*rgb[1]+.0722f*rgb[2];
+        float low=(1.0f-y)*(1.0f-y),high=y*y;
+        float tone=(y-.5f)*(1.0f+.05f*(float)t->value[1])+.5f+.02f*(float)t->value[0]
+            +.02f*(float)t->value[5]*low+.02f*(float)t->value[6]*high;
+        float sat=1.0f+.05f*(float)t->value[2];
         for(int c=0;c<3;c++) rgb[c]=tone+(rgb[c]-y)*sat;
         /* Warm/cool and tint use zero-luma opponent offsets, not WB gains. */
-        rgb[0]+=.01*t->value[3]+.005*t->value[4];
-        rgb[1]+=-.01*(.2126-.0722)/.7152*t->value[3]-.005*(.2126+.0722)/.7152*t->value[4];
-        rgb[2]+=-.01*t->value[3]+.005*t->value[4];
+        rgb[0]+=.01f*(float)t->value[3]+.005f*(float)t->value[4];
+        rgb[1]+=-.01f*(.2126f-.0722f)/.7152f*(float)t->value[3]-.005f*(.2126f+.0722f)/.7152f*(float)t->value[4];
+        rgb[2]+=-.01f*(float)t->value[3]+.005f*(float)t->value[4];
         for(int c=0;c<3;c++) {
-            double v=rgb[c]*1023;
-            out[c*730+i]=(uint16_t)(v<0?0:v>1023?1023:(unsigned)(v+.5));
+            float v=rgb[c]*1023.0f;
+            out[c*730+i]=(uint16_t)(v<0.0f?0:v>1023.0f?1023:(unsigned)(v+.5f));
         }
     }
     out[729]=out[1459]=out[2189]=0;

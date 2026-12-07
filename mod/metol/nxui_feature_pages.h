@@ -533,8 +533,10 @@ static void feature_page(int page_id) {
         auth_status[strcspn(auth_status,"\r\n")]=0;
         int auth_runtime_failed=!strcmp(auth_status,"failed");
         int auth_confirmed=auth_saved_on?!strcmp(auth_status,"on"):!strcmp(auth_status,"off");
+        int open_network=feature_hotspot_open||(hotspot_on&&feature_hotspot_live_open);
         const char *auth_value=auth_bad||auth_runtime_failed?"配置异常":
             auth_saved_on?auth_confirmed?"开":"开 · 待确认":
+            open_network?"关 · 建议开启":
             auth_confirmed?"关 · 兼容旧版":"关 · 待确认";
         const char *auth_action=(auth_saved_on||auth_bad)?"remote-auth-off":"remote-auth-on";
         feature_add("连接鉴权",auth_action,auth_value,1);

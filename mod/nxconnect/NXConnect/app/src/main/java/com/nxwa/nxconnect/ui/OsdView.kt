@@ -226,7 +226,18 @@ class OsdView @JvmOverloads constructor(
             received[index] = true
             opaquePixels[index] = prepared.opaqueCounts.getValue(index)
         }
-        for (block in frame.blocks.values) invalidateBlock(block.x, block.y)
+        // 每帧只提交一次脏区：取所有变化块外扩后的源矩形并集。
+        var left = FRAME_W
+        var top = FRAME_H
+        var right = 0
+        var bottom = 0
+        for (block in frame.blocks.values) {
+            left = minOf(left, maxOf(0, block.x - 1))
+            top = minOf(top, maxOf(0, block.y - 1))
+            right = maxOf(right, minOf(FRAME_W, block.x + BLOCK_W + 1))
+            bottom = maxOf(bottom, minOf(FRAME_H, block.y + BLOCK_H + 1))
+        }
+        invalidateSourceRect(left, top, right, bottom)
     }
 
     private fun ensureBitmaps() {
@@ -249,14 +260,14 @@ class OsdView @JvmOverloads constructor(
             setHasAlpha(true)
         }
 
+    /** 把源画布矩形映射到 View 坐标；外扩已在调用方按块完成，向外取整避免缩放漏线。 */
     @Suppress("DEPRECATION")
-    private fun invalidateBlock(x: Int, y: Int) {
+    private fun invalidateSourceRect(leftSrc: Int, topSrc: Int, rightSrc: Int, bottomSrc: Int) {
         if (!viewportCompatible || destination.isEmpty) return
-        // 外扩一个源像素，覆盖双线性过滤的影响；向外取整，避免缩放漏线。
-        val left = floor((destination.left + maxOf(0, x - 1) * imageScale).toDouble()).toInt()
-        val top = floor((destination.top + maxOf(0, y - 1) * imageScale).toDouble()).toInt()
-        val right = ceil((destination.left + minOf(FRAME_W, x + BLOCK_W + 1) * imageScale).toDouble()).toInt()
-        val bottom = ceil((destination.top + minOf(FRAME_H, y + BLOCK_H + 1) * imageScale).toDouble()).toInt()
+        val left = floor((destination.left + leftSrc * imageScale).toDouble()).toInt()
+        val top = floor((destination.top + topSrc * imageScale).toDouble()).toInt()
+        val right = ceil((destination.left + rightSrc * imageScale).toDouble()).toInt()
+        val bottom = ceil((destination.top + bottomSrc * imageScale).toDouble()).toInt()
         val l = maxOf(0, left)
         val t = maxOf(0, top)
         val r = minOf(width, right)

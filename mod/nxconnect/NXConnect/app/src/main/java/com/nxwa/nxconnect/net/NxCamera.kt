@@ -704,8 +704,8 @@ class NxCamera(
         NxHttp.getBytesStrict("$baseUrl/api/v1/input/inject?keydown=" + urlEncode(keysym), 4_000, binder)
     }
 
-    suspend fun keyUp(keysym: String) {
-        NxHttp.getBytesStrict("$baseUrl/api/v1/input/inject?keyup=" + urlEncode(keysym), 4_000, binder)
+    suspend fun keyUp(keysym: String, timeoutMs: Int = 4_000) {
+        NxHttp.getBytesStrict("$baseUrl/api/v1/input/inject?keyup=" + urlEncode(keysym), timeoutMs, binder)
     }
 
     /** 保活：相机长时间无操作会休眠，遥控期间应定期调用 */
@@ -726,9 +726,9 @@ class NxCamera(
         NxHttp.getText("$baseUrl/api/v1/shutter/" + if (silent) "silent" else "normal", 6_000, binder)
     }
 
-    suspend fun lcd(on: Boolean) {
+    suspend fun lcd(on: Boolean, timeoutMs: Int = 4_000) {
         check(profile.lcdControl) { "当前连接不支持 LCD 电源控制" }
-        NxHttp.getText("$baseUrl/api/v1/lcd/" + if (on) "on" else "off", 4_000, binder)
+        NxHttp.getText("$baseUrl/api/v1/lcd/" + if (on) "on" else "off", timeoutMs, binder)
     }
 
     suspend fun led(on: Boolean) {

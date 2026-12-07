@@ -341,23 +341,25 @@ def sample_lut(lut: Lut3D, rgb: np.ndarray) -> np.ndarray:
     dr = (r - r0)[..., None]
     dg = (g - g0)[..., None]
     db = (b - b0)[..., None]
-    table = lut.table
-    c000 = table[r0, g0, b0]
-    c001 = table[r0, g0, b1]
-    c010 = table[r0, g1, b0]
-    c011 = table[r0, g1, b1]
-    c100 = table[r1, g0, b0]
-    c101 = table[r1, g0, b1]
-    c110 = table[r1, g1, b0]
-    c111 = table[r1, g1, b1]
-    graded = (c000 * (1 - dr) * (1 - dg) * (1 - db)
-              + c001 * (1 - dr) * (1 - dg) * db
-              + c010 * (1 - dr) * dg * (1 - db)
-              + c011 * (1 - dr) * dg * db
-              + c100 * dr * (1 - dg) * (1 - db)
-              + c101 * dr * (1 - dg) * db
-              + c110 * dr * dg * (1 - db)
-              + c111 * dr * dg * db)
+    n = int(lut.size)
+    flat = lut.table.reshape(-1, 3)
+    stride_g = n
+    stride_r = n * n
+    idx000 = r0 * stride_r + g0 * stride_g + b0
+    idx001 = idx000 + 1
+    idx010 = idx000 + stride_g
+    idx011 = idx010 + 1
+    idx100 = idx000 + stride_r
+    idx101 = idx100 + 1
+    idx110 = idx100 + stride_g
+    idx111 = idx110 + 1
+    c00 = flat[idx000]; c00 = c00 + (flat[idx100] - c00) * dr
+    c01 = flat[idx001]; c01 = c01 + (flat[idx101] - c01) * dr
+    c10 = flat[idx010]; c10 = c10 + (flat[idx110] - c10) * dr
+    c11 = flat[idx011]; c11 = c11 + (flat[idx111] - c11) * dr
+    c0 = c00 + (c10 - c00) * dg
+    c1 = c01 + (c11 - c01) * dg
+    graded = c0 + (c1 - c0) * db
     return graded.astype(np.float32)
 
 

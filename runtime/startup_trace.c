@@ -4,7 +4,7 @@
  */
 extern void *dlsym(void *, const char *);
 extern int fprintf(void *, const char *, ...);
-extern int sprintf(char *, const char *, ...);
+extern int snprintf(char *, __SIZE_TYPE__, const char *, ...);
 extern void *fopen(const char *, const char *);
 extern unsigned int fwrite(const void *, unsigned int, unsigned int, void *);
 extern int fclose(void *), rename(const char *, const char *);
@@ -33,8 +33,14 @@ static void cs_upload_source(const char *stem, unsigned int address, unsigned in
     /* Liveview and still use different grids; retain each grid's most recent
      * input so a subsequent liveview upload cannot erase still-path evidence. */
     char temporary[128], target[128];
-    sprintf(target, "%s-%u.bin", stem, bytes);
-    sprintf(temporary, "%s-%u.bin.tmp", stem, bytes);
+    int target_length=snprintf(target,sizeof target,"%s-%u.bin",stem,bytes);
+    int temporary_length=target_length>=0 && (unsigned)target_length<sizeof target ?
+        snprintf(temporary,sizeof temporary,"%s-%u.bin.tmp",stem,bytes) : -1;
+    if (target_length<0 || (unsigned)target_length>=sizeof target ||
+        temporary_length<0 || (unsigned)temporary_length>=sizeof temporary) {
+        fprintf(stderr, "[STOCK TRACE] CS upload source path truncated stem=%s bytes=%u\n", stem, bytes);
+        return;
+    }
     void *file = fopen(temporary, "wb");
     if (!file) return;
     unsigned int written = fwrite((const void *)address, 1, bytes, file);
@@ -176,9 +182,17 @@ int ep_udd_mnf_bayer_one_channel_setup(const unsigned int *parameter) {
      * of 10 words each. Observe the stock setup without replacing its work. */
     char fields[48*9+1];
     unsigned int used = 0;
+    int truncated = 0;
     fields[0] = 0;
-    if (parameter) for (unsigned int i = 0; i < 48; i++) used += sprintf(fields+used, " %08x", parameter[i]);
-    fprintf(stderr, "[STOCK TRACE] MnF Bayer one-channel parameters%s\n", fields);
+    if (parameter) for (unsigned int i = 0; i < 48; i++) {
+        int written = snprintf(fields+used, sizeof fields-used, " %08x", parameter[i]);
+        if (written < 0 || (unsigned)written >= sizeof fields-used) { truncated = 1; break; }
+        used += (unsigned)written;
+    }
+    if (truncated)
+        fprintf(stderr, "[STOCK TRACE] MnF Bayer one-channel parameters truncated after=%u words=48\n", used/9);
+    else
+        fprintf(stderr, "[STOCK TRACE] MnF Bayer one-channel parameters%s\n", fields);
     int result = original(parameter);
     fprintf(stderr, "[STOCK TRACE] MnF Bayer one-channel setup returned=%d\n", result);
     return result;

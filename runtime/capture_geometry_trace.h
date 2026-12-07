@@ -8,6 +8,7 @@ extern int pipe(int *), read(int, void *, unsigned int);
 extern int write(int, const void *, unsigned int), close(int), getpid(void);
 extern char *fgets(char *, int, void *);
 extern int sscanf(const char *, const char *, ...);
+extern int snprintf(char *, __SIZE_TYPE__, const char *, ...);
 extern int strcmp(const char *, const char *);
 
 struct geometry_context {
@@ -116,9 +117,16 @@ static void geometry_bytes(void *metadata, const char *phase, const char *role,
         return;
     }
     char path[224], temporary[240];
-    sprintf(path, "/var/run/nx300m-geometry-%d-%u-%s-%s-p%u-%s.bin",
+    int path_length=snprintf(path,sizeof path,"/var/run/nx300m-geometry-%d-%u-%s-%s-p%u-%s.bin",
         getpid(), geometry_context.sequence, phase, role, plane, boundary);
-    sprintf(temporary, "%s.tmp", path);
+    int temporary_length=path_length>=0 && (unsigned)path_length<sizeof path ?
+        snprintf(temporary,sizeof temporary,"%s.tmp",path) : -1;
+    if (path_length<0 || (unsigned)path_length>=sizeof path ||
+        temporary_length<0 || (unsigned)temporary_length>=sizeof temporary) {
+        fprintf(metadata, "sample role=%s plane=%u boundary=%s status=path_truncated\n",
+            role, plane, boundary);
+        return;
+    }
     void *file = fopen(temporary, "wb");
     unsigned int offset = 0;
     unsigned char chunk[1024];
@@ -183,8 +191,16 @@ static void geometry_image(void *metadata, const char *phase, const char *role, 
 
 static void geometry_snapshot(const char *phase) {
     char path[160], temporary[176];
-    sprintf(path, "/var/run/nx300m-geometry-%d-%u-%s.txt", getpid(), geometry_context.sequence, phase);
-    sprintf(temporary, "%s.tmp", path);
+    int path_length=snprintf(path,sizeof path,"/var/run/nx300m-geometry-%d-%u-%s.txt",
+        getpid(), geometry_context.sequence, phase);
+    int temporary_length=path_length>=0 && (unsigned)path_length<sizeof path ?
+        snprintf(temporary,sizeof temporary,"%s.tmp",path) : -1;
+    if (path_length<0 || (unsigned)path_length>=sizeof path ||
+        temporary_length<0 || (unsigned)temporary_length>=sizeof temporary) {
+        fprintf(stderr, "[STOCK TRACE] geometry snapshot path truncated phase=%s sequence=%u\n",
+            phase, geometry_context.sequence);
+        return;
+    }
     void *metadata = fopen(temporary, "w");
     if (!metadata) { fprintf(stderr, "[STOCK TRACE] geometry metadata open failed path=%s\n", path); return; }
     fprintf(metadata, "version=1 phase=%s wrapper=%p sequence=%u boundary=internal_bayerSplit_PLT physical_dma_extent_proved=0\n",
@@ -198,8 +214,16 @@ static void geometry_snapshot(const char *phase) {
 
 static void geometry_output_snapshot(const char *phase, const unsigned int *rdma) {
     char path[160], temporary[176];
-    sprintf(path, "/var/run/nx300m-geometry-%d-%u-%s.txt", getpid(), geometry_context.sequence, phase);
-    sprintf(temporary, "%s.tmp", path);
+    int path_length=snprintf(path,sizeof path,"/var/run/nx300m-geometry-%d-%u-%s.txt",
+        getpid(), geometry_context.sequence, phase);
+    int temporary_length=path_length>=0 && (unsigned)path_length<sizeof path ?
+        snprintf(temporary,sizeof temporary,"%s.tmp",path) : -1;
+    if (path_length<0 || (unsigned)path_length>=sizeof path ||
+        temporary_length<0 || (unsigned)temporary_length>=sizeof temporary) {
+        fprintf(stderr, "[STOCK TRACE] geometry output snapshot path truncated phase=%s sequence=%u\n",
+            phase, geometry_context.sequence);
+        return;
+    }
     void *metadata = fopen(temporary, "w");
     if (!metadata) return;
     fprintf(metadata, "version=1 phase=%s wrapper=%p sequence=%u boundary=stock_buffer_producer physical_dma_extent_proved=0\n",
