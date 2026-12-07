@@ -1,41 +1,21 @@
-# 手动镜头扩展与换镜偏绿研究
+# 手动镜头扩展与换镜偏绿
 
-汇总当前针对老镜头／转接环（无电子触点）的三项适配：无镜头释放、无镜头开 Wi-Fi 补丁、以及手动镜换镜泛绿问题现状。
+## 无镜头释放
 
----
-
-## 一、无镜头快门释放
-
-`mod/deployment/manual_lens_release.sh` 通过读写原厂系统共享偏好 `APPPREF_B_ENABLE_NO_LENS_RELEASE` 实现无电子触点也能按下快门（已在实体相机 M/S 档实拍验证出图）：
+无电子触点的老镜头和转接环可启用「无镜头释放」。对应脚本读写原厂偏好 `APPPREF_B_ENABLE_NO_LENS_RELEASE`，已在实体 NX300M 的 M/S 档实拍验证。
 
 ```sh
-/bin/sh manual_lens_release.sh status   # 只读检查当前开关状态
-/bin/sh manual_lens_release.sh enable   # 开启无镜头释放并读回核验
-/bin/sh manual_lens_release.sh disable  # 还原
+/bin/sh manual_lens_release.sh status
+/bin/sh manual_lens_release.sh enable
+/bin/sh manual_lens_release.sh disable
 ```
 
----
+## 无镜头无线
 
-## 二、无镜头允许开启 Wi-Fi（RAM 2 字节补丁）
+原厂会根据电子镜头与卡口状态限制部分无线入口。MOD 的运行模块对当前机型和原厂版本做核验，在 RAM 中处理无镜头导致的无线入口限制，保留原厂忙态判断。相机包的相关资源位于 **SD 卡根目录的 `nx300m-lens-debug/`**，由安装包的启动入口加载。已在实体相机验证无镜头时可进入无线界面。
 
-原厂系统在转接手动镜头（未检测到有效电子镜头或检测到卡口开关/未锁紧状态）时，会拦截打开 Wi-Fi / 遥控功能。
+## 换镜后边缘泛绿
 
-- **修复方式**：由 `manual-lens-wifi-mem.arm` 在进程内存中精准检验函数指纹后，只改写 `UI_Check_WiFi_ModeChange_Enable(int)` 里的两条分支判断字节，跳过无镜头/卡口误报拦截，**不改固件分区、不假装装了电子镜头、仍尊重镜头锁和忙碌状态**。
-- 在 `H:\nx300m-lens-debug\` 配置对应 profile（默认安装器打包的启动脚本已接通该入口）即可随卡启用，经实体机器复核读回确认可正常打开无线入口。
+从有电子触点的 NX 镜头换到转接手动镜头后，部分实拍出现边缘绿／紫偏色。反汇编沿 `libiq-fw-slpcam.so` 的 `CPreProcessorD4::UpdateCsParam` 和 `InitCsParam` 分析表明，断开电子镜头后校正数据来源会被清除。更新函数在没有有效数据时可提前返回，处理器先前收到的镜头色彩阴影校正表可能仍生效。
 
----
-
-## 三、电子镜换手动镜后边缘泛绿问题（持续推进中）
-
-### 现象与原因定位
-关机把带电子触点的 NX 镜头换成无触点手动镜头再开机，部分机器画面边缘会出现明显绿/紫偏色（拔电池冷启动可消失）。
-
-反汇编分析 `libiq-fw-slpcam.so` 发现：
-- 原厂在切换镜头时不会自动把上次上传到处理器（PP）里的镜头色彩阴影校正表（CS 表）清干净；
-- 且 `CPreProcessorD4::UpdateCsParam` 在发现没有有效电子镜头校正数据时直接提前返回，没有走 `InitCsParam` 重建无镜头默认平表分支，导致旧镜头的颜色补偿残留在 ISP 管线里。
-
-### 当前修复候选（尚未开放默认部署）
-`runtime/manual_lens_cs.c` 已在代码层实现修复方案（仅当显式设 `NX300M_MANUAL_LENS_CS=1` 时介入）：
-1. 通过只读读取 `CLensOperation` 和 IQ 就绪标志判断真实电子镜头状态（不再误信机械检测开关）；
-2. 在无有效电子镜头校正时拦截旧参数并补调当前调用线程的原厂默认初始化分支，重建并缓存统一平表，不破坏电子镜头正常流程；
-3. 目前已完成独立 ARM 编译和 QEMU 19 项桥接 + 13 项策略逻辑回归；因涉及底层 PP 状态同步与硬件提交时序，还需在可靠进程内注入与实拍 RAW+JPEG 对照验证后才会放进正式菜单选项。
+恢复默认表的方案已通过独立 ARM 桥接和策略夹具。色偏消除和硬件提交时序尚待固定曝光下的 RAW+JPEG 实拍验证，正式菜单当前没有该选项。

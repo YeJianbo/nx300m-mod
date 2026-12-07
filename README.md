@@ -3,8 +3,9 @@
 为 Samsung NX300M 原厂 1.15 + MFW 增加机内 3D LUT、实时取景预览、无线遥控、手机相册和拍摄参数扩展。相机从 SD 卡启动 MOD，主要服务在 RAM 中运行。
 
 - [下载相机安装包、Windows 安装器和 Android APK](https://github.com/YeJianbo/nx300m-mod/releases)
-- [安装、升级与卸载](docs/INSTALL.md) · [preview.17 安装说明](docs/INSTALL_PREVIEW17.md) · [相机使用指南](docs/USER_GUIDE.md)
+- [安装、升级与卸载](docs/INSTALL.md) · [相机使用指南](docs/USER_GUIDE.md)
 - [LUT 面板](docs/LUT_PANEL.md) · [Windows LUT 工作台](docs/WINDOWS_INSTALLER_PUBLIC.md) · [相机风格目录](docs/LOOKS.md)
+- [技术原理与架构](docs/ARCHITECTURE.md)
 - [NXConnect 手机操作](docs/NXCONNECT.md) · [网页遥控](docs/REMOTE.md) · [手动镜头](docs/MANUAL_LENSES.md)
 
 ## 相机和客户端

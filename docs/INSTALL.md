@@ -1,6 +1,6 @@
 # 安装、升级与卸载
 
-适用于 **Samsung NX300M（固件 1.15）**，前提是你的相机已经刷过支持 SD 卡 `autoexec.sh` 的 MFW 固件。仅仅往普通原厂相机里拷这些文件，相机不会加载它。
+适用于 **Samsung NX300M（固件 1.15）**，前提是你的相机已经刷过支持 SD 卡 `autoexec.sh` 的 MFW 固件。使用 FAT32 或 exFAT 存储卡。
 
 > 开工前先把卡里的照片备份一下，所有读写卡操作都在**相机关机、写卡灯完全熄灭**后通过读卡器完成。
 
@@ -8,7 +8,7 @@
 
 ## 你该选哪个安装包？
 
-去 [GitHub Releases](https://github.com/YeJianbo/nx300m-mod/releases) 下载对应压缩包（别下成页面最底部的 Source code 源码压缩包）：
+从 [GitHub Releases](https://github.com/YeJianbo/nx300m-mod/releases) 下载当前版本对应的安装附件。当前版具体文件名见 [preview.17 安装说明](INSTALL_PREVIEW17.md)。
 
 | 你的情况 | 推荐下载 | 特点 |
 | --- | --- | --- |
