@@ -91,7 +91,7 @@ class ModManagerActivity : OneUiInfoActivity() {
         }
         page.card("从 GitHub 更新 SD 卡 MOD").also { card ->
             updateDetail = page.text(
-                "从 LOCAL_REDACTED/nx300m-mod 的发布下载升级 ZIP，在手机上没有安装按钮。" +
+                "从 YeJianbo/nx300m-mod 的发布下载升级 ZIP，在手机上没有安装按钮。" +
                     "下载与 SHA-256 校验使用手机当前默认网络；可先联网下载，再连相机热点。" +
                     "这里只准备 SD 卡上的 MOD；不含原厂固件，也不经过相机写入接口。",
                 secondary = true).also(card::addView)

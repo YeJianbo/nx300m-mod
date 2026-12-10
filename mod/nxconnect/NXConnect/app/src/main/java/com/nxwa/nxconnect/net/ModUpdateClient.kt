@@ -10,7 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Reads releases for LOCAL_REDACTED/nx300m-mod and caches upgrade packages on the
+ * Reads releases for YeJianbo/nx300m-mod and caches upgrade packages on the
  * phone. Downloads use the system default network, which is reachable while
  * the phone still has internet; the camera hotspot is only used for camera
  * requests, so the package can also be fetched before joining it.

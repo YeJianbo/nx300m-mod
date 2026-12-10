@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/github/v/release/LOCAL_REDACTED/nx300m-mod?include_prereleases&style=flat-square&color=20C997&label=release" height="20" alt="Release" />&nbsp;<img src="https://img.shields.io/github/downloads/LOCAL_REDACTED/nx300m-mod/total?style=flat-square&color=00BCD4&label=downloads" height="20" alt="Downloads" />&nbsp;<img src="https://img.shields.io/badge/LUT%20Engine-9%C2%B3%C3%9710--bit%20D4%20%2B%208%20Tune-20C997?style=flat-square" height="20" alt="LUT Engine" />&nbsp;<img src="https://img.shields.io/github/commit-activity/m/LOCAL_REDACTED/nx300m-mod?style=flat-square&color=20C997&label=commit%20activity" height="20" alt="Commit Activity" />&nbsp;<img src="https://img.shields.io/github/stars/LOCAL_REDACTED/nx300m-mod?style=flat-square&color=00BCD4&label=stars" height="20" alt="Stars" />
+  <img src="https://img.shields.io/github/v/release/YeJianbo/nx300m-mod?include_prereleases&style=flat-square&color=20C997&label=release" height="20" alt="Release" />&nbsp;<img src="https://img.shields.io/github/downloads/YeJianbo/nx300m-mod/total?style=flat-square&color=00BCD4&label=downloads" height="20" alt="Downloads" />&nbsp;<img src="https://img.shields.io/badge/LUT%20Engine-9%C2%B3%C3%9710--bit%20D4%20%2B%208%20Tune-20C997?style=flat-square" height="20" alt="LUT Engine" />&nbsp;<img src="https://img.shields.io/github/commit-activity/m/YeJianbo/nx300m-mod?style=flat-square&color=20C997&label=commit%20activity" height="20" alt="Commit Activity" />&nbsp;<img src="https://img.shields.io/github/stars/YeJianbo/nx300m-mod?style=flat-square&color=00BCD4&label=stars" height="20" alt="Stars" />
 </p>
 
 <p align="center">
