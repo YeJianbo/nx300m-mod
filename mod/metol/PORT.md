@@ -2,7 +2,7 @@
 
 上游：WApaperplane/metol，提交 `ddbe8b119e046798e557add13837834f5e8d90ac`。沿用 AGPL-3.0，Nuklear 的 MIT 许可保留在上游 vendor 中。
 
-`nxui.c` 和 `vendor/nuklear_xlib.h` 是本次适配的源码；model、services、Nuklear 核心和配方库直接使用 `work/reference/metol` 的固定版本。没有使用旧 NX300M Mod。
+`nxui.c` 和 `vendor/nuklear_xlib.h` 是本次适配的源码；model、services、Nuklear 核心和配方库的固定版本已存入本目录：`nxui_model.*`、`nxui_services.*`、`crt0_arm.S`、`recipes.json` 和 `vendor/nuklear-LICENSE`，内容与上述上游提交一致，公开构建不再依赖本机参考目录。没有使用旧 NX300M Mod。
 
 已适配：使用 NX300M 原厂 glibc/X11/Xft 链接 ARM 程序；将 Mod 自己的 pixmap 顺时针旋转到 480×800 X11 屏幕；触摸坐标反向转换；支持原厂 KP 方向键、OK、MENU。
 

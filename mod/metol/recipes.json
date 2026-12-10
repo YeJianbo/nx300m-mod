@@ -1,0 +1,684 @@
+{
+  "recipes": {
+    "portra400": {
+        "label": "Portra 400",
+        "R_COLOR": 108,
+        "G_COLOR": 100,
+        "B_COLOR": 93,
+        "HUE": 11,
+        "SATURATION": 6,
+        "SHARPNESS": 9,
+        "CONTRAST": 8
+    },
+    "portra800": {
+        "label": "Portra 800",
+        "R_COLOR": 109,
+        "G_COLOR": 101,
+        "B_COLOR": 92,
+        "HUE": 11,
+        "SATURATION": 7,
+        "SHARPNESS": 8,
+        "CONTRAST": 7
+    },
+    "gold200": {
+        "label": "Gold 200",
+        "R_COLOR": 113,
+        "G_COLOR": 101,
+        "B_COLOR": 87,
+        "HUE": 12,
+        "SATURATION": 11,
+        "SHARPNESS": 9,
+        "CONTRAST": 10
+    },
+    "ultramax400": {
+        "label": "UltraMax 400",
+        "R_COLOR": 106,
+        "G_COLOR": 100,
+        "B_COLOR": 94,
+        "HUE": 12,
+        "SATURATION": 13,
+        "SHARPNESS": 9,
+        "CONTRAST": 11
+    },
+    "superia400": {
+        "label": "Superia 400",
+        "R_COLOR": 100,
+        "G_COLOR": 99,
+        "B_COLOR": 101,
+        "HUE": 13,
+        "SATURATION": 6,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "fuji400h": {
+        "label": "Fuji 400H",
+        "R_COLOR": 88,
+        "G_COLOR": 103,
+        "B_COLOR": 112,
+        "HUE": 9,
+        "SATURATION": 6,
+        "SHARPNESS": 8,
+        "CONTRAST": 8
+    },
+    "velvia50": {
+        "label": "Velvia 50",
+        "R_COLOR": 95,
+        "G_COLOR": 110,
+        "B_COLOR": 106,
+        "HUE": 10,
+        "SATURATION": 13,
+        "SHARPNESS": 11,
+        "CONTRAST": 13
+    },
+    "provia100f": {
+        "label": "Provia 100F",
+        "R_COLOR": 98,
+        "G_COLOR": 102,
+        "B_COLOR": 103,
+        "HUE": 10,
+        "SATURATION": 13,
+        "SHARPNESS": 11,
+        "CONTRAST": 12
+    },
+    "ektachrome": {
+        "label": "Ektachrome",
+        "R_COLOR": 90,
+        "G_COLOR": 105,
+        "B_COLOR": 110,
+        "HUE": 12,
+        "SATURATION": 12,
+        "SHARPNESS": 10,
+        "CONTRAST": 11
+    },
+    "ektachrome_cyan": {
+        "label": "EK Cyan 冷调",
+        "R_COLOR": 88,
+        "G_COLOR": 112,
+        "B_COLOR": 125,
+        "HUE": 13,
+        "SATURATION": 15,
+        "SHARPNESS": 12,
+        "CONTRAST": 14
+    },
+    "kodachrome64": {
+        "label": "Kodachrome",
+        "R_COLOR": 112,
+        "G_COLOR": 99,
+        "B_COLOR": 88,
+        "HUE": 12,
+        "SATURATION": 17,
+        "SHARPNESS": 11,
+        "CONTRAST": 13
+    },
+    "trix400": {
+        "label": "TriX 400 暖调",
+        "R_COLOR": 107,
+        "G_COLOR": 100,
+        "B_COLOR": 95,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 12,
+        "CONTRAST": 12
+    },
+    "hp5": {
+        "label": "HP5 粗颗粒",
+        "R_COLOR": 101,
+        "G_COLOR": 100,
+        "B_COLOR": 99,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 7,
+        "CONTRAST": 13
+    },
+    "delta3200": {
+        "label": "Delta 3200 粗犷",
+        "R_COLOR": 100,
+        "G_COLOR": 100,
+        "B_COLOR": 100,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 6,
+        "CONTRAST": 17
+    },
+    "monowarm": {
+        "label": "暖调 棕褐",
+        "R_COLOR": 112,
+        "G_COLOR": 100,
+        "B_COLOR": 88,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 10,
+        "CONTRAST": 11
+    },
+    "monocool": {
+        "label": "冷调 青蓝",
+        "R_COLOR": 88,
+        "G_COLOR": 100,
+        "B_COLOR": 114,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 10,
+        "CONTRAST": 13
+    },
+    "cine_teal": {
+        "label": "Cine Teal",
+        "R_COLOR": 89,
+        "G_COLOR": 104,
+        "B_COLOR": 110,
+        "HUE": 12,
+        "SATURATION": 11,
+        "SHARPNESS": 8,
+        "CONTRAST": 12
+    },
+    "xpro": {
+        "label": "X-Pro 交叉",
+        "R_COLOR": 110,
+        "G_COLOR": 103,
+        "B_COLOR": 88,
+        "HUE": 15,
+        "SATURATION": 15,
+        "SHARPNESS": 10,
+        "CONTRAST": 14
+    },
+    "ektar100": {
+        "label": "Ektar 100",
+        "R_COLOR": 115,
+        "G_COLOR": 100,
+        "B_COLOR": 85,
+        "HUE": 11,
+        "SATURATION": 14,
+        "SHARPNESS": 12,
+        "CONTRAST": 12
+    },
+    "colorplus200": {
+        "label": "ColorPlus 200",
+        "R_COLOR": 112,
+        "G_COLOR": 102,
+        "B_COLOR": 88,
+        "HUE": 12,
+        "SATURATION": 10,
+        "SHARPNESS": 8,
+        "CONTRAST": 9
+    },
+    "proimage100": {
+        "label": "ProImage 100",
+        "R_COLOR": 112,
+        "G_COLOR": 100,
+        "B_COLOR": 89,
+        "HUE": 11,
+        "SATURATION": 9,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "portra160": {
+        "label": "Portra 160",
+        "R_COLOR": 105,
+        "G_COLOR": 100,
+        "B_COLOR": 95,
+        "HUE": 10,
+        "SATURATION": 8,
+        "SHARPNESS": 10,
+        "CONTRAST": 8
+    },
+    "c200": {
+        "label": "Fuji C200",
+        "R_COLOR": 97,
+        "G_COLOR": 103,
+        "B_COLOR": 103,
+        "HUE": 12,
+        "SATURATION": 10,
+        "SHARPNESS": 8,
+        "CONTRAST": 8
+    },
+    "vista200": {
+        "label": "Vista 200",
+        "R_COLOR": 107,
+        "G_COLOR": 100,
+        "B_COLOR": 93,
+        "HUE": 12,
+        "SATURATION": 14,
+        "SHARPNESS": 8,
+        "CONTRAST": 10
+    },
+    "velvia100": {
+        "label": "Velvia 100",
+        "R_COLOR": 93,
+        "G_COLOR": 108,
+        "B_COLOR": 108,
+        "HUE": 10,
+        "SATURATION": 14,
+        "SHARPNESS": 11,
+        "CONTRAST": 13
+    },
+    "astia100f": {
+        "label": "Astia 100F",
+        "R_COLOR": 100,
+        "G_COLOR": 103,
+        "B_COLOR": 100,
+        "HUE": 11,
+        "SATURATION": 9,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "e100": {
+        "label": "Ektachrome E100",
+        "R_COLOR": 94,
+        "G_COLOR": 103,
+        "B_COLOR": 107,
+        "HUE": 11,
+        "SATURATION": 9,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "cinestill800t": {
+        "label": "CineStill 800T",
+        "R_COLOR": 89,
+        "G_COLOR": 104,
+        "B_COLOR": 111,
+        "HUE": 13,
+        "SATURATION": 12,
+        "SHARPNESS": 7,
+        "CONTRAST": 10
+    },
+    "vision250d": {
+        "label": "Vision3 250D",
+        "R_COLOR": 102,
+        "G_COLOR": 101,
+        "B_COLOR": 98,
+        "HUE": 11,
+        "SATURATION": 7,
+        "SHARPNESS": 8,
+        "CONTRAST": 9
+    },
+    "acros100": {
+        "label": "Acros 冷调",
+        "R_COLOR": 95,
+        "G_COLOR": 100,
+        "B_COLOR": 106,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 13,
+        "CONTRAST": 9
+    },
+    "lomo800": {
+        "label": "Lomo 800",
+        "R_COLOR": 104,
+        "G_COLOR": 100,
+        "B_COLOR": 96,
+        "HUE": 13,
+        "SATURATION": 15,
+        "SHARPNESS": 8,
+        "CONTRAST": 11
+    },
+    "kodak_gold400": {
+        "label": "Gold 400",
+        "R_COLOR": 114,
+        "G_COLOR": 100,
+        "B_COLOR": 86,
+        "HUE": 13,
+        "SATURATION": 12,
+        "SHARPNESS": 9,
+        "CONTRAST": 11
+    },
+    "reala100": {
+        "label": "Reala 100",
+        "R_COLOR": 93,
+        "G_COLOR": 102,
+        "B_COLOR": 108,
+        "HUE": 11,
+        "SATURATION": 15,
+        "SHARPNESS": 10,
+        "CONTRAST": 9
+    },
+    "fuji9000": {
+        "label": "Fuji 9000",
+        "R_COLOR": 101,
+        "G_COLOR": 101,
+        "B_COLOR": 99,
+        "HUE": 12,
+        "SATURATION": 9,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "velvia50_land": {
+        "label": "Velvia 50 风光",
+        "R_COLOR": 91,
+        "G_COLOR": 112,
+        "B_COLOR": 109,
+        "HUE": 10,
+        "SATURATION": 16,
+        "SHARPNESS": 12,
+        "CONTRAST": 14
+    },
+    "sensia100": {
+        "label": "Sensia 100",
+        "R_COLOR": 101,
+        "G_COLOR": 102,
+        "B_COLOR": 99,
+        "HUE": 11,
+        "SATURATION": 10,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "elitechrome100": {
+        "label": "EliteChrome 100",
+        "R_COLOR": 97,
+        "G_COLOR": 104,
+        "B_COLOR": 103,
+        "HUE": 11,
+        "SATURATION": 10,
+        "SHARPNESS": 11,
+        "CONTRAST": 11
+    },
+    "velvia100f": {
+        "label": "Velvia 100F",
+        "R_COLOR": 99,
+        "G_COLOR": 106,
+        "B_COLOR": 102,
+        "HUE": 10,
+        "SATURATION": 17,
+        "SHARPNESS": 11,
+        "CONTRAST": 13
+    },
+    "tmax100": {
+        "label": "T-MAX 100 锐利",
+        "R_COLOR": 100,
+        "G_COLOR": 100,
+        "B_COLOR": 100,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 15,
+        "CONTRAST": 11
+    },
+    "panf50": {
+        "label": "Pan F 极细",
+        "R_COLOR": 99,
+        "G_COLOR": 100,
+        "B_COLOR": 102,
+        "HUE": 10,
+        "SATURATION": 0,
+        "SHARPNESS": 15,
+        "CONTRAST": 7
+    },
+    "vision500t": {
+        "label": "Vision3 500T",
+        "R_COLOR": 93,
+        "G_COLOR": 102,
+        "B_COLOR": 107,
+        "HUE": 13,
+        "SATURATION": 16,
+        "SHARPNESS": 8,
+        "CONTRAST": 10
+    },
+    "cinestill50d": {
+        "label": "CineStill 50D",
+        "R_COLOR": 100,
+        "G_COLOR": 101,
+        "B_COLOR": 100,
+        "HUE": 11,
+        "SATURATION": 16,
+        "SHARPNESS": 9,
+        "CONTRAST": 10
+    },
+    "teal_orange": {
+        "label": "青橙",
+        "R_COLOR": 106,
+        "G_COLOR": 97,
+        "B_COLOR": 107,
+        "HUE": 14,
+        "SATURATION": 13,
+        "SHARPNESS": 10,
+        "CONTRAST": 12
+    },
+    "warm_vintage": {
+        "label": "暖旧",
+        "R_COLOR": 110,
+        "G_COLOR": 100,
+        "B_COLOR": 88,
+        "HUE": 12,
+        "SATURATION": 9,
+        "SHARPNESS": 8,
+        "CONTRAST": 9
+    },
+    "cold_steel": {
+        "label": "冷峻",
+        "R_COLOR": 92,
+        "G_COLOR": 100,
+        "B_COLOR": 110,
+        "HUE": 11,
+        "SATURATION": 9,
+        "SHARPNESS": 11,
+        "CONTRAST": 12
+    },
+    "faded_film": {
+        "label": "褪色",
+        "R_COLOR": 102,
+        "G_COLOR": 100,
+        "B_COLOR": 102,
+        "HUE": 11,
+        "SATURATION": 6,
+        "SHARPNESS": 7,
+        "CONTRAST": 5
+    },
+    "highkey": {
+        "label": "高调",
+        "R_COLOR": 101,
+        "G_COLOR": 101,
+        "B_COLOR": 101,
+        "HUE": 10,
+        "SATURATION": 8,
+        "SHARPNESS": 9,
+        "CONTRAST": 3
+    },
+    "lowkey": {
+        "label": "低调",
+        "R_COLOR": 99,
+        "G_COLOR": 99,
+        "B_COLOR": 99,
+        "HUE": 10,
+        "SATURATION": 11,
+        "SHARPNESS": 10,
+        "CONTRAST": 16
+    },
+    "sepia_vintage": {
+        "label": "棕褐",
+        "R_COLOR": 114,
+        "G_COLOR": 102,
+        "B_COLOR": 80,
+        "HUE": 13,
+        "SATURATION": 7,
+        "SHARPNESS": 8,
+        "CONTRAST": 11
+    },
+    "bleach_bypass": {
+        "label": "漂白",
+        "R_COLOR": 102,
+        "G_COLOR": 101,
+        "B_COLOR": 103,
+        "HUE": 11,
+        "SATURATION": 5,
+        "SHARPNESS": 13,
+        "CONTRAST": 16
+    },
+    "blue_hour": {
+        "label": "蓝调时刻",
+        "R_COLOR": 90,
+        "G_COLOR": 100,
+        "B_COLOR": 112,
+        "HUE": 12,
+        "SATURATION": 12,
+        "SHARPNESS": 9,
+        "CONTRAST": 10
+    },
+    "portra400vc": {
+        "label": "Portra 400VC",
+        "R_COLOR": 111,
+        "G_COLOR": 100,
+        "B_COLOR": 90,
+        "HUE": 11,
+        "SATURATION": 10,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "portra800_push": {
+        "label": "Portra 800 推1600",
+        "R_COLOR": 110,
+        "G_COLOR": 102,
+        "B_COLOR": 91,
+        "HUE": 11,
+        "SATURATION": 8,
+        "SHARPNESS": 8,
+        "CONTRAST": 9
+    },
+    "fuji_xtra400": {
+        "label": "Fuji X-TRA 400",
+        "R_COLOR": 98,
+        "G_COLOR": 102,
+        "B_COLOR": 102,
+        "HUE": 12,
+        "SATURATION": 7,
+        "SHARPNESS": 9,
+        "CONTRAST": 9
+    },
+    "fuji_venus800": {
+        "label": "Fuji Venus 800",
+        "R_COLOR": 99,
+        "G_COLOR": 100,
+        "B_COLOR": 101,
+        "HUE": 12,
+        "SATURATION": 12,
+        "SHARPNESS": 8,
+        "CONTRAST": 10
+    },
+    "fuji_superia1600": {
+        "label": "Superia 1600",
+        "R_COLOR": 99,
+        "G_COLOR": 100,
+        "B_COLOR": 102,
+        "HUE": 13,
+        "SATURATION": 11,
+        "SHARPNESS": 8,
+        "CONTRAST": 11
+    },
+    "fuji_natura1600": {
+        "label": "Natura 1600",
+        "R_COLOR": 100,
+        "G_COLOR": 101,
+        "B_COLOR": 100,
+        "HUE": 12,
+        "SATURATION": 8,
+        "SHARPNESS": 8,
+        "CONTRAST": 10
+    },
+    "agfa_vista100": {
+        "label": "Agfa Vista 100",
+        "R_COLOR": 103,
+        "G_COLOR": 100,
+        "B_COLOR": 97,
+        "HUE": 11,
+        "SATURATION": 13,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "ferrania_solaris400": {
+        "label": "Solaris 400",
+        "R_COLOR": 103,
+        "G_COLOR": 100,
+        "B_COLOR": 98,
+        "HUE": 12,
+        "SATURATION": 15,
+        "SHARPNESS": 9,
+        "CONTRAST": 11
+    },
+    "konica_centuria400": {
+        "label": "Centuria 400",
+        "R_COLOR": 102,
+        "G_COLOR": 102,
+        "B_COLOR": 98,
+        "HUE": 12,
+        "SATURATION": 14,
+        "SHARPNESS": 9,
+        "CONTRAST": 10
+    },
+    "rollei_cn200": {
+        "label": "Rollei CN 200",
+        "R_COLOR": 102,
+        "G_COLOR": 101,
+        "B_COLOR": 99,
+        "HUE": 11,
+        "SATURATION": 10,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "kodachrome25": {
+        "label": "Kodachrome 25",
+        "R_COLOR": 103,
+        "G_COLOR": 99,
+        "B_COLOR": 97,
+        "HUE": 12,
+        "SATURATION": 9,
+        "SHARPNESS": 13,
+        "CONTRAST": 14
+    },
+    "fuji_sensia200": {
+        "label": "Sensia 200",
+        "R_COLOR": 99,
+        "G_COLOR": 102,
+        "B_COLOR": 101,
+        "HUE": 11,
+        "SATURATION": 12,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "fuji_fortia": {
+        "label": "Fortia SP",
+        "R_COLOR": 96,
+        "G_COLOR": 110,
+        "B_COLOR": 104,
+        "HUE": 10,
+        "SATURATION": 17,
+        "SHARPNESS": 12,
+        "CONTRAST": 14
+    },
+    "agfachrome_ct100": {
+        "label": "Agfachrome CT100",
+        "R_COLOR": 102,
+        "G_COLOR": 100,
+        "B_COLOR": 99,
+        "HUE": 11,
+        "SATURATION": 14,
+        "SHARPNESS": 11,
+        "CONTRAST": 12
+    },
+    "agfachrome_rsx100": {
+        "label": "Agfachrome RSX100",
+        "R_COLOR": 103,
+        "G_COLOR": 99,
+        "B_COLOR": 98,
+        "HUE": 12,
+        "SATURATION": 16,
+        "SHARPNESS": 12,
+        "CONTRAST": 13
+    },
+    "vision3_50d": {
+        "label": "Vision3 50D",
+        "R_COLOR": 98,
+        "G_COLOR": 101,
+        "B_COLOR": 102,
+        "HUE": 11,
+        "SATURATION": 12,
+        "SHARPNESS": 10,
+        "CONTRAST": 10
+    },
+    "fuji_eterna500": {
+        "label": "Eterna 500T",
+        "R_COLOR": 97,
+        "G_COLOR": 101,
+        "B_COLOR": 103,
+        "HUE": 12,
+        "SATURATION": 7,
+        "SHARPNESS": 7,
+        "CONTRAST": 8
+    }
+  }
+}
