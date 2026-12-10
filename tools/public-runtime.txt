@@ -185,3 +185,12 @@ tools/wsl_paths.py
 tools/chroma_style.py
 tools/session_stock.py
 tools/build_hook_modules.py
+runtime/chroma_pair.h
+runtime/manual_lens_wifi_patch.h
+runtime/nx500_color_math.h
+runtime/nx500_color_operator.h
+runtime/nx500_contrast_math.h
+runtime/nx500_contrast_operator.h
+runtime/nx500_rgb_math.h
+runtime/nx500_sharpness_math.h
+runtime/sharpness_native.h
