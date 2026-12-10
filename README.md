@@ -2,17 +2,17 @@
 
 简体中文 · [使用指南](docs/USER_GUIDE.md) · [技术架构](docs/ARCHITECTURE.md) · [NXConnect](docs/NXCONNECT.md) · [更新日志](mod/nxconnect/CHANGELOG.md)
 
-<p>
-  <img src="docs/assets/logo.png" width="140" alt="NX300M Mod Logo" />
+<p align="center">
+  <img src="docs/assets/logo.png" width="128" alt="NX300M Mod Logo" />
 </p>
 
 <h1>NX300M Mod &amp; NXConnect</h1>
 
-<p>
+<p align="center">
   <strong>📷 机内 3D LUT · Wi-Fi 实时取景 · 无线遥控 · 手机显影 · Windows 工作台</strong>
 </p>
 
-<p>
+<p align="center">
   📥 <a href="https://github.com/YeJianbo/nx300m-mod/releases"><strong>下载最新版</strong></a>
   &nbsp;·&nbsp;
   📖 <a href="docs/INSTALL.md"><strong>安装与升级</strong></a>
@@ -20,29 +20,15 @@
   💬 <a href="https://github.com/YeJianbo/nx300m-mod/issues"><strong>反馈 Bug / 提建议</strong></a>
 </p>
 
-<p>
-  
-  
-  
-  
+<p align="center">
+  <img src="https://img.shields.io/badge/Camera-NX300M%201.15%20%2B%20MFW-20C997?style=flat-square&logo=samsung&logoColor=white" height="20" alt="Camera" />&nbsp;<img src="https://img.shields.io/badge/Android-7.0%2B%20(SDK%2035)-20C997?style=flat-square&logo=android&logoColor=white" height="20" alt="Android" />&nbsp;<img src="https://img.shields.io/badge/NXConnect-v0.23.2-00BCD4?style=flat-square" height="20" alt="NXConnect" />&nbsp;<img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" height="20" alt="License" />
 </p>
 
-<p>
-  
-  
-  
+<p align="center">
+  <img src="https://img.shields.io/github/v/release/LOCAL_REDACTED/nx300m-mod?include_prereleases&style=flat-square&color=20C997&label=release" height="20" alt="Release" />&nbsp;<img src="https://img.shields.io/github/downloads/LOCAL_REDACTED/nx300m-mod/total?style=flat-square&color=00BCD4&label=downloads" height="20" alt="Downloads" />&nbsp;<img src="https://img.shields.io/badge/LUT%20Engine-9%C2%B3%C3%9710--bit%20D4%20%2B%208%20Tune-20C997?style=flat-square" height="20" alt="LUT Engine" />&nbsp;<img src="https://img.shields.io/github/commit-activity/m/LOCAL_REDACTED/nx300m-mod?style=flat-square&color=20C997&label=commit%20activity" height="20" alt="Commit Activity" />&nbsp;<img src="https://img.shields.io/github/stars/LOCAL_REDACTED/nx300m-mod?style=flat-square&color=00BCD4&label=stars" height="20" alt="Stars" />
 </p>
 
-<p>
-  
-  
-</p>
-
-<p>
-  原厂机身没有 3D LUT · Wi-Fi 慢且缺现代手机客户端 · 多项拍摄参数被藏住 — 这套开源工具链一次补齐 ✨
-</p>
-
-<p>
+<p align="center">
   <img src="docs/assets/hero-banner.png" width="100%" alt="NX300M Mod 与 NXConnect 功能预览" />
 </p>
 
@@ -53,37 +39,25 @@
 
 ---
 
-## ✨ 解决了哪些痛点
-
-| 痛点 | 本项目方案 | 对应入口 |
-| --- | --- | --- |
-| 原厂无机内 3D LUT 与胶片直出 | 接入 9³×10-bit 硬件 D4 色彩表与 S2 实时取景预览，支持 8 维调色与 68 条配方 | [LUT 面板指南](docs/LUT_PANEL.md) |
-| 每次开关/装卸要拔卡且怕冲掉数据 | SD 卡启动、RAM 盘运行；支持原厂设置植入 `NXMOD` 按需拉起，升级自动保留 LUT 与分组 | [安装、升级与卸载](docs/INSTALL.md) |
-| 热点名称统一、连接老是重输密码 | MAC 派生唯一 SSID（支持自定义）、热点密码/HTTP 鉴权独立开关、手机端扫码直连 + 记住密码 | [手机连接与热点](docs/USER_GUIDE.md) |
-| 5G Wi-Fi 传输偏慢、遥控黑屏无提示 | 2.4G/5G 全开 `wmm_enabled=1` + 40MHz + 128K 发送缓冲；支持 480×720 硬件流自动旋正与 503 诊断 | [网页遥控与接口](docs/REMOTE.md) |
-| 相册下载进度靠通知且视频进度不动 | App 内实时下载队列面板（文件名/速度/字节级平滑进度条）、静音节流通知、SRW 并行显影 | [NXConnect 手册](docs/NXCONNECT.md) |
-
----
-
-## 📸 核心能力
+## 📸 核心功能
 
 ### 1. 相机端（ARM 运行时 + 机内 UI）
-- **多种唤起与按需菜单入口**：普通取景下**短按 `Custom`** 打开 LUT 面板，**长按 `Custom`** 进入 MOD 主菜单，支持自定义机顶 `Wi-Fi` 键绑定；新版已支持在原厂设置菜单第 24 项植入 **`NXMOD`** 入口并按需唤醒服务。
-- **4 套机内 LUT 面板主题**：提供 **全屏参考图**（支持点击换图/长按对比原图）、**悬浮·原版**、**悬浮·胶片轮播** 与 **悬浮·精简轮播**，可选开关轮播动效。
-- **硬件 3D LUT + 8 维微调**：支持 `-10..+10` 亮度/对比度/饱和度/色温/色调/阴影/高光微调及 `0%..100%` 强度，内置 **「预览开/关」** 与一键 **「关闭 LUT」** 恢复原厂；**RAW (SRW) 传感器原片绝不改动**。
-- **机身增强与配方扩展**：支持 **68 条** 7 维原厂色彩配方、ISO 步长/扩展、最快快门上限、模式拨盘锁定、切档动画开关与手动镜头焦距/型号记录。
-- **独立热点与无线安全**：默认按本机 MAC 生成 `NX300M-XXXX`（可自定义与重置），支持 **WPA2 / 开放网络切换** 与 **独立 HTTP 连接鉴权开关**；开启热点即展示配对二维码，5 GHz 支持 20/40 MHz + WMM 聚合与省电关闭。
+- **唤起与按需入口**：取景下**短按 `Custom`** 打开 LUT 面板，**长按 `Custom`** 进入 MOD 主菜单，支持自定义机顶 `Wi-Fi` 键绑定；支持在原厂设置菜单第 24 项植入 **`NXMOD`** 入口按需拉起服务。
+- **4 套机内 LUT 面板主题**：提供 **全屏参考图**、**悬浮·原版**、**悬浮·胶片轮播** 与 **悬浮·精简轮播**，可选开关轮播动效。
+- **硬件 3D LUT + 8 项微调**：接入 `9³×10-bit` D4 硬件色彩表与 S2 实时取景预览，支持 `-10..+10` 亮度/对比度/饱和度/色温/色调/阴影/高光及 `0%..100%` 强度，提供一键 **「预览开/关」** 与 **「关闭 LUT」**；**RAW (SRW) 原片绝不改动**。
+- **自备 LUT 与机身增强**：公开仓库仅附带原创 [Hard Mono](looks/nx300-hard-mono/) 示例（**个人与第三方 LUT 不随仓库上传**，需通过工作台或手机端自行导入 `.cube` / `.vlt`）；另支持 ISO 步长/扩展、最快快门上限、模式拨盘锁定、切档动画开关与手动镜头焦距/型号记录。
+- **独立热点与无线安全**：按本机 MAC 派生唯一 SSID（支持自定义与重置），支持 **WPA2 / 开放网络切换** 与 **独立 HTTP 连接鉴权开关**；开启热点即展示配对二维码，5 GHz 支持 20/40 MHz + WMM 聚合与省电关闭。
 
 ### 2. NXConnect Android 客户端（v0.23.2）
 - **扫码连接与密码记忆**：内建 CameraX + ZXing 二维码扫描器，扫相机热点二维码一键入网；按 SSID 持久化记忆 Wi-Fi 密码与 HTTP 连接密钥，重连免重复输入。
 - **实时遥控与纯叠层 OSD**：`/liveview.mjpg` 硬件 JPEG 流配合 `overlay=1` 透明 X11 菜单叠加，支持触屏遥控、实体按键映射、全屏监看及画质切换热重启。
-- **App 内可视化下载队列**：顶部队列徽标 + 底部实时传输条 + 详情弹窗，显示单文件文件名、实时速率、字节级平滑千分比进度条，支持取消/重试失败/清除已完成；系统通知静音防抽风。
-- **一键 LUT 切换、7 项微调与三端库管理**：遥控设置栏顶部常驻 LUT 切换与 7 项微调滑块；**手机本地 / 在线相机 / 读卡器**三端全支持 `.cube`/`.zip` 导入导出、6 种排序、自定义分组管理与收藏置顶。
+- **App 内下载队列面板**：顶部队列徽标 + 底部实时传输条 + 详情弹窗，展示文件名、实时速率与字节级平滑千分比进度条，支持单条取消、重试失败与清除已完成。
+- **快捷 LUT 切换、7 项微调与三端库管理**：遥控设置栏顶部支持快捷 LUT 切换与 7 项微调滑块；手机本地、在线相机与读卡器均支持 `.cube` / `.zip` 导入导出、多维排序、自定义分组与收藏置顶。
 - **RAW 机外显影与 EXIF 写入**：RAW + JPEG 合并展示，集成多线程 LibRaw + 纯 Float 3D LUT 并行显影，导出副本自动写入手动镜头型号与等效焦距。
 
 ### 3. Windows 图形工具与 LUT 工作台（`NX300M-MOD.exe`）
-- **一键管理 SD 卡**：新卡安装、老用户从 `preview.8` 起无损检查升级并自动本地备份、彻底卸载并归档备份目录、一键本地打包故障日志。
-- **可视化 LUT 工作台**：拖放导入 `.cube` / `.vlt` / `.zip` 批量转码为相机 9³ D4 色彩表，左右分屏实图对比预览，支持分组、收藏与重命名；随包附带 **5 款 CC0 原创风格**（Hard Mono、暖阳、晴蓝、柔彩、冷夜）。
+- **SD 卡管理**：支持新卡安装、从 `preview.8` 起无损升级并本地备份、卸载清理与本地打包故障日志。
+- **LUT 工作台**：导入 `.cube` / `.vlt` / `.zip` 批量转为相机 `9³` D4 色彩表，分屏对比预览并管理分组、收藏与重命名。
 
 ---
 
@@ -135,7 +109,7 @@ python tools/build_remote.py
 | `mod/deployment/` | SD 卡启动、`ram-stage` 内存部署、热点配置与原厂服务脚本 |
 | `mod/nxconnect/` | NXConnect Android 客户端源码、LibRaw/LUT 显影原生层与单测 |
 | `tools/` | Windows 安装器与 LUT 工作台源码、固件打包脚本、ARM VM 探针与测试集 |
-| `docs/`、`looks/` | 使用说明、架构逆向文档、多模块许可及开源风格示例 |
+| `docs/`、`looks/` | 使用说明、架构文档、多模块许可及原创风格示例 |
 
 </details>
 
