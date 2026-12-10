@@ -450,6 +450,7 @@ object CameraDiscovery {
             model = MiniJson.strAny(o, "model", "camera", "modelName"),
             firmware = MiniJson.strAny(o, "fw_ver", "firmware", "version", "firmwareVersion"),
             mac = MiniJson.strAny(o, "mac", "macAddress", "mac_address"),
+            instanceId = MiniJson.str(o, "instance_id"),
             raw = text,
         )
     } catch (e: Exception) {

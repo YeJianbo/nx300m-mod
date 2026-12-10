@@ -26,6 +26,10 @@
     <uses-permission android:name="android.permission.NFC" />
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
+    <!-- 二维码扫码配对：相机权限可拒绝，拒绝时只是不能用扫码入口 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
     <!-- Android 13+ 分媒体权限；API 29-32 用 WRITE_EXTERNAL_STORAGE 落盘 DCIM -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
@@ -68,6 +72,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/vnd.wfa.wsc" />
             </intent-filter>
+            <!-- NX300/NX300M 原厂标签：MIME 记录的 payload 就是相机 AP SSID，不含密码 -->
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/com.samsungimaging.connectionmanager" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.nfc.action.NDEF_DISCOVERED" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -76,6 +86,12 @@
         </activity>
 
         <activity android:name=".ui.AboutActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
+        <activity
+            android:name=".ui.QrScanActivity"
+            android:exported="false"
+            android:parentActivityName=".ui.MainActivity"
+            android:screenOrientation="portrait"
+            tools:ignore="DiscouragedApi,LockedOrientationActivity" />
         <activity android:name=".ui.ConnectionHelpActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
         <activity android:name=".ui.CameraSettingsActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
         <activity android:name=".ui.ModManagerActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />

@@ -20,7 +20,7 @@ static struct thread before[MAX_THREADS], after[MAX_THREADS];
  * 1.15 ELF. Runtime executable bytes are checked separately below. */
 struct sha { uint32_t h[8]; unsigned char block[64]; unsigned fill; uint64_t bytes; };
 static uint32_t rotr(uint32_t x, unsigned n) { return x>>n | x<<(32-n); }
-static void sha_block(struct sha *s) {
+static void sha_block(struct sha *s, const unsigned char *block) {
     static const uint32_t k[64]={
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
         0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -31,8 +31,8 @@ static void sha_block(struct sha *s) {
         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
     uint32_t w[64],a=s->h[0],b=s->h[1],c=s->h[2],d=s->h[3],e=s->h[4],f=s->h[5],g=s->h[6],h=s->h[7];
-    for(unsigned i=0;i<16;i++) w[i]=(uint32_t)s->block[4*i]<<24 | (uint32_t)s->block[4*i+1]<<16 |
-        (uint32_t)s->block[4*i+2]<<8 | s->block[4*i+3];
+    for(unsigned i=0;i<16;i++) w[i]=(uint32_t)block[4*i]<<24 | (uint32_t)block[4*i+1]<<16 |
+        (uint32_t)block[4*i+2]<<8 | block[4*i+3];
     for(unsigned i=16;i<64;i++) {uint32_t x=w[i-15],y=w[i-2];w[i]=w[i-16]+(rotr(x,7)^rotr(x,18)^(x>>3))+w[i-7]+(rotr(y,17)^rotr(y,19)^(y>>10));}
     for(unsigned i=0;i<64;i++) {uint32_t t=h+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i];
         uint32_t u=(rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b)^(a&c)^(b&c));h=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;}
@@ -43,9 +43,11 @@ static void sha_feed(struct sha *s,const void *data,unsigned n) {
     if(s->fill) {
         unsigned take=64-s->fill;if(take>n)take=n;
         memcpy(s->block+s->fill,p,take);s->fill+=take;p+=take;n-=take;
-        if(s->fill==64){sha_block(s);s->fill=0;}
+        if(s->fill==64){sha_block(s,s->block);s->fill=0;}
     }
-    while(n>=64) {memcpy(s->block,p,64);sha_block(s);p+=64;n-=64;}
+    /* Full blocks go straight to compression; only a partial tail is
+     * staged through s->block. */
+    while(n>=64) {sha_block(s,p);p+=64;n-=64;}
     if(n){memcpy(s->block,p,n);s->fill=n;}
 }
 static int file_hash(int fd,unsigned size,const char *expected) {
@@ -427,7 +429,7 @@ static int syscall_stop(struct stopped *s,uint32_t expected_pc,struct deferred_s
     }
 }
 static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint32_t a[6],uint32_t *result) {
-    struct arm_regs original,call,check={0},entry={0};
+    struct arm_regs original,call,check;
     if(!s->stopped||ptrace(PTRACE_GETREGS,s->tid,NULL,&original)<0)return 0;
     unsigned char vfp[272]={0},vfp_after[272]={0};
     if(ptrace((enum __ptrace_request)27,s->tid,NULL,vfp)<0){fprintf(stderr,"Cannot preserve ARM VFP state.\n");return 0;}
@@ -435,13 +437,9 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
     call.r[7]=nr;call.r[15]=svc;call.r[16]=(original.r[16]&~(1U<<5));call.r[17]=a[0];
     struct deferred_sig deferred[MAX_DEFERRED_SIGS];
     unsigned ndeferred=0;
-    const char *phase="setup";
-    int timed_out=0,have_check=0;
+    int timed_out=0;
     if(s->event==0&&s->signal>0&&s->signal!=(SIGTRAP|0x80)){
-        if(!deferrable_signal(s->signal)){
-            fprintf(stderr,"Remote syscall %u failed: tid=%u phase=setup pending_sig=%d\n",nr,s->tid,s->signal);
-            return 0;
-        }
+        if(!deferrable_signal(s->signal))return 0;
         struct deferred_sig *d=&deferred[ndeferred++];
         d->sig=s->signal;
         d->has_info=ptrace(PTRACE_GETSIGINFO,s->tid,NULL,&d->info)==0;
@@ -450,33 +448,22 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
     int ok=ptrace(PTRACE_SETOPTIONS,s->tid,NULL,(void*)(long)PTRACE_O_TRACESYSGOOD)==0&&
            ptrace(PTRACE_SETREGS,s->tid,NULL,&call)==0;
     if(ok){
-        phase="enter";
-        ok=syscall_stop(s,svc,deferred,&ndeferred,&timed_out);
-        if(ok){
-            ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
-            if(ok){have_check=1;entry=check;ok=check.r[7]==nr&&check.r[15]==svc+4;}
-        }
+        ok=syscall_stop(s,svc,deferred,&ndeferred,&timed_out)&&
+           ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0&&check.r[7]==nr&&check.r[15]==svc+4;
+#ifdef __arm__
+#ifndef PTRACE_SET_SYSCALL
+#define PTRACE_SET_SYSCALL 23
+#endif
+        /* Threads interrupted out of ERESTARTSYS syscalls (e.g. futex) stop at
+         * svc+0 before userspace restart; sync the kernel syscall slot on entry. */
+        if(ok&&ptrace((enum __ptrace_request)PTRACE_SET_SYSCALL,s->tid,NULL,(void*)(uintptr_t)nr)<0&&
+           errno!=EIO&&errno!=EINVAL)ok=0;
+#endif
     }
     if(ok){
-        phase="exit";have_check=0;
-        ok=syscall_stop(s,svc+4,deferred,&ndeferred,&timed_out);
-        if(ok){
-            ok=ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
-            if(ok){have_check=1;*result=check.r[0];}
-        }
-    }
-    if(!ok){
-        int saved_errno=errno;
-        if(!have_check&&s->stopped)(void)ptrace(PTRACE_GETREGS,s->tid,NULL,&check);
-        fprintf(stderr,"Remote syscall %u failed: tid=%u phase=%s timed_out=%d stopped=%d deferred=%u "
-                "original pc=%08x r0=%08x r7=%u orig_r0=%08x; entry pc=%08x r0=%08x r7=%u orig_r0=%08x; "
-                "latest pc=%08x r0=%08x r7=%u orig_r0=%08x sig=%d event=%d errno=%d\n",
-                nr,s->tid,phase,timed_out,s->stopped,ndeferred,
-                original.r[15],original.r[0],original.r[7],original.r[17],
-                entry.r[15],entry.r[0],entry.r[7],entry.r[17],
-                check.r[15],check.r[0],check.r[7],check.r[17],
-                s->signal,s->event,saved_errno);
-        errno=saved_errno;
+        ok=syscall_stop(s,svc+4,deferred,&ndeferred,&timed_out)&&
+           ptrace(PTRACE_GETREGS,s->tid,NULL,&check)==0;
+        if(ok)*result=check.r[0];
     }
     (void)timed_out;
     if(!s->stopped){transaction_poisoned=1;return 0;}
@@ -534,3 +521,5 @@ static int remote_syscall(struct stopped *s,uint32_t svc,unsigned nr,const uint3
 }
 static int kernel_error(uint32_t v){return v>=0xfffff001U;}
 #endif
+
+

@@ -45,6 +45,12 @@ static int nx_shm_err_handler(Display *dpy, XErrorEvent *ev) {
  * The counters separate damage detection, software rasterization and the
  * rotated XImage upload so a slow frame can be attributed instead of guessed. */
 static int nx_cpu_timing;
+/* Trace-only accounting for one whole UI rebuild: how many width() calls the
+ * frame made and how much time they cost, next to the per-block timings the
+ * panel emits in PANEL_UI. */
+static unsigned long long nx_cpu_measure_calls, nx_cpu_measure_runes;
+/* Trace-only: glyphs that had to be rasterized again, i.e. cache thrash. */
+static unsigned long long nx_cpu_glyph_rasterized, nx_cpu_glyph_us;
 static unsigned long long nx_cpu_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
@@ -61,6 +67,7 @@ struct nx_cpu_glyph {
 typedef struct XFont {
     FT_Library library;
     FT_Face ft;
+    unsigned serial;
     void *mapping;
     size_t mapping_size;
     FT_Face latin;
@@ -141,6 +148,7 @@ typedef struct XSurface {
     unsigned long long last_damage_us, last_raster_us, last_upload_us;
     unsigned long long last_rotate_us, last_put_us, last_flush_us;
     unsigned long long last_raster_pixels, last_upload_pixels;
+    unsigned long long last_changed_pixels, last_fill_rows;
     struct nx_cpu_frame previous,current;
     struct nx_cpu_box damage_rects[NX_CPU_MAX_DAMAGE];
     int damage_count;
@@ -186,6 +194,7 @@ static struct nx_cpu_glyph *nx_cpu_get_glyph(XFont *font, nk_rune rune) {
     if(slot->valid&&slot->rune<128u&&font->ascii[slot->rune]==slot)font->ascii[slot->rune]=NULL;
     free(slot->coverage);memset(slot,0,sizeof *slot);
     slot->rune=rune;slot->used=++font->clock;slot->valid=1;
+    unsigned long long glyph_probe=nx_cpu_timing?nx_cpu_us():0;
     if(rune<128u)font->ascii[rune]=slot;
     const FT_Int32 flags=FT_LOAD_RENDER|FT_LOAD_TARGET_NORMAL;
     FT_Face face=font->ft;
@@ -195,6 +204,7 @@ static struct nx_cpu_glyph *nx_cpu_get_glyph(XFont *font, nk_rune rune) {
     FT_GlyphSlot glyph=face->glyph;FT_Bitmap *bitmap=&glyph->bitmap;
     slot->advance=glyph->advance.x>>6;slot->left=glyph->bitmap_left;slot->top=glyph->bitmap_top;
     slot->w=bitmap->width;slot->h=bitmap->rows;
+    if(nx_cpu_timing&&slot->w&&slot->h)nx_cpu_glyph_rasterized++;
     if(!slot->w||!slot->h)return slot;
     slot->coverage=malloc((size_t)slot->w*slot->h);
     if(!slot->coverage)return slot;
@@ -204,8 +214,13 @@ static struct nx_cpu_glyph *nx_cpu_get_glyph(XFont *font, nk_rune rune) {
             slot->coverage[(size_t)y*slot->w+x]=bitmap->pixel_mode==FT_PIXEL_MODE_MONO?
                 ((row[x>>3]&(0x80>>(x&7)))?255:0):row[x];
     }
+    if(nx_cpu_timing)nx_cpu_glyph_us+=nx_cpu_us()-glyph_probe;
     return slot;
 }
+/* Counters for one UI rebuild: how many width() calls the frame made and how
+ * many runes they walked, plus glyphs that had to be rasterized again. Counts
+ * are deterministic; per-call wall time is not, because a shared host preempts
+ * the measured region at random and inflates whichever call is in flight. */
 static float nx_cpu_text_width(nk_handle handle, float height, const char *text, int length) {
     XFont *font = handle.ptr; int advance = 0, offset = 0; nk_rune rune;
     (void)height;
@@ -222,6 +237,10 @@ static float nx_cpu_text_width(nk_handle handle, float height, const char *text,
             offset += nx_cpu_rune(text + offset, length - offset, &rune);
             advance += nx_cpu_get_glyph(font, rune)->advance;
         }
+    }
+    if (nx_cpu_timing) {
+        nx_cpu_measure_calls++;
+        nx_cpu_measure_runes += (unsigned long long)offset;
     }
     return (float)advance;
 }
@@ -436,6 +455,7 @@ static void nx_cpu_row_fill(XSurface *s,int y,int first,int last,struct nk_color
     if(first>=last)return;
     uint32_t word=nx_cpu_blend_word(background,c,s->translucent);
     uint32_t *row=s->pixels+(size_t)y*s->w;
+    s->last_fill_rows++;
     for(int i=first;i<last;i++)row[i]=word;
 }
 /* A command whose colour is fully transparent draws nothing, so it must not
@@ -748,6 +768,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
     if (s->present_failed) return;
     if (w!=s->w || h!=s->h) {s->present_failed=1;return;}
     int partial=changes_only&&s->image_valid&&!s->force_full;
+    s->last_changed_pixels=0;
     if (!partial) {
         if (!s->rotated_ready) {
             if (s->shm_ready && s->shm_pending_sync) { XSync(s->dpy, False); s->shm_pending_sync = 0; }
@@ -788,7 +809,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
         return;
     }
     struct nx_cpu_box puts[NX_CPU_MAX_DAMAGE]; int put_count=0;
-    unsigned long long upload_px=0;
+    unsigned long long upload_px=0,changed_px=0;
     int stride=s->image->bytes_per_line;
     char *base=s->image->data;
     if (s->shm_ready && s->shm_pending_sync) { XSync(s->dpy, False); s->shm_pending_sync = 0; }
@@ -808,7 +829,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
                     for (unsigned rx=rx0;rx<rx1;rx++,src-=w,dst++) {
                         uint32_t value=*src;
                         if(*dst==value)continue;
-                        *dst=value;
+                        *dst=value;changed_px++;
                         if(first_rx<0)first_rx=(int)rx;
                         last_rx=(int)rx;
                     }
@@ -831,6 +852,7 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
     if(nx_cpu_timing)s->last_rotate_us=rotated-started;
     s->image_valid=1;s->force_full=0;
     s->last_upload_pixels=upload_px;
+    s->last_changed_pixels=changed_px;
     if(!put_count){s->skipped_uploads++;return;}
     s->partial_uploads++;
     s->uploaded_pixels+=upload_px;
@@ -878,6 +900,16 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         nk_clear(&xlib.ctx);return;
     }
     s->rotated_ready=0;
+    /* Trace only: the boxes the command diff produced decide how much raster
+     * and upload work one paint really costs. */
+    if(nx_cpu_timing){
+        fprintf(stderr,"PANEL_DAMAGE count=%d",s->damage_count);
+        for(int k=0;k<s->damage_count;k++)
+            fprintf(stderr," %d,%d,%dx%d",s->damage_rects[k].left,s->damage_rects[k].top,
+                s->damage_rects[k].right-s->damage_rects[k].left,
+                s->damage_rects[k].bottom-s->damage_rects[k].top);
+        fputc('\n',stderr);
+    }
     /* Translucent surfaces clear damage boxes to fully transparent so the
      * hardware OSD shows liveview through them. The opaque path keeps the
      * exact previous background word. */
@@ -901,6 +933,7 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         break;
     }
     s->last_raster_pixels=0;
+    s->last_fill_rows=0;
     for(int k=0;k<s->damage_count;k++) {
         struct nx_cpu_box dmg=s->damage_rects[k];
         if(!covered_by_first) {

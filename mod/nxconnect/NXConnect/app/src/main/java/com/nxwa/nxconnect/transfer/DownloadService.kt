@@ -20,10 +20,15 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
+import android.os.SystemClock
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import com.nxwa.nxconnect.NxApp
 import com.nxwa.nxconnect.data.MediaEntry
 import com.nxwa.nxconnect.net.NxCamera
+import com.nxwa.nxconnect.ui.MainActivity
+import com.nxwa.nxconnect.ui.PhotoEdits
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,57 +36,94 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * 前台下载服务。
  *
- * 为什么用前台服务：一张 28MP JPG 有 4–8MB，相机热点下往往十几秒一张，
+ * 为什么用前台服务：一张 28MP JPG 有 4–8MB，视频往往上百 MB，相机热点下可能耗时数十秒，
  * 批量下载时用户会切走 App，后台普通协程会被系统杀掉。
  */
 class DownloadService : Service() {
 
+    private class TaskCancelledException : CancellationException("用户已取消下载")
+    private data class ActiveDownload(
+        val taskId: String,
+        val attempt: Long,
+        val target: MediaStoreWriter.Target,
+    )
+
     companion object {
-        private const val TAG = "NXDownload"
         private const val CHANNEL_ID = "nx_download"
         private const val NOTIF_ID = 4211
+        private const val COMPLETE_NOTIF_ID = 4212
+        private const val PROGRESS_MAX = 1000
+        private const val NOTIFY_MIN_INTERVAL_MS = 650L
 
+        const val ACTION_PROCESS_QUEUE = "com.nxwa.nxconnect.action.PROCESS_QUEUE"
         const val EXTRA_IP = "ip"
         const val EXTRA_FOLDER = "folder"
         const val EXTRA_NAMES = "names"
         const val EXTRA_PATHS = "paths"
         const val EXTRA_SIZES = "sizes"
 
-        fun start(ctx: Context, ip: String, entries: List<MediaEntry>, lensMetadata: String? = null) {
+        fun start(
+            ctx: Context,
+            ip: String,
+            cameraIdentity: String,
+            entries: List<MediaEntry>,
+            lensMetadata: String? = null,
+            groupLabelsByPath: Map<String, String?> = emptyMap(),
+        ) {
             if (entries.isEmpty()) return
             val actual = entries.distinctBy { it.relPath }
-            val i = Intent(ctx, DownloadService::class.java).apply {
-                putExtra(EXTRA_IP, ip)
-                putExtra(EXTRA_FOLDER, actual.first().folder)
-                putExtra(EXTRA_NAMES, actual.map { it.name }.toTypedArray())
-                putExtra(EXTRA_PATHS, actual.map { it.relPath }.toTypedArray())
-                putExtra(EXTRA_SIZES, actual.map { it.size }.toLongArray())
-                putExtra("lens_metadata", lensMetadata)
-                val edits = org.json.JSONObject()
-                if (lensMetadata == null) actual.filter { it.ext in setOf("jpg", "jpeg", "srw") }.forEach { entry ->
-                    com.nxwa.nxconnect.ui.PhotoEdits.get(ctx, entry)?.let { edits.put(entry.relPath, it) }
+            val metadataByPath = mutableMapOf<String, String?>()
+            if (lensMetadata != null) {
+                actual.forEach { metadataByPath[it.relPath] = lensMetadata }
+            } else {
+                actual.filter { it.ext in setOf("jpg", "jpeg", "srw") }.forEach { entry ->
+                    PhotoEdits.get(ctx, entry)?.let { metadataByPath[entry.relPath] = it }
                 }
-                putExtra("photo_edits", edits.toString())
+            }
+            DownloadQueueState.enqueue(
+                ip = ip,
+                entries = actual,
+                lensMetadataByPath = metadataByPath,
+                groupLabelsByPath = groupLabelsByPath,
+                cameraIdentity = cameraIdentity,
+            )
+            startService(ctx, ip)
+        }
+
+        fun resume(ctx: Context) {
+            if (!DownloadQueueState.hasPendingOrActive()) return
+            val ip = NxApp.camera?.ip ?: NxApp.cameraIp ?: ""
+            startService(ctx, ip)
+        }
+
+        private fun startService(ctx: Context, ip: String) {
+            val intent = Intent(ctx, DownloadService::class.java).apply {
+                action = ACTION_PROCESS_QUEUE
+                putExtra(EXTRA_IP, ip)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(i)
+                ctx.startForegroundService(intent)
             } else {
-                ctx.startService(i)
+                ctx.startService(intent)
             }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeDownload = java.util.concurrent.atomic.AtomicReference<ActiveDownload?>()
     private lateinit var nm: NotificationManager
-    private val queue = Mutex()
-    private var pending = 0
+    private var workerJob: Job? = null
+    private var latestStartId = 0
+    @Volatile
+    private var lastNotifyElapsedMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -95,167 +137,332 @@ class DownloadService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "照片下载",
+                "照片与视频下载",
                 NotificationManager.IMPORTANCE_LOW,
-            ).apply { description = "从相机下载照片到手机相册" }
+            ).apply {
+                description = "从相机下载照片与视频到手机相册"
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                setShowBadge(false)
+            }
             nm.createNotificationChannel(ch)
         }
     }
 
-    private fun notification(text: String, progress: Int, max: Int, indeterminate: Boolean, complete: Boolean = false): Notification {
-        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
+    private fun buildContentIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun buildProgressNotification(snap: DownloadQueueSnapshot): Notification {
+        val current = snap.currentTask
+        val title = when {
+            current != null && snap.batchTotalCount > 1 ->
+                "正在下载 (${(snap.batchFinishedCount + 1).coerceAtMost(snap.batchTotalCount)}/${snap.batchTotalCount})"
+            current != null -> "正在下载 ${current.displayName}"
+            snap.pendingCount > 0 -> "准备下载 (${snap.pendingCount} 项)"
+            else -> "照片传输队列"
         }
-        b.setContentTitle(if (complete) "下载完成" else "正在下载照片")
+
+        val text = if (current != null) {
+            val speedText = if (snap.currentSpeedBytesPerSec > 0L) {
+                " · ${DownloadQueueState.formatSpeed(snap.currentSpeedBytesPerSec)}"
+            } else {
+                ""
+            }
+            val progressText = if (current.totalBytes > 0L) {
+                "${DownloadQueueState.formatPercent(current.progressPercent)}$speedText"
+            } else {
+                "已收 ${DownloadQueueState.formatBytes(current.bytesRead)}$speedText"
+            }
+            if (snap.batchTotalCount > 1) "${current.displayName} · $progressText" else progressText
+        } else {
+            "正在处理下载队列…"
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(if (complete) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_sys_download)
-            .setOngoing(!complete)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setAutoCancel(complete)
-            .setContentIntent(PendingIntent.getActivity(this, 0,
-                Intent(this, com.nxwa.nxconnect.ui.MainActivity::class.java),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-        if (complete) {
-            b.setProgress(0, 0, false)
-        } else if (indeterminate) {
-            b.setProgress(0, 0, true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(buildContentIntent())
+
+        if (snap.overallIndeterminate || (current == null && snap.pendingCount > 0)) {
+            builder.setProgress(0, 0, true)
         } else {
-            b.setProgress(max, progress, false)
+            builder.setProgress(PROGRESS_MAX, snap.overallPermille.coerceIn(0, PROGRESS_MAX), false)
         }
-        return b.build()
+        return builder.build()
     }
 
+    private fun buildCompletionNotification(summary: String): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("下载完成")
+            .setContentText(summary)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setOngoing(false)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(buildContentIntent())
+            .setProgress(0, 0, false)
+            .build()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val ip = intent?.getStringExtra(EXTRA_IP)
-        val folder = intent?.getStringExtra(EXTRA_FOLDER) ?: ""
-        val names = intent?.getStringArrayExtra(EXTRA_NAMES) ?: emptyArray()
-        val paths = intent?.getStringArrayExtra(EXTRA_PATHS)
-        val sizes = intent?.getLongArrayExtra(EXTRA_SIZES) ?: longArrayOf()
-        val entries = if (paths != null) paths.mapIndexed { index, path ->
-            MediaEntry(path.substringBeforeLast('/', ""), path.substringAfterLast('/'), sizes.getOrElse(index) { -1L })
-        } else names.map { MediaEntry(folder, it) }
+        latestStartId = startId
 
-        if (ip.isNullOrBlank() || entries.isEmpty()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        // 兼容直接携带 EXTRA_PATHS / EXTRA_NAMES 的调用
+        enqueueLegacyIntentIfNeeded(intent)
 
-        val camera = NxApp.camera
-        if (camera == null) {
-            startForeground(NOTIF_ID, notification("连接已断开", 0, 0, false))
+        val snap = DownloadQueueState.snapshot.value
+        startForeground(NOTIF_ID, buildProgressNotification(snap))
+
+        if (!DownloadQueueState.hasPendingOrActive()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        val explicitMetadata = intent?.getStringExtra("lens_metadata")
-        val photoEdits = org.json.JSONObject(intent?.getStringExtra("photo_edits") ?: "{}")
-        pending++
-        startForeground(NOTIF_ID, notification("已加入下载队列", 0, entries.size, true))
 
-        scope.launch {
-          queue.withLock {
-            val cam = camera
-            var ok = 0
-            var failed = 0
-            /** 第一个失败原因：下载结束后弹给用户看，而不是只留在一行通知里 */
-            var firstError: String? = null
-            var lastNotify = 0L
-
-            for ((index, entry) in entries.withIndex()) {
-                val name = entry.name
-                val label = "${index + 1}/${entries.size}  $name"
-                notify(label, index, entries.size, false)
-
-                val target = try {
-                    MediaStoreWriter.createImageTarget(this@DownloadService, name)
-                } catch (e: Exception) {
-                    val msg = "$name 创建文件失败：${e.message}"
-                    NxApp.log("下载失败 $msg")
-                    if (firstError == null) firstError = msg
-                    failed++
-                    continue
-                }
-
-                try {
-                    var lastPct = -1
-                    val received = cam.downloadMedia(
-                        entry = entry,
-                        onProgress = { done, total ->
-                            val now = System.currentTimeMillis()
-                            val pct = if (total > 0) ((done * 100 / total) / 5 * 5).toInt() else -1
-                            if (now - lastNotify > 1500 && (pct != lastPct || total <= 0)) {
-                                lastPct = pct
-                                lastNotify = now
-                                val pctText = if (total > 0) " ${done * 100 / total}%" else " ${done / 1024}KB"
-                                notify("$label$pctText", index, entries.size, false)
-                            }
-                        },
-                        onChunk = { buf, len ->
-                            target.output?.write(buf, 0, len)
-                        },
-                    )
-                    check(entry.size < 0 || received == entry.size) { "下载不完整：$received / ${entry.size} 字节" }
-                    currentCoroutineContext().ensureActive()
-                    MediaStoreWriter.finish(this@DownloadService, target, explicitMetadata ?: photoEdits.optString(entry.relPath).takeIf { it.isNotBlank() })
-                    currentCoroutineContext().ensureActive()
-                    ok++
-                    NxApp.log("下载完成 $name → ${target.displayPath}")
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) {
-                        MediaStoreWriter.abort(this@DownloadService, target)
-                        throw e
-                    }
-                    val msg = "$name 下载失败：${e.message?.take(120)}"
-                    NxApp.log(msg)
-                    if (firstError == null) firstError = msg
-                    MediaStoreWriter.abort(this@DownloadService, target)
-                    failed++
-                }
+        if (workerJob == null || workerJob?.isCompleted == true) {
+            workerJob = scope.launch {
+                processQueue()
             }
-
-            val summary = "完成：成功 $ok 个" + if (failed > 0) "，失败 $failed 个" else ""
-
-            // 有失败就弹一条 Toast：用户需要在屏幕上看到原因，而不是去翻通知
-            if (failed > 0 && firstError != null) {
-                try {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        android.widget.Toast.makeText(
-                            this@DownloadService,
-                            "下载失败：$firstError",
-                            android.widget.Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                } catch (e: Exception) {
-                    // 后台线程弹 Toast 在个别 ROM 上会失败，忽略
-                }
-            }
-
-            // Detach the active foreground notification before publishing a static result.
-            kotlinx.coroutines.withContext(Dispatchers.Main) {
-                pending--
-                if (pending == 0) stopForeground(STOP_FOREGROUND_REMOVE)
-                nm.notify(NOTIF_ID + 1, notification(summary, 0, 0, false, complete = true))
-                if (pending == 0) stopSelfResult(startId)
-            }
-          }
         }
 
         return START_NOT_STICKY
     }
 
-    private fun notify(text: String, progress: Int, max: Int, indeterminate: Boolean) {
+    private fun enqueueLegacyIntentIfNeeded(intent: Intent?) {
+        if (intent == null || intent.action == ACTION_PROCESS_QUEUE) return
+        val ip = intent.getStringExtra(EXTRA_IP) ?: return
+        val folder = intent.getStringExtra(EXTRA_FOLDER) ?: ""
+        val names = intent.getStringArrayExtra(EXTRA_NAMES) ?: emptyArray()
+        val paths = intent.getStringArrayExtra(EXTRA_PATHS)
+        val sizes = intent.getLongArrayExtra(EXTRA_SIZES) ?: longArrayOf()
+        val entries = if (paths != null) {
+            paths.mapIndexed { index, path ->
+                MediaEntry(path.substringBeforeLast('/', ""), path.substringAfterLast('/'), sizes.getOrElse(index) { -1L })
+            }
+        } else {
+            names.map { MediaEntry(folder, it) }
+        }
+        if (entries.isEmpty()) return
+        val explicitMetadata = intent.getStringExtra("lens_metadata")
+        val photoEdits = JSONObject(intent.getStringExtra("photo_edits") ?: "{}")
+        val metadataByPath = entries.associate { entry ->
+            entry.relPath to (explicitMetadata ?: photoEdits.optString(entry.relPath).takeIf { it.isNotBlank() })
+        }
+        DownloadQueueState.enqueue(ip, entries, metadataByPath)
+    }
+
+    private suspend fun processQueue() {
+        while (currentCoroutineContext().isActive) {
+            val task = DownloadQueueState.nextPendingTask()
+            if (task == null) {
+                val shouldContinue = withContext(Dispatchers.Main) {
+                    if (DownloadQueueState.hasPendingOrActive()) {
+                        true
+                    } else {
+                        finalizeStopOnMain()
+                        false
+                    }
+                }
+                if (shouldContinue) continue else break
+            }
+
+            if (task.cameraIdentity == null) {
+                DownloadQueueState.markFailed(
+                    task.id,
+                    "这条下载任务没有相机身份，请从相册重新选择照片",
+                    task.attempt,
+                )
+                maybeNotifyProgress(force = true)
+                continue
+            }
+
+            val camera = NxApp.camera
+            if (camera == null) {
+                DownloadQueueState.markFailed(task.id, "相机连接已断开", task.attempt)
+                maybeNotifyProgress(force = true)
+                continue
+            }
+
+            if (camera.downloadIdentity != task.cameraIdentity ||
+                !camera.isCurrentConnection() || NxApp.camera !== camera
+            ) {
+                DownloadQueueState.markFailed(
+                    task.id,
+                    "当前连接的相机与下载任务不一致，请连接原相机或重新选择照片",
+                    task.attempt,
+                )
+                maybeNotifyProgress(force = true)
+                continue
+            }
+
+            downloadSingleTask(camera, task)
+        }
+    }
+
+    private suspend fun downloadSingleTask(camera: NxCamera, task: DownloadTask) {
+        val entry = task.entry
+        val initialTotal = entry.size.takeIf { it > 0L } ?: -1L
+        if (!DownloadQueueState.markDownloading(task.id, initialTotal, task.attempt)) return
+        maybeNotifyProgress(force = true)
+
+        val ensureCurrent = {
+            if (DownloadQueueState.isCancelRequested(task.id, task.attempt)) {
+                throw TaskCancelledException()
+            }
+            check(task.cameraIdentity != null && camera.downloadIdentity == task.cameraIdentity &&
+                camera.isCurrentConnection() && NxApp.camera === camera
+            ) { "相机连接已改变，请连接原相机或重新选择照片" }
+        }
+
         try {
-            nm.notify(NOTIF_ID, notification(text, progress, max, indeterminate))
+            currentCoroutineContext().ensureActive()
+            ensureCurrent()
+        } catch (e: TaskCancelledException) {
+            DownloadQueueState.markCancelled(task.id, task.attempt)
+            maybeNotifyProgress(force = true)
+            return
+        } catch (e: CancellationException) {
+            DownloadQueueState.markCancelled(task.id, task.attempt)
+            throw e
         } catch (e: Exception) {
+            val msg = e.message ?: "相机连接已改变"
+            NxApp.log("${entry.name} 下载失败：$msg")
+            DownloadQueueState.markFailed(task.id, msg, task.attempt)
+            maybeNotifyProgress(force = true)
+            return
+        }
+
+        val target = try {
+            MediaStoreWriter.createImageTarget(this@DownloadService, entry.name)
+        } catch (e: Exception) {
+            val msg = "创建文件失败：${e.message ?: "未知错误"}"
+            NxApp.log("${entry.name} 下载失败 $msg")
+            DownloadQueueState.markFailed(task.id, msg, task.attempt)
+            maybeNotifyProgress(force = true)
+            return
+        }
+
+        val active = ActiveDownload(task.id, task.attempt, target)
+        activeDownload.set(active)
+        try {
+            currentCoroutineContext().ensureActive()
+            var knownTotal = initialTotal
+            val received = camera.downloadMedia(
+                entry = entry,
+                ensureCurrent = ensureCurrent,
+                onProgress = { done, httpTotal ->
+                    ensureCurrent()
+                    if (httpTotal > 0L) knownTotal = httpTotal
+                    DownloadQueueState.updateProgress(task.id, done, knownTotal, task.attempt)
+                    maybeNotifyProgress(force = false)
+                },
+                onChunk = { buf, len ->
+                    ensureCurrent()
+                    target.output?.write(buf, 0, len)
+                },
+            )
+            ensureCurrent()
+            currentCoroutineContext().ensureActive()
+            MediaStoreWriter.finish(this@DownloadService, target, task.lensMetadata)
+            currentCoroutineContext().ensureActive()
+            ensureCurrent()
+            activeDownload.compareAndSet(active, null)
+            if (!DownloadQueueState.markCompleted(
+                    task.id,
+                    savedPath = target.displayPath,
+                    finalBytes = received,
+                    expectedAttempt = task.attempt,
+                )
+            ) {
+                MediaStoreWriter.abort(this@DownloadService, target)
+                DownloadQueueState.markCancelled(task.id, task.attempt)
+                maybeNotifyProgress(force = true)
+                return
+            }
+            NxApp.log("下载完成 ${entry.name} → ${target.displayPath}")
+            maybeNotifyProgress(force = true)
+        } catch (e: TaskCancelledException) {
+            MediaStoreWriter.abort(this@DownloadService, target)
+            DownloadQueueState.markCancelled(task.id, task.attempt)
+            NxApp.log("已取消下载 ${entry.name}")
+            maybeNotifyProgress(force = true)
+        } catch (e: Exception) {
+            if (e is CancellationException) {
+                MediaStoreWriter.abort(this@DownloadService, target)
+                DownloadQueueState.markCancelled(task.id, task.attempt)
+                throw e
+            }
+            val msg = e.message?.take(120) ?: "未知错误"
+            NxApp.log("${entry.name} 下载失败：$msg")
+            MediaStoreWriter.abort(this@DownloadService, target)
+            DownloadQueueState.markFailed(task.id, msg, task.attempt)
+            maybeNotifyProgress(force = true)
+        } finally {
+            activeDownload.compareAndSet(active, null)
+        }
+    }
+
+    private fun maybeNotifyProgress(force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastNotifyElapsedMs < NOTIFY_MIN_INTERVAL_MS) return
+        lastNotifyElapsedMs = now
+        val snap = DownloadQueueState.snapshot.value
+        if (!snap.hasActive && !force) return
+        try {
+            nm.notify(NOTIF_ID, buildProgressNotification(snap))
+        } catch (_: Exception) {
             // 通知权限被拒时忽略
         }
     }
 
+    private fun finalizeStopOnMain() {
+        workerJob = null
+        val snap = DownloadQueueState.snapshot.value
+        val ok = snap.batchCompletedCount
+        val failed = snap.batchFailedCount
+        val firstError = snap.firstError
+
+        if (failed > 0 && !firstError.isNullOrBlank()) {
+            try {
+                Toast.makeText(
+                    this@DownloadService,
+                    "下载失败：$firstError",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (_: Exception) {
+                // 后台线程或部分 ROM 限制弹窗时忽略
+            }
+        }
+
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (ok > 0 || failed > 0) {
+            val summary = "完成：成功 $ok 个" + if (failed > 0) "，失败 $failed 个" else ""
+            try {
+                nm.notify(COMPLETE_NOTIF_ID, buildCompletionNotification(summary))
+            } catch (_: Exception) {
+            }
+        }
+        stopSelfResult(latestStartId)
+    }
+
     override fun onDestroy() {
         scope.cancel()
+        activeDownload.getAndSet(null)?.let { active ->
+            val cancelled = DownloadQueueState.cancelTask(active.taskId, active.attempt) ||
+                DownloadQueueState.isCancelRequested(active.taskId, active.attempt)
+            if (cancelled) MediaStoreWriter.abort(this, active.target)
+        }
         super.onDestroy()
     }
 }

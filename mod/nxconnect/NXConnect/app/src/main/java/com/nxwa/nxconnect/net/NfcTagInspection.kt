@@ -23,4 +23,10 @@ data class NfcTagInspection(
     val hints: List<NfcCameraHint> = emptyList(),
     val records: List<NfcRecordDiagnostic> = emptyList(),
     val ndefAvailable: Boolean = false,
+    /**
+     * SSID the tag asks us to look for, not a credential. NX300/NX300M factory
+     * tags carry only the AP name, so the password can only come from the user
+     * after a scan shows the network is encrypted.
+     */
+    val targetSsid: String? = null,
 )

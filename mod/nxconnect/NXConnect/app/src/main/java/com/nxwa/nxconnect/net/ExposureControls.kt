@@ -2,6 +2,9 @@
 package com.nxwa.nxconnect.net
 
 import com.nxwa.nxconnect.data.MiniJson
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.WeakHashMap
 
 /** Values follow the stock UserData mapping and the native shutter-limit bridge. */
 object ExposureControls {
@@ -61,6 +64,70 @@ object ExposureControls {
         val iqMode: Int,
     )
     data class Look(val id: String, val label: String, val tableValid: Boolean, val selectable: Boolean)
+    data class LutTuneField(
+        val key: String,
+        val label: String,
+        val min: Int = -10,
+        val max: Int = 10,
+        val step: Int = 1,
+    )
+    data class LutTune(
+        val brightness: Int = 0,
+        val contrast: Int = 0,
+        val saturation: Int = 0,
+        val temperature: Int = 0,
+        val tint: Int = 0,
+        val shadows: Int = 0,
+        val highlights: Int = 0,
+    ) {
+        fun get(key: String): Int = when (key) {
+            "brightness" -> brightness
+            "contrast" -> contrast
+            "saturation" -> saturation
+            "temperature" -> temperature
+            "tint" -> tint
+            "shadows" -> shadows
+            "highlights" -> highlights
+            else -> throw IllegalArgumentException("未知的 LUT 微调字段：$key")
+        }
+
+        fun with(key: String, value: Int): LutTune {
+            validateLutTuneField(key, value)
+            return when (key) {
+                "brightness" -> copy(brightness = value)
+                "contrast" -> copy(contrast = value)
+                "saturation" -> copy(saturation = value)
+                "temperature" -> copy(temperature = value)
+                "tint" -> copy(tint = value)
+                "shadows" -> copy(shadows = value)
+                "highlights" -> copy(highlights = value)
+                else -> throw IllegalArgumentException("未知的 LUT 微调字段：$key")
+            }
+        }
+
+        fun isZero(): Boolean = brightness == 0 && contrast == 0 && saturation == 0 &&
+            temperature == 0 && tint == 0 && shadows == 0 && highlights == 0
+
+        fun nonZeroCount(): Int = LUT_TUNE_FIELDS.count { get(it.key) != 0 }
+
+        fun toMap(): Map<String, Int> = linkedMapOf(
+            "brightness" to brightness,
+            "contrast" to contrast,
+            "saturation" to saturation,
+            "temperature" to temperature,
+            "tint" to tint,
+            "shadows" to shadows,
+            "highlights" to highlights,
+        )
+
+        fun describe(): String {
+            val parts = LUT_TUNE_FIELDS.mapNotNull { field ->
+                val v = get(field.key)
+                if (v == 0) null else "${field.label} ${if (v > 0) "+$v" else "$v"}"
+            }
+            return if (parts.isEmpty()) "默认（全 0）" else parts.joinToString(" · ")
+        }
+    }
     data class LooksState(
         val looks: List<Look>, val stock: Boolean, val selectionValid: Boolean,
         val selectedId: String?, val writable: Boolean, val stage: String,
@@ -68,9 +135,29 @@ object ExposureControls {
         val strength: Int = 100, val strengthSupported: Boolean = false,
         val persistent: Boolean = false, val persistenceSupported: Boolean = false,
         val generation: Long? = null,
+        /** Camera advertises a bounded reorder endpoint; older services omit both. */
+        val orderSupported: Boolean = false,
+        val orderVersion: String? = null,
+        /** Bounded rename / backup-then-remove endpoints and the protected base look. */
+        val manageSupported: Boolean = false,
+        val baseId: String? = null,
+        val tuneSupported: Boolean = false,
+        val tune: LutTune = LutTune(),
     )
     val PICTURE_WIZARD_FIELDS = listOf("saturation", "sharpness", "contrast", "color_tone")
     val RGB_FIELDS = listOf("red", "green", "blue")
+    /** Strictly aligned with mod/metol/lut_tune.h: 7 fields in -10..10, step 1. */
+    val LUT_TUNE_FIELDS = listOf(
+        LutTuneField("brightness", "亮度"),
+        LutTuneField("contrast", "对比度"),
+        LutTuneField("saturation", "饱和度"),
+        LutTuneField("temperature", "色温"),
+        LutTuneField("tint", "色调"),
+        LutTuneField("shadows", "阴影"),
+        LutTuneField("highlights", "高光"),
+    )
+    private val LUT_TUNE_KEYS = LUT_TUNE_FIELDS.map(LutTuneField::key).toSet()
+    private val lookTuneMutexes = WeakHashMap<NxCamera, Mutex>()
     private val lookId = Regex("[a-z0-9][a-z0-9_-]{0,62}")
 
     fun parseIso(raw: String): IsoState {
@@ -171,6 +258,165 @@ object ExposureControls {
 
     fun validateLookId(id: String) { require(lookId.matches(id)) { "无效的 LUT ID" } }
 
+    fun validateLutTuneField(key: String, value: Int) {
+        require(key in LUT_TUNE_KEYS) { "无效的 LUT 微调参数：$key" }
+        require(value in -10..10) { "LUT 微调参数 $key 必须为 -10 至 +10 的整数" }
+    }
+
+    fun validateLutTune(tune: LutTune) {
+        LUT_TUNE_FIELDS.forEach { field -> validateLutTuneField(field.key, tune.get(field.key)) }
+    }
+
+    fun parseLutTune(map: Map<String, Any?>?): LutTune {
+        if (map == null) return LutTune()
+        fun field(key: String): Int {
+            if (!map.containsKey(key) || map[key] == null) return 0
+            return integer(map[key])?.takeIf { it in -10..10 }
+                ?: throw NxException("LUT 微调参数 $key 读回无效")
+        }
+        return LutTune(
+            brightness = field("brightness"),
+            contrast = field("contrast"),
+            saturation = field("saturation"),
+            temperature = field("temperature"),
+            tint = field("tint"),
+            shadows = field("shadows"),
+            highlights = field("highlights"),
+        )
+    }
+
+    fun serializeLutTune(tune: LutTune): String {
+        validateLutTune(tune)
+        return LUT_TUNE_FIELDS.joinToString(",", "{", "}") { field ->
+            "\"${field.key}\":${tune.get(field.key)}"
+        }
+    }
+
+    fun buildLookTuneRequestJson(
+        id: String? = null,
+        tune: LutTune? = null,
+        strength: Int? = null,
+        reset: Boolean = false,
+    ): String {
+        if (id != null) validateLookId(id)
+        if (strength != null) require(strength in 0..100) { "无效的 LUT 强度" }
+        if (tune != null) validateLutTune(tune)
+        require(reset || tune != null) { "请提供要设置的微调参数或重置指令" }
+        val parts = mutableListOf<String>()
+        if (id != null) parts += "\"id\":\"$id\""
+        if (strength != null) parts += "\"strength\":$strength"
+        if (reset) parts += "\"reset\":true"
+        if (tune != null) parts += "\"tune\":${serializeLutTune(tune)}"
+        return parts.joinToString(",", "{", "}")
+    }
+
+    fun buildLookSelectRequestJson(id: String, strength: Int? = null, tune: LutTune? = null): String {
+        validateLookId(id)
+        if (strength != null) require(strength in 0..100) { "无效的 LUT 强度" }
+        if (tune != null) validateLutTune(tune)
+        val parts = mutableListOf("\"id\":\"$id\"")
+        if (strength != null) parts += "\"strength\":$strength"
+        if (tune != null) parts += "\"tune\":${serializeLutTune(tune)}"
+        return parts.joinToString(",", "{", "}")
+    }
+
+    fun parseLookTuneQueryResponse(raw: String): Pair<String, LutTune> {
+        val data = response(raw)
+        val id = MiniJson.str(data, "id") ?: throw NxException("相机未返回 LUT ID")
+        validateLookId(id)
+        val tune = parseLutTune(MiniJson.obj(data["tune"]))
+        return id to tune
+    }
+
+    private fun tuneMutex(camera: NxCamera): Mutex = synchronized(lookTuneMutexes) {
+        lookTuneMutexes.getOrPut(camera) { Mutex() }
+    }
+
+    private fun isUnsupportedRouteError(error: NxException): Boolean {
+        val msg = error.message.orEmpty()
+        return "端点不存在" in msg || "HTTP 404" in msg || "HTTP 501" in msg || "capability not connected" in msg
+    }
+
+    /** Reads current LUT state including 7-field tuning; safely falls back on older camera firmware. */
+    suspend fun readLookTune(camera: NxCamera): LooksState = tuneMutex(camera).withLock {
+        check(camera.profile.looks) { "当前连接未提供 LUT 库" }
+        try {
+            val raw = NxHttp.getBytesStrict("${camera.baseUrl}/api/v1/looks/tune", 18_000, camera.httpBinder)
+                .toString(Charsets.UTF_8)
+            parseLooks(raw)
+        } catch (error: NxException) {
+            if (!isUnsupportedRouteError(error)) throw error
+            camera.readLooks()
+        }
+    }
+
+    /** Reads saved 7-field tuning for a specific look id; returns null on older firmware. */
+    suspend fun readLookTuneForId(camera: NxCamera, id: String): LutTune? = tuneMutex(camera).withLock {
+        check(camera.profile.looks) { "当前连接未提供 LUT 库" }
+        validateLookId(id)
+        try {
+            val raw = NxHttp.getBytesStrict("${camera.baseUrl}/api/v1/looks/tune?id=$id", 18_000, camera.httpBinder)
+                .toString(Charsets.UTF_8)
+            parseLookTuneQueryResponse(raw).second
+        } catch (error: NxException) {
+            if (isUnsupportedRouteError(error)) null else throw error
+        }
+    }
+
+    /** Applies and persists 7-field LUT tuning on the camera, with compatibility fallback. */
+    suspend fun setLookTune(
+        camera: NxCamera,
+        id: String? = null,
+        tune: LutTune? = null,
+        strength: Int? = null,
+        reset: Boolean = false,
+    ): LooksState = tuneMutex(camera).withLock {
+        check(camera.profile.looks) { "当前连接未提供 LUT 库" }
+        val body = buildLookTuneRequestJson(id, tune, strength, reset)
+        val raw = try {
+            NxHttp.postFormBytesStrict(
+                "${camera.baseUrl}/api/v1/looks/tune",
+                body,
+                18_000,
+                camera.httpBinder,
+                contentType = "application/json; charset=utf-8",
+            ).toString(Charsets.UTF_8)
+        } catch (error: NxException) {
+            if (!isUnsupportedRouteError(error) || id == null) {
+                if (isUnsupportedRouteError(error)) throw NxException("当前相机固件不支持 7 项 LUT 微调")
+                throw error
+            }
+            val selectBody = buildLookSelectRequestJson(id, strength, if (reset) LutTune() else tune)
+            try {
+                NxHttp.postFormBytesStrict(
+                    "${camera.baseUrl}/api/v1/looks/select",
+                    selectBody,
+                    18_000,
+                    camera.httpBinder,
+                    contentType = "application/json; charset=utf-8",
+                ).toString(Charsets.UTF_8)
+            } catch (fallbackError: NxException) {
+                if (isUnsupportedRouteError(fallbackError)) {
+                    throw NxException("当前相机固件不支持 7 项 LUT 微调")
+                }
+                throw fallbackError
+            }
+        }
+        val state = parseLooks(raw)
+        if (!state.tuneSupported) throw NxException("当前相机固件不支持 7 项 LUT 微调")
+        if (!state.selectionValid || state.stock || (id != null && state.selectedId != id)) {
+            throw NxException("LUT 微调读回与当前选择不一致")
+        }
+        val expectedTune = if (reset) tune ?: LutTune() else tune
+        if (expectedTune != null && state.tune != expectedTune) {
+            throw NxException("LUT 微调读回与请求不一致")
+        }
+        if (strength != null && state.strengthSupported && state.strength != strength) {
+            throw NxException("LUT 强度读回与请求不一致")
+        }
+        state
+    }
+
     fun parseLooks(raw: String): LooksState {
         val data = response(raw)
         val rows = MiniJson.arr(data["looks"]) ?: throw NxException("相机未返回已部署 LUT 列表")
@@ -192,6 +438,8 @@ object ExposureControls {
             integer(selection["strength"])?.takeIf { it in 0..100 }
                 ?: throw NxException("LUT 强度读回无效")
         else 100
+        val tuneSupported = data["tune_supported"] == true
+        val tune = if (tuneSupported) parseLutTune(MiniJson.obj(selection["tune"])) else LutTune()
         return LooksState(looks,
             selection["stock"] as? Boolean ?: throw NxException("LUT 原厂选择状态无效"),
             selection["valid"] as? Boolean ?: throw NxException("LUT 当前选择状态无效"),
@@ -201,7 +449,17 @@ object ExposureControls {
             status["forwarded"] as? Boolean ?: throw NxException("缺少 LUT 转发状态"),
             integer(status["forwarded_mask"]), strength, strengthSupported,
             data["persistent"] == true, data["persistence_supported"] == true,
-            (selection["generation"] as? Number)?.toLong()?.takeIf { it in 1..0xffffffffL })
+            (selection["generation"] as? Number)?.toLong()?.takeIf { it in 1..0xffffffffL },
+            data["order_supported"] == true,
+            MiniJson.str(data, "order_version")?.takeIf { it.matches(Regex("[0-9a-f]{16}")) },
+            data["manage_supported"] == true,
+            MiniJson.str(data, "base_id")?.takeIf { lookId.matches(it) },
+            tuneSupported, tune)
+    }
+
+    /** Version string of the catalogue as the camera last read it. */
+    fun validateOrderVersion(value: String) {
+        require(value.matches(Regex("[0-9a-f]{16}"))) { "LUT 顺序版本无效" }
     }
 
     private fun integer(value: Any?): Int? = when (value) {

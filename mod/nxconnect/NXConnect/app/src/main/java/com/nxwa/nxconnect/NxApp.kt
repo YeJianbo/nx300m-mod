@@ -92,7 +92,8 @@ class NxApp : Application() {
 
         fun connect(ip: String, port: Int = daemonPort, cgi: Int = cgiPort,
             profile: com.nxwa.nxconnect.net.CameraProfile = com.nxwa.nxconnect.net.CameraProfile(),
-            network: android.net.Network? = NetworkBinder.boundNetwork) {
+            network: android.net.Network? = NetworkBinder.boundNetwork,
+            cameraIdentity: String? = null) {
             com.nxwa.nxconnect.data.ViewerSessions.clear()
             cameraIp = ip
             daemonPort = port
@@ -100,7 +101,7 @@ class NxApp : Application() {
             // Android 侧传入网络绑定实现；协议层本身是纯 JVM 的，测试时用 HttpBinder.None
             val authKey = if (profile.httpAuth) instance.getSharedPreferences("camera_auth", MODE_PRIVATE)
                 .getString("$ip:$port", null) else null
-            camera = NxCamera(ip, port, cgi, AndroidHttpBinder(instance, network), authKey).also { cam ->
+            camera = NxCamera(ip, port, cgi, AndroidHttpBinder(instance, network), authKey, cameraIdentity).also { cam ->
                 // 协议层不依赖 Android，日志通过钩子接回这里
                 cam.logger = { msg -> log(msg) }
                 cam.profile = profile

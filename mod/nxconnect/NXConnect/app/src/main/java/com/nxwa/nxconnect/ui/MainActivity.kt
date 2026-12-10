@@ -41,6 +41,7 @@ import com.nxwa.nxconnect.net.NfcWifiCredential
 import com.nxwa.nxconnect.net.NfcTagInspection
 import com.nxwa.nxconnect.net.NxCamera
 import com.nxwa.nxconnect.net.StockRvfConnection
+import com.nxwa.nxconnect.net.WifiPasswordMemory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -62,6 +63,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pairing: CameraPairing
     private var pendingNfcLaunch = false
     private var pendingNfcCredential: NfcWifiCredential? = null
+    /** Factory tag SSID: confirmed by the user, then scanned for exactly. */
+    private var pendingNfcTargetSsid: String? = null
     /* A connection-auth prompt pauses the same connect intent instead of
      * ending it: while this dialog is up the connect coroutine has returned
      * with established=false, and the finally block below must not treat the
@@ -82,11 +85,44 @@ class MainActivity : AppCompatActivity() {
     private var headerBatteryCharging: Boolean? = null
     private lateinit var manual: DialogManualConnectionBinding
     private var manualDialog: androidx.appcompat.app.AlertDialog? = null
+    private var wifiPasswordDialog: androidx.appcompat.app.AlertDialog? = null
+    private var connectionKeyDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var homeHeader: OneUiHeader
+
+    /** 按 SSID 记住的相机热点密码；扫码与「连接」按钮共用。 */
+    private lateinit var wifiMemory: WifiPasswordMemory
+    /** 本次配对使用的热点凭据；连接成功后写回本地。 */
+    private var joiningCredential: NfcWifiCredential? = null
+    /** 已保存密码的凭据；来自本地记忆时，失败会触发清除与重新输入。 */
+    private var autoCredential: NfcWifiCredential? = null
+    /** 应用启动时的自动重连：相机可能没开，先确认热点扫得到再复用密码。 */
+    private var pairingFromLaunch = false
+    /** 本次手动输入的连接密钥，校验通过后才落盘。 */
+    private var typedAuthKey: String? = null
+    private var typedAuthKeyIp: String? = null
+
+    private val qrScan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val target = data.getStringExtra(QrScanActivity.EXTRA_TARGET_SSID)
+        val ssid = data.getStringExtra(QrScanActivity.EXTRA_SSID)
+        when {
+            target != null -> beginQrPairing(targetSsid = target)
+            ssid != null -> beginQrPairing(credential = NfcWifiCredential(
+                ssid = ssid,
+                password = data.getStringExtra(QrScanActivity.EXTRA_PASSWORD).orEmpty(),
+                authType = if (data.getBooleanExtra(QrScanActivity.EXTRA_OPEN, false))
+                    NfcWifiCredential.AUTH_TYPE_OPEN else NfcWifiCredential.AUTH_TYPE_WPA2_PSK,
+                isWpa3 = data.getBooleanExtra(QrScanActivity.EXTRA_WPA3, false),
+            ))
+        }
+    }
 
     private val wifiPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         if (grants.values.all { it }) startPairing() else {
+            pairingFromLaunch = false
             pendingNfcCredential = null
+            pendingNfcTargetSsid = null
             pendingNfcLaunch = false
             status("需要 WLAN / 位置权限才能在应用内查找相机", R.color.nx_warn)
         }
@@ -94,11 +130,64 @@ class MainActivity : AppCompatActivity() {
 
     private fun startPairing() {
         val credential = pendingNfcCredential
+        val targetSsid = pendingNfcTargetSsid
+        val fromLaunch = pairingFromLaunch
+        pairingFromLaunch = false
         pendingNfcCredential = null
-        if (credential == null) pairing.start() else pairing.joinCredential(credential)
+        pendingNfcTargetSsid = null
+        when {
+            credential != null -> {
+                joiningCredential = credential
+                autoCredential = null
+                pairing.joinCredential(credential)
+            }
+            targetSsid != null -> startTargetSsid(targetSsid)
+            else -> {
+                // 本地记过这个热点就直接复用，不再扫 WLAN、不再弹密码框。
+                // 启动时相机可能没开：扫不到热点就退回正常查找，避免误清密码。
+                val remembered = rememberedCameraCredential()
+                if (remembered != null && (!fromLaunch || isWifiVisible(remembered.ssid))) {
+                    joiningCredential = remembered
+                    autoCredential = remembered
+                    pairing.joinCredential(remembered)
+                } else {
+                    pairing.start()
+                }
+            }
+        }
     }
 
-    private fun pairCamera() {
+    /** 当前是否已经/仍然扫得到这个热点；没有定位权限时按“未知”处理。 */
+    private fun isWifiVisible(ssid: String): Boolean {
+        if (com.nxwa.nxconnect.net.CameraWifi.ssid == ssid) return true
+        val manager = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
+            as? android.net.wifi.WifiManager ?: return false
+        return runCatching { manager.scanResults.any { it.SSID == ssid } }.getOrDefault(false)
+    }
+
+    /** 系统当前是否就关联在这个 SSID 上。 */
+    private fun isWifiConnected(ssid: String): Boolean {
+        val manager = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
+            as? android.net.wifi.WifiManager ?: return false
+        val name = runCatching { manager.connectionInfo?.ssid }.getOrNull()?.removeSurrounding("\"")
+        return name == ssid
+    }
+
+    /** 原厂标签/二维码只给出 SSID；本地存过密码时直接连接，否则交给配对流程询问。 */
+    private fun startTargetSsid(ssid: String) {
+        val remembered = credentialForStoredWifi(ssid)
+        if (remembered != null) {
+            joiningCredential = remembered
+            autoCredential = remembered
+            pairing.joinCredential(remembered)
+        } else {
+            joiningCredential = null
+            autoCredential = null
+            pairing.joinFactoryTag(ssid)
+        }
+    }
+
+    private fun pairCamera(fromLaunch: Boolean = false) {
         if (pairing.isWorking) {
             status("正在连接相机，请完成当前 WLAN 请求后再试")
             return
@@ -108,6 +197,7 @@ class MainActivity : AppCompatActivity() {
         if (pendingNfcCredential == null || Build.VERSION.SDK_INT < 33)
             permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        pairingFromLaunch = fromLaunch
         if (permissions.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) startPairing()
         else wifiPermissions.launch(permissions.toTypedArray())
     }
@@ -119,11 +209,16 @@ class MainActivity : AppCompatActivity() {
         nfcDialog?.dismiss()
         nfcScanDialog?.dismiss()
         manualDialog?.dismiss()
+        wifiPasswordDialog?.dismiss()
+        connectionKeyDialog?.dismiss()
         // Granted WLAN requests are app-owned and survive dispose(). Pending
         // requests still target this Activity and must not outlive its callbacks.
         if (::pairing.isInitialized) pairing.dispose()
         super.onDestroy()
     }
+
+    override fun onRetainCustomNonConfigurationInstance(): Any? =
+        if (::pairing.isInitialized) pairing.retainedState() else null
 
     private val notifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -162,23 +257,45 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
         }
+        wifiMemory = WifiPasswordMemory(
+            read = { ssid -> getSharedPreferences("camera_pair", 0).getString(wifiKey(ssid), null) },
+            write = { ssid, value ->
+                val editor = getSharedPreferences("camera_pair", 0).edit()
+                if (value == null) editor.remove(wifiKey(ssid)) else editor.putString(wifiKey(ssid), value)
+                editor.apply()
+            },
+        )
         pairing = CameraPairing(this, { status(it) }, { found, network ->
             connectDiscovered(found, network)
-        }, failed = { pendingNfcLaunch = false })
+        }, failed = {
+            pendingNfcLaunch = false
+            onPairingFailed()
+        }, savedState = savedInstanceState, retainedState = lastCustomNonConfigurationInstance)
         home.btnPair.setOnClickListener {
             pendingNfcLaunch = false
             pendingNfcCredential = null
+            pendingNfcTargetSsid = null
             pairCamera()
         }
         home.btnNfc.setOnClickListener { showNfcPairing() }
+        home.btnScan.setOnClickListener { openQrScanner() }
         NxMotion.touchBounce(home.btnNfc)
+        NxMotion.touchBounce(home.btnScan)
         home.btnPair.setOnLongClickListener {
-            val saved = getSharedPreferences("camera_pair", 0).getString("ssid", null)
+            val prefs = getSharedPreferences("camera_pair", 0)
+            val saved = prefs.getString("ssid", null)
             if (saved != null) NxDialogBuilder(this)
-                .setTitle("解除相机绑定").setMessage(saved).setPositiveButton("解除绑定") { _, _ ->
-                    getSharedPreferences("camera_pair", 0).edit().clear().apply()
+                .setTitle("解除相机绑定")
+                .setMessage("$saved\n\n同时清除该热点保存的 WLAN 密码。")
+                .setPositiveButton("解除并清除") { _, _ ->
+                    val ip = prefs.getString("ip", null)
+                    val port = prefs.getInt("port", NxCamera.PORT)
+                    prefs.edit().remove("ssid").remove("model").remove("ip").remove("port").apply()
+                    wifiMemory.forget(saved)
+                    forgetAuthForCamera(null, saved, ip, port)
                     home.btnPair.text = "连接"
                     updateSavedDevice()
+                    updateSavedHint()
                 }.setNegativeButton("取消", null).show()
             true
         }
@@ -194,9 +311,10 @@ class MainActivity : AppCompatActivity() {
         NxMotion.touchBounce(manual.btnSimulator)
         getSharedPreferences("camera_pair", 0).getString("ssid", null)?.let {
             home.btnPair.text = "连接"
-            if (savedInstanceState == null && !NxApp.isConnected) b.root.post { pairCamera() }
+            if (savedInstanceState == null && !NxApp.isConnected) b.root.post { pairCamera(fromLaunch = true) }
         }
         updateSavedDevice()
+        updateSavedHint()
         home.btnConnectionHelp.setOnClickListener { OneUiTransitions.open(this, Intent(this, ConnectionHelpActivity::class.java)) }
         home.btnAbout.setOnClickListener { OneUiTransitions.open(this, Intent(this, AboutActivity::class.java)) }
         home.btnLutLibrary.setOnClickListener { OneUiTransitions.open(this, Intent(this, LutLibraryActivity::class.java)) }
@@ -295,6 +413,7 @@ class MainActivity : AppCompatActivity() {
         outState.putString("manual_port", manual.portInput.text?.toString())
         outState.putString("manual_cgi_port", manual.cgiPortInput.text?.toString())
         outState.putBoolean("manual_open", manualDialog?.isShowing == true)
+        if (::pairing.isInitialized) pairing.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 
@@ -304,13 +423,203 @@ class MainActivity : AppCompatActivity() {
         homeHeader.refresh()
     }
 
+    private fun updateSavedHint() {
+        val saved = getSharedPreferences("camera_pair", 0).getString("ssid", null)
+        val remembered = saved?.let { wifiMemory.lookup(it) }
+        home.savedHint.text = when {
+            remembered?.open == true -> "已记住「$saved」是免密热点 · 长按连接可清除"
+            remembered != null -> "已记住「$saved」的 WLAN 密码 · 长按连接可清除"
+            saved != null -> "已绑定「$saved」 · 长按连接可解除"
+            else -> "扫码或连接后会记住相机热点密码"
+        }
+    }
+
+    private fun wifiKey(ssid: String): String = WIFI_KEY_PREFIX + ssid
+
+    /** 本地存过这个 SSID 就直接用；密码格式失效的记录顺手清掉。 */
+    private fun credentialForStoredWifi(ssid: String): NfcWifiCredential? {
+        val remembered = wifiMemory.lookup(ssid) ?: return null
+        if (!remembered.open && !isValidWpaPassphrase(remembered.password)) {
+            wifiMemory.forget(ssid)
+            return null
+        }
+        return NfcWifiCredential(
+            ssid = ssid,
+            password = remembered.password,
+            authType = if (remembered.open) NfcWifiCredential.AUTH_TYPE_OPEN
+            else NfcWifiCredential.AUTH_TYPE_WPA2_PSK,
+            isWpa3 = remembered.wpa3,
+        )
+    }
+
+    private fun rememberedCameraCredential(): NfcWifiCredential? {
+        val saved = getSharedPreferences("camera_pair", 0).getString("ssid", null) ?: return null
+        return credentialForStoredWifi(saved)
+    }
+
+    /** 已在相机确认链路后调用：此时密码被实际接受，值得记下来。 */
+    private fun saveWifiCredential(credential: NfcWifiCredential) {
+        wifiMemory.remember(credential.ssid, credential.password, credential.isWpa3)
+        getSharedPreferences("camera_pair", 0).edit().putString("ssid", credential.ssid).apply()
+        updateSavedHint()
+    }
+
+    /**
+     * 配对失败回调。只有「用记忆里的密码去连、而且没连上热点」才按密码失效处理：
+     * 清除记录并让用户重新输入；已经关联成功只是没找到相机服务时保留密码。
+     */
+    private fun onPairingFailed() {
+        val auto = autoCredential ?: return
+        autoCredential = null
+        val associated = auto.ssid == com.nxwa.nxconnect.net.CameraWifi.ssid || isWifiConnected(auto.ssid)
+        if (associated) {
+            saveWifiCredential(auto)
+            return
+        }
+        wifiMemory.forget(auto.ssid)
+        joiningCredential = null
+        updateSavedHint()
+        if (auto.authType == NfcWifiCredential.AUTH_TYPE_OPEN) {
+            status("已忘记 ${auto.ssid} 的免密记录，请重新选择相机 WLAN")
+            return
+        }
+        promptWifiPassword(auto.ssid, auto.isWpa3,
+            "已清除保存的密码。请确认相机热点已开启，再输入相机屏幕上的 WLAN 密码。")
+    }
+
+    private fun promptWifiPassword(ssid: String, wpa3: Boolean, notice: String) {
+        if (isFinishing || isDestroyed) return
+        wifiPasswordDialog?.dismiss()
+        val input = android.widget.EditText(this).apply {
+            hint = "相机显示的 WLAN 密码"
+            setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val dialog = NxDialogBuilder(this)
+            .setTitle(ssid)
+            .setIcon(R.drawable.ic_wifi)
+            .setMessage(notice)
+            .setView(input)
+            .setPositiveButton("连接", null)
+            .setNegativeButton("取消", null)
+            .create()
+        wifiPasswordDialog = dialog
+        dialog.setOnDismissListener {
+            if (wifiPasswordDialog === dialog) wifiPasswordDialog = null
+        }
+        dialog.setOnShowListener {
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val password = input.text.toString()
+                if (!isValidWpaPassphrase(password)) {
+                    input.error = "请输入 8–63 位非空白密码"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                val credential = NfcWifiCredential(
+                    ssid = ssid,
+                    password = password,
+                    authType = NfcWifiCredential.AUTH_TYPE_WPA2_PSK,
+                    isWpa3 = wpa3,
+                )
+                joiningCredential = credential
+                autoCredential = null
+                pendingNfcCredential = credential
+                pendingNfcTargetSsid = null
+                pairing.dispose()
+                pairCamera()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun openQrScanner() {
+        if (connectionBusy || pairing.isWorking) {
+            status("正在连接相机，请完成当前连接后再扫码")
+            return
+        }
+        qrScan.launch(Intent(this, QrScanActivity::class.java))
+    }
+
+    /** 扫码成功后直接走连接流程，不再弹确认框。 */
+    private fun beginQrPairing(credential: NfcWifiCredential? = null, targetSsid: String? = null) {
+        if (isFinishing || isDestroyed) return
+        if (connectionBusy || pairing.isWorking) {
+            status("正在连接相机，请完成当前连接后再扫码")
+            return
+        }
+        pairing.dispose()
+        if (NxApp.isConnected) {
+            NxApp.disconnect()
+            refreshConnectedUi()
+        }
+        pendingNfcCredential = credential
+        pendingNfcTargetSsid = targetSsid
+        pendingNfcLaunch = false
+        pairCamera()
+    }
+
+    private fun confirmClearSavedPasswords() {
+        NxDialogBuilder(this)
+            .setTitle("清除已保存密码")
+            .setMessage("会清除所有已记住的 WLAN 密码与相机连接密钥，下次连接需要重新输入。")
+            .setPositiveButton("清除") { _, _ ->
+                val prefs = getSharedPreferences("camera_pair", 0)
+                val editor = prefs.edit()
+                prefs.all.keys.filter { it.startsWith(WIFI_KEY_PREFIX) }.forEach { editor.remove(it) }
+                editor.apply()
+                getSharedPreferences(PREFS_AUTH, MODE_PRIVATE).edit().clear().apply()
+                getSharedPreferences(PREFS_AUTH_IDS, MODE_PRIVATE).edit().clear().apply()
+                updateSavedHint()
+                toast("已清除保存的密码")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun authKeys(mac: String?, ssid: String?, ip: String?): List<String> = buildList {
+        mac?.trim()?.takeIf { it.isNotEmpty() }?.let { add("mac:" + it.lowercase(java.util.Locale.ROOT)) }
+        ssid?.takeIf { it.isNotBlank() }?.let { add("ssid:$it") }
+        ip?.takeIf { it.isNotBlank() }?.let { add("host:$it") }
+    }
+
+    /** 先按相机身份（MAC/SSID/主机）找，再兼容旧版本按 ip:port 存下的密钥。 */
+    private fun rememberedAuthKey(mac: String?, ssid: String?, ip: String, port: Int): String? {
+        val ids = getSharedPreferences(PREFS_AUTH_IDS, MODE_PRIVATE)
+        for (key in authKeys(mac, ssid, ip)) ids.getString(key, null)?.let { return it }
+        return getSharedPreferences(PREFS_AUTH, MODE_PRIVATE).getString("$ip:$port", null)
+    }
+
+    private fun saveAuthKey(mac: String?, ssid: String?, ip: String, port: Int, key: String) {
+        val editor = getSharedPreferences(PREFS_AUTH_IDS, MODE_PRIVATE).edit()
+        authKeys(mac, ssid, ip).forEach { editor.putString(it, key) }
+        editor.apply()
+        // NxApp.connect 仍按 ip:port 读取这个文件，先写入才能让整条会话带上鉴权
+        getSharedPreferences(PREFS_AUTH, MODE_PRIVATE).edit().putString("$ip:$port", key).apply()
+    }
+
+    private fun forgetAuthForCamera(mac: String?, ssid: String?, ip: String?, port: Int) {
+        if (ip != null) {
+            getSharedPreferences(PREFS_AUTH, MODE_PRIVATE).edit().remove("$ip:$port").apply()
+        }
+        val editor = getSharedPreferences(PREFS_AUTH_IDS, MODE_PRIVATE).edit()
+        authKeys(mac, ssid, ip).forEach { editor.remove(it) }
+        editor.apply()
+    }
+
     private fun showConnectionMenu() {
         val items = mutableListOf<Pair<String, () -> Unit>>(
+            "扫码连接" to { openQrScanner() },
             "NFC 碰一碰" to { showNfcPairing() },
             "连接帮助" to { OneUiTransitions.open(this, Intent(this, ConnectionHelpActivity::class.java)) },
         )
         if (!connectionBusy) {
             items.add(0, "手动连接" to { showManualConnection() })
+            items.add("选择相机 WLAN" to {
+                pairing.dispose()
+                pairing.start()
+            })
+            items.add("清除已保存密码" to { confirmClearSavedPasswords() })
             val cam = NxApp.camera
             val stock = NxApp.stockRvf.state.value
             if (cam != null && stock.camera === cam && stock.phase != StockRvfConnection.Phase.UNAVAILABLE) {
@@ -330,6 +639,7 @@ class MainActivity : AppCompatActivity() {
                 if (!connectionBusy) {
                     pairing.dispose()
                     pendingNfcCredential = null
+                    pendingNfcTargetSsid = null
                     pendingNfcLaunch = false
                     NxApp.disconnect()
                     refreshConnectedUi()
@@ -399,7 +709,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showNfcPairing() {
-        if (connectionBusy || pairing.isWorking) {
+        if (connectionBusy || pairing.isWorking || pendingNfcCredential != null || pendingNfcTargetSsid != null) {
             status("正在连接相机，请完成当前连接后再碰一碰")
             return
         }
@@ -419,13 +729,15 @@ class MainActivity : AppCompatActivity() {
         }
         if (nfcScanDialog?.isShowing == true) return
         nfcScanDialog = NxDialogBuilder(this).setTitle("NFC 碰一碰").setIcon(R.drawable.ic_oneui_nfc)
-            .setMessage("先在相机上开启无线连接，再将手机背部靠近相机的 NFC 标识。\n\n读到 WLAN 凭据后会询问是否连接，识别相机服务后打开相册。")
+            .setMessage("先开启相机无线，再靠近 NFC 标识。")
             .setNegativeButton("取消", null).show()
     }
 
     private fun readNfc(parse: () -> NfcTagInspection) {
         if (nfcReadJob?.isActive == true || nfcDialog?.isShowing == true) return
-        if (connectionBusy || pairing.isWorking) {
+        // A confirmed request may still be waiting for permissions or the
+        // system WLAN sheet; another tap must not stack a second request.
+        if (connectionBusy || pairing.isWorking || pendingNfcCredential != null || pendingNfcTargetSsid != null) {
             status("正在连接相机，请完成当前连接后再碰一碰")
             return
         }
@@ -439,6 +751,30 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return@launch
             nfcScanDialog?.dismiss()
             val credential = inspection.credential
+            val targetSsid = inspection.targetSsid
+            if (credential == null && targetSsid != null) {
+                NxApp.log("NFC 读取：原厂标签提供待确认的相机 WLAN")
+                status("已读取 NFC，确认后连接相机 WLAN")
+                nfcDialog = NxDialogBuilder(this@MainActivity).setTitle("通过 NFC 连接").setIcon(R.drawable.ic_oneui_nfc)
+                    .setMessage("目标 WLAN：$targetSsid\n" +
+                        if (NxApp.isConnected) "加密网络需输入密码；继续会断开当前相机。"
+                        else "加密网络需输入相机屏幕上的密码。")
+                    .setPositiveButton("连接") { _, _ ->
+                        pairing.dispose()
+                        NxApp.disconnect()
+                        refreshConnectedUi()
+                        pendingNfcCredential = null
+                        pendingNfcTargetSsid = targetSsid
+                        pendingNfcLaunch = true
+                        pairCamera()
+                    }.setNeutralButton("选择其他 WLAN") { _, _ ->
+                        pendingNfcCredential = null
+                        pendingNfcTargetSsid = null
+                        pendingNfcLaunch = true
+                        pairCamera()
+                    }.setNegativeButton("取消", null).show()
+                return@launch
+            }
             if (credential == null) {
                 val hints = inspection.hints.joinToString("\n") { hint ->
                     listOfNotNull(hint.model?.let { "型号：$it" }, hint.macSuffix?.let { "MAC 末六位：$it" }).joinToString(" · ")
@@ -454,6 +790,7 @@ class MainActivity : AppCompatActivity() {
                     })
                     .setPositiveButton("查找相机") { _, _ ->
                         pendingNfcCredential = null
+                        pendingNfcTargetSsid = null
                         pendingNfcLaunch = false
                         pairCamera()
                     }.setNegativeButton("关闭", null).show()
@@ -467,6 +804,7 @@ class MainActivity : AppCompatActivity() {
                     NxApp.disconnect()
                     refreshConnectedUi()
                     pendingNfcCredential = credential
+                    pendingNfcTargetSsid = null
                     pendingNfcLaunch = true
                     pairCamera()
                 }.setNegativeButton("取消", null).show()
@@ -531,6 +869,7 @@ class MainActivity : AppCompatActivity() {
         b.progress.visibility = if (busy) View.VISIBLE else View.INVISIBLE
         home.btnPair.isEnabled = !busy
         home.btnNfc.isEnabled = !busy
+        home.btnScan.isEnabled = !busy
         manual.btnConnect.isEnabled = !busy
         manual.btnDetect.isEnabled = !busy
         manual.btnSimulator.isEnabled = !busy
@@ -601,6 +940,7 @@ class MainActivity : AppCompatActivity() {
             b.cameraStateText.text = ""
         }
         updateSavedDevice()
+        updateSavedHint()
         renderedConnectionIp = ip
         renderedCamera = NxApp.camera
         connectionUiInitialized = true
@@ -720,6 +1060,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestCameraKey(found: CameraDiscovery.Result.Found, network: android.net.Network?) {
+        connectionKeyDialog?.dismiss()
         val input = android.widget.EditText(this).apply {
             hint = "连接密钥"
             setSingleLine()
@@ -728,11 +1069,12 @@ class MainActivity : AppCompatActivity() {
         }
         val dialog = NxDialogBuilder(this)
             .setTitle("连接鉴权")
-            .setMessage("查看相机「手机连接 → 显示连接密钥」")
+            .setMessage("查看相机「手机连接 → 显示连接密钥」，验证通过后会为这台相机记住。")
             .setView(input)
             .setNegativeButton("取消", null)
             .setPositiveButton("连接", null)
             .create()
+        connectionKeyDialog = dialog
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val key = input.text.toString().trim().lowercase(java.util.Locale.ROOT)
@@ -740,8 +1082,9 @@ class MainActivity : AppCompatActivity() {
                     input.error = "输入 16 位连接密钥"
                     return@setOnClickListener
                 }
-                getSharedPreferences("camera_auth", MODE_PRIVATE).edit()
-                    .putString("${found.ip}:${found.daemonPort}", key).apply()
+                // 先交给 connect 校验；服务端返回 200 才写入偏好存储
+                typedAuthKey = key
+                typedAuthKeyIp = found.ip
                 pendingKeyDialog = false
                 dialog.dismiss()
                 connect(found.ip, network, found)
@@ -751,8 +1094,11 @@ class MainActivity : AppCompatActivity() {
          * clear the paused connect intent: the user abandoned the NFC
          * auto-launch on purpose. */
         dialog.setOnDismissListener {
+            if (connectionKeyDialog === dialog) connectionKeyDialog = null
             if (pendingKeyDialog) {
                 pendingKeyDialog = false
+                typedAuthKey = null
+                typedAuthKeyIp = null
                 pendingNfcLaunch = false
                 pendingNfcCredential = null
             }
@@ -809,8 +1155,10 @@ class MainActivity : AppCompatActivity() {
                         val authRequired = com.nxwa.nxconnect.data.MiniJson.bool(
                             com.nxwa.nxconnect.data.MiniJson.parseObject(verify.info.raw), "http_auth") == true
                         if (authRequired) {
-                            val key = getSharedPreferences("camera_auth", MODE_PRIVATE)
-                                .getString("$ip:$connectedPort", null)
+                            // 同一台相机换 IP 也要能找回密钥：先按 MAC/SSID/主机找，再兼容旧 ip:port
+                            val ssid = com.nxwa.nxconnect.net.CameraWifi.ssid ?: pairing.boundSsid
+                            val key = typedAuthKey.takeIf { typedAuthKeyIp == ip }
+                                ?: rememberedAuthKey(verify.info.mac, ssid, ip, connectedPort)
                             if (key == null) {
                                 pendingKeyDialog = true
                                 requestCameraKey(verify, verify.network ?: route)
@@ -822,15 +1170,25 @@ class MainActivity : AppCompatActivity() {
                                     com.nxwa.nxconnect.net.AndroidHttpBinder(verify.network ?: route),
                                     ip, setOf(connectedPort), key))
                             if (response.code == 401) {
-                                status("连接密钥不正确", R.color.nx_warn)
+                                // 密码错或相机换了密钥：清掉旧记录，请用户重新输入
+                                forgetAuthForCamera(verify.info.mac, ssid, ip, connectedPort)
+                                typedAuthKey = null
+                                typedAuthKeyIp = null
+                                status("连接密钥已失效，请重新输入", R.color.nx_warn)
                                 pendingKeyDialog = true
                                 requestCameraKey(verify, verify.network ?: route)
                                 return@launch
                             }
                             if (response.code != 200) throw com.nxwa.nxconnect.net.NxException("连接鉴权失败：HTTP ${response.code}")
+                            // 只有服务端确认通过才落盘
+                            typedAuthKey = null
+                            typedAuthKeyIp = null
+                            saveAuthKey(verify.info.mac, ssid, ip, connectedPort, key)
                         }
                         NxApp.connect(ip, connectedPort, connectedCgiPort,
-                            com.nxwa.nxconnect.net.CameraProfile.fromInfo(verify.info.raw), network = verify.network ?: route)
+                            com.nxwa.nxconnect.net.CameraProfile.fromInfo(verify.info.raw),
+                            network = verify.network ?: route,
+                            cameraIdentity = verify.info.downloadIdentity)
                         established = true
                         manual.portInput.setText(connectedPort.toString())
                         manual.cgiPortInput.setText(connectedCgiPort.toString())
@@ -844,6 +1202,12 @@ class MainActivity : AppCompatActivity() {
                                 .putString("model", verify.info.model).putString("ip", ip).putInt("port", connectedPort).apply()
                             home.btnPair.text = "连接"
                         }
+                        // 链路已建立，这时保存的 WLAN 密码才是被相机实际接受的
+                        joiningCredential?.takeIf {
+                            it.ssid == (com.nxwa.nxconnect.net.CameraWifi.ssid ?: pairing.boundSsid)
+                        }?.let { saveWifiCredential(it) }
+                        joiningCredential = null
+                        autoCredential = null
                         val info = verify.info
                         val detail = listOfNotNull(
                             info.model?.let { "机型 $it" },
@@ -893,4 +1257,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    private companion object {
+        /** camera_pair 里按 SSID 保存密码的键前缀。 */
+        const val WIFI_KEY_PREFIX = "wifi_cred_"
+        const val PREFS_AUTH = "camera_auth"
+        const val PREFS_AUTH_IDS = "camera_auth_ids"
+    }
 }

@@ -47,10 +47,18 @@ class OsdView @JvmOverloads constructor(
     /** prepareFrame 返回后，调用方必须把 frame 的 Map / ByteArray 视为只读。 */
     class PreparedFrame internal constructor(
         internal val frame: NxOsd.Frame,
-        internal val keyedBlocks: Map<Int, ByteArray>,
+        val keyedBlocks: Map<Int, ByteArray>,
         internal val opaqueCounts: Map<Int, Int>,
+        internal val fullyOpaqueCounts: Map<Int, Int>,
     ) {
         val changedBlockCount: Int get() = frame.blocks.size
+
+        /**
+         * 本帧变化块加起来是否覆盖整帧。只适合单帧全量响应；OsdView 判断
+         * 画布是否被完全遮住时会按块累计，不能只看这一帧的变化块。
+         */
+        val coversWholeFrame: Boolean
+            get() = fullyOpaqueCounts.values.sum() >= frame.frameW * frame.frameH
     }
 
     companion object {
@@ -70,15 +78,19 @@ class OsdView @JvmOverloads constructor(
             NxOsdValidator.validateFrame(frame, geometry)
             val keyed = LinkedHashMap<Int, ByteArray>(frame.blocks.size)
             val counts = LinkedHashMap<Int, Int>(frame.blocks.size)
+            val fullyOpaque = LinkedHashMap<Int, Int>(frame.blocks.size)
             for ((index, block) in frame.blocks) {
                 val pixels = block.rgba.copyOf()
                 var opaque = 0
+                var full = 0
                 var p = 0
                 while (p < pixels.size) {
                     if (serverAlpha) {
                         // 纯叠层模式：服务端返回预乘 alpha；copyPixelsFromBuffer
                         // 直接写入 ARGB_8888 的预乘存储，保持原字节即可。
-                        if (pixels[p + 3].toInt() != 0) opaque++
+                        val alpha = pixels[p + 3].toInt() and 0xFF
+                        if (alpha != 0) opaque++
+                        if (alpha == 0xFF) full++
                     } else {
                         // 阈值严格为 0。RGB=(1,0,0) 等近黑 UI 仍完全保留。
                         val black = blackKey && pixels[p] == 0.toByte() &&
@@ -86,14 +98,15 @@ class OsdView @JvmOverloads constructor(
                         // 按 RGB 黑键控生成显示 Alpha；原 Alpha 的语义未约定，原值另行保留。
                         // Alpha=0 时 RGB 也为 0，Alpha=255 时保留原 RGB，符合预乘格式。
                         pixels[p + 3] = if (black) 0.toByte() else 0xFF.toByte()
-                        if (!black) opaque++
+                        if (!black) { opaque++; full++ }
                     }
                     p += 4
                 }
                 keyed[index] = pixels
                 counts[index] = opaque
+                fullyOpaque[index] = full
             }
-            return PreparedFrame(frame, keyed, counts)
+            return PreparedFrame(frame, keyed, counts, fullyOpaque)
         }
     }
 
@@ -109,8 +122,13 @@ class OsdView @JvmOverloads constructor(
         hashes = IntArray(BLOCK_COUNT)
         received = BooleanArray(BLOCK_COUNT)
         opaquePixels = IntArray(BLOCK_COUNT)
+        fullyOpaquePixels = IntArray(BLOCK_COUNT)
+        fullyOpaqueTotal = 0
+        blockBitmap?.recycle()
+        blockBitmap = null
         bitmap = null
         bitmapCanvas = null
+        lastFrameFullyOpaque = false
         reset()
     }
 
@@ -119,6 +137,8 @@ class OsdView @JvmOverloads constructor(
     private var hashes = IntArray(BLOCK_COUNT)
     private var received = BooleanArray(BLOCK_COUNT)
     private var opaquePixels = IntArray(BLOCK_COUNT)
+    private var fullyOpaquePixels = IntArray(BLOCK_COUNT)
+    private var fullyOpaqueTotal = 0
     private var bitmap: Bitmap? = null
     private var bitmapCanvas: Canvas? = null
     private var blockBitmap: Bitmap? = null
@@ -148,6 +168,13 @@ class OsdView @JvmOverloads constructor(
 
     val hasVisibleContent: Boolean
         get() { checkMainThread(); return opaquePixels.any { it > 0 } }
+
+    /**
+     * 最近一次提交的纯叠层帧是否整帧不透明。整帧不透明时 OsdView 会盖住
+     * 下面的取景；Activity 用它给出“屏幕叠层挡住了实时画面”的明确提示。
+     */
+    var lastFrameFullyOpaque: Boolean = false
+        private set
 
     /** 使用 LiveViewView 给出的同一显示矩形，避免两个 View 独立取整造成错位。 */
     fun setViewport(rect: RectF, compatible: Boolean) {
@@ -184,6 +211,9 @@ class OsdView @JvmOverloads constructor(
         hashes.fill(0)
         received.fill(false)
         opaquePixels.fill(0)
+        fullyOpaquePixels.fill(0)
+        fullyOpaqueTotal = 0
+        lastFrameFullyOpaque = false
         bitmap?.eraseColor(Color.TRANSPARENT)
         invalidate()
     }
@@ -206,10 +236,12 @@ class OsdView @JvmOverloads constructor(
         val frame = prepared.frame
         NxOsdValidator.validateFrame(frame, geometry) // 任何写入前检查所有原始块。
         check(prepared.keyedBlocks.keys == frame.blocks.keys &&
-            prepared.opaqueCounts.keys == frame.blocks.keys) { "键控块与协议帧不一致" }
+            prepared.opaqueCounts.keys == frame.blocks.keys &&
+            prepared.fullyOpaqueCounts.keys == frame.blocks.keys) { "键控块与协议帧不一致" }
         for (index in frame.blocks.keys) {
             check(prepared.keyedBlocks.getValue(index).size == BLOCK_BYTES) { "键控块长度错误" }
             check(prepared.opaqueCounts.getValue(index) in 0..BLOCK_W * BLOCK_H)
+            check(prepared.fullyOpaqueCounts.getValue(index) in 0..BLOCK_W * BLOCK_H)
         }
         if (frame.blocks.isEmpty()) return
         ensureBitmaps()
@@ -223,9 +255,13 @@ class OsdView @JvmOverloads constructor(
         frame.applyTo(rgba) // 复用协议层合成，绝不把显示 Alpha 写回原始画布。
         frame.updateHashes(hashes) // 全部合成成功后，才声明持有这些服务端哈希。
         for (index in frame.blocks.keys) {
+            val blockFull = prepared.fullyOpaqueCounts.getValue(index)
+            fullyOpaqueTotal += blockFull - fullyOpaquePixels[index]
+            fullyOpaquePixels[index] = blockFull
             received[index] = true
             opaquePixels[index] = prepared.opaqueCounts.getValue(index)
         }
+        lastFrameFullyOpaque = fullyOpaqueTotal == FRAME_W * FRAME_H
         // 每帧只提交一次脏区：取所有变化块外扩后的源矩形并集。
         var left = FRAME_W
         var top = FRAME_H
@@ -295,6 +331,9 @@ class OsdView @JvmOverloads constructor(
         hashes.fill(0)
         received.fill(false)
         opaquePixels.fill(0)
+        fullyOpaquePixels.fill(0)
+        fullyOpaqueTotal = 0
+        lastFrameFullyOpaque = false
         super.onDetachedFromWindow()
     }
 

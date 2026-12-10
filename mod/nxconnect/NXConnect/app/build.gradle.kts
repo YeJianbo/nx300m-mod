@@ -25,8 +25,8 @@ android {
         targetSdk = 35
         testInstrumentationRunner = "com.nxwa.nxconnect.GalleryInteractionProbe"
         // 版本规则：<主>.<次>.<修订>；每加一次功能或修一批 bug 就把 versionCode +1
-        versionCode = 92
-        versionName = "0.23.1"
+        versionCode = 93
+        versionName = "0.23.2"
 
         externalNativeBuild {
             cmake {
@@ -137,6 +137,11 @@ dependencies {
     implementation(libs.androidx.swiperefresh)
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
+    // 扫码配对：CameraX 只取预览与分析用例，二维码解码交给纯 Java 的 ZXing core
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.zxing.core)
 
     // 协议层是纯 JVM 的（不依赖 Android 类），所以能在本机直接跑单元测试。
     // 测试里用 JDK 内置 HttpServer 模拟相机端，被测对象是真实的 NxCamera 实现。

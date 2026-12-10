@@ -60,6 +60,43 @@ printf '%s autoexec start panel=%s menu=%s\n' \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${NX_REMOTE_PANEL_SHORTCUT:-0}" "${NX_REMOTE_MENU_KEY:-0}" \
     >>"$NX_FN_KEY_LOG" 2>/dev/null || :
 milestone_sync
+# The auto-start preference is read here, before the Wi-Fi worker and before
+# the RAM service entry. Disabled auto-start must still install the stock-menu
+# request path, but must not start Wi-Fi, remote, LUT or hotspot by accident.
+self_start=1
+pref=$service/.state/nxmod-autostart
+if [ -f "$pref" ] && [ ! -L "$pref" ]; then
+    IFS= read -r self_start < "$pref" || self_start=1
+fi
+case $self_start in 0|1) ;; *) self_start=1 ;; esac
+# The separate menu path is not enabled by default. Ignore 0 unless the
+# explicit candidate marker is present; otherwise a normal boot would skip
+# Wi-Fi and the full service with no menu entry to recover from.
+menu_candidate=0
+[ "${NXMOD_MENU_CANDIDATE:-0}" = 1 ] && menu_candidate=1
+if [ -f "$service/MENU_CANDIDATE" ] && [ ! -L "$service/MENU_CANDIDATE" ]; then
+    menu_candidate=1
+fi
+if [ "$self_start" = 0 ] && [ "$menu_candidate" = 0 ]; then
+    printf '%s autoexec ignore autostart=0: menu candidate disabled\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+    self_start=1
+fi
+if [ "$self_start" = 0 ] && [ "$menu_candidate" = 1 ] && [ "${NXMOD_ONDEMAND:-0}" != 1 ]; then
+    export NXMOD_MENU_ONLY=1
+    service_exit=1
+    if [ -r "$service/mfw-service-entry.sh" ]; then
+        NX300M_MOD_ROOT="$service" NX_MOD_ROOT="$service" \
+            /bin/sh "$service/mfw-service-entry.sh"
+        service_exit=$?
+    fi
+    printf '%s autoexec menu-only wifi=skipped service=%s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$service_exit" \
+        >>"$NX_FN_KEY_LOG" 2>/dev/null || :
+    milestone_sync
+    exit "$service_exit"
+fi
 wifi_exit=0
 if [ -r "$lens/autoexec-wifi.sh" ]; then
     /bin/sh "$lens/autoexec-wifi.sh" || wifi_exit=$?

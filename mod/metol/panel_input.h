@@ -50,43 +50,48 @@ static inline void nx_panel_input_set_stock_parent(struct nx_panel_input *input,
     fprintf(stderr, "PANEL_FOCUS_SNAPSHOT captured=0x%lx restore=0x%lx fallback=0x%lx transient=%d\n",
         previous, input->previous_focus, parent, transient);
 }
-static void nx_panel_input_restore_focus(struct nx_panel_input *input) {
-    if (!input->display || !input->focus_saved || input->focus_restored) return;
-    input->focus_restored = 1;
+static void nx_panel_input_finish(struct nx_panel_input *input, int hide) {
+    if (!input->display || (hide && input->unmapped)) return;
+    int restore = input->focus_saved && !input->focus_restored;
+    if (!hide && !restore) return;
     XErrorHandler old = XSetErrorHandler(nx_panel_input_ignore_error);
-    Window current; int revert; XWindowAttributes attributes;
-    XGetInputFocus(input->display, &current, &revert);
-    /* A stock dialog may already have reclaimed focus. Closing this panel
-     * must not move it back to an older stock window in that case. */
-    if (current == input->window) {
-        Window target = input->previous_focus;
-        int target_revert = input->previous_revert;
-        if (target == None || (target != PointerRoot &&
-            (!XGetWindowAttributes(input->display, target, &attributes) || attributes.map_state != IsViewable))) {
-            target = PointerRoot;
-            if (input->fallback_focus != None && XGetWindowAttributes(input->display, input->fallback_focus, &attributes) &&
-                    attributes.map_state == IsViewable) {
-                target = input->fallback_focus;
-                target_revert = RevertToParent;
+    Window current = None, target = None;
+    if (restore) {
+        input->focus_restored = 1;
+        int revert; XWindowAttributes attributes;
+        XGetInputFocus(input->display, &current, &revert);
+        /* A stock dialog may already have reclaimed focus. */
+        if (current == input->window) {
+            target = input->previous_focus;
+            int target_revert = input->previous_revert;
+            if (target == None || (target != PointerRoot &&
+                (!XGetWindowAttributes(input->display, target, &attributes) || attributes.map_state != IsViewable))) {
+                target = PointerRoot;
+                if (input->fallback_focus != None && XGetWindowAttributes(input->display, input->fallback_focus, &attributes) &&
+                        attributes.map_state == IsViewable) {
+                    target = input->fallback_focus;
+                    target_revert = RevertToParent;
+                }
             }
+            XSetInputFocus(input->display, target, target_revert, CurrentTime);
         }
-        XSetInputFocus(input->display, target, target_revert, CurrentTime);
-        fprintf(stderr, "PANEL_FOCUS_RETURN from=0x%lx to=0x%lx\n", current, target);
-    } else fprintf(stderr, "PANEL_FOCUS_RETURN retained=0x%lx\n", current);
-    XSync(input->display, False);
+    }
+    /* Focus and unmap are ordered on one connection. Fence both requests
+     * before forwarding any queued input, with the error handler in place. */
+    if (hide) XUnmapWindow(input->display, input->window);
+    if (hide || target != None) XSync(input->display, False);
     XSetErrorHandler(old);
+    if (hide) input->unmapped = 1;
+    if (target != None)
+        fprintf(stderr, "PANEL_FOCUS_RETURN from=0x%lx to=0x%lx\n", current, target);
+    else if (restore)
+        fprintf(stderr, "PANEL_FOCUS_RETURN retained=0x%lx\n", current);
+}
+static void nx_panel_input_restore_focus(struct nx_panel_input *input) {
+    nx_panel_input_finish(input, 0);
 }
 static void nx_panel_input_hide(struct nx_panel_input *input) {
-    if (!input->display || input->unmapped) return;
-    nx_panel_input_restore_focus(input);
-    /* A focus-lost yield can race the window's own destruction; an unmap of
-     * a dead window must not abort the panel through the default handler. */
-    XErrorHandler old = XSetErrorHandler(nx_panel_input_ignore_error);
-    XUnmapWindow(input->display, input->window);
-    /* Fence the focus handoff before checking events still addressed here. */
-    XSync(input->display, False);
-    XSetErrorHandler(old);
-    input->unmapped = 1;
+    nx_panel_input_finish(input, 1);
 }
 static Bool nx_panel_input_is_s1(Display *display, XEvent *event, XPointer data) {
     const struct nx_panel_input *input = (const struct nx_panel_input *)data;

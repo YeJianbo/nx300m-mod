@@ -341,32 +341,14 @@ object NxHttp {
         binder: HttpBinder = HttpBinder.None,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
         onChunk: (ByteArray, Int) -> Unit,
-    ): Long = withContext(Dispatchers.IO) {
-        val conn = open(url, timeoutMs, binder)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw NxException("相机返回 HTTP $code：$url")
-            }
-            val total = conn.contentLengthLong
-            val buf = ByteArray(64 * 1024)
-            var read = 0L
-            conn.inputStream.use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    onChunk(buf, n)
-                    read += n
-                    onProgress(read, total)
-                }
-            }
-            read
-        } catch (e: IOException) {
-            throw NxException("下载中断：${e.message}", e)
-        } finally {
-            conn.disconnect()
-        }
-    }
+    ): Long = downloadComplete(
+        url = url,
+        timeoutMs = timeoutMs,
+        binder = binder,
+        ensureCurrent = {},
+        onProgress = onProgress,
+        onChunk = onChunk,
+    )
 
     /** Full-file verification never follows redirects or accepts a partial HTTP response. */
     suspend fun downloadComplete(
@@ -374,6 +356,7 @@ object NxHttp {
         timeoutMs: Int,
         binder: HttpBinder,
         ensureCurrent: () -> Unit,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
         onChunk: (ByteArray, Int) -> Unit,
     ): Long = withContext(Dispatchers.IO) {
         coroutineContext.ensureActive()
@@ -402,6 +385,7 @@ object NxHttp {
                     read += n
                     if (total >= 0 && read > total) throw NxException("完整文件响应长度超过声明值")
                     onChunk(buffer, n)
+                    onProgress(read, total)
                 }
             }
             if (total >= 0 && read != total) throw NxException("完整文件响应被截断")

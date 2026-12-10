@@ -71,6 +71,18 @@
               app:cornerRadius="20dp"
               android:textStyle="bold" />
           </LinearLayout>
+          <TextView
+            android:id="@+id/savedHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="10dp"
+            android:text="扫码或连接后会记住相机热点密码"
+            android:textColor="@color/nx_on_surface_variant"
+            android:textSize="12sp"
+            android:maxLines="2"
+            android:ellipsize="end" />
         </LinearLayout>
       </com.google.android.material.card.MaterialCardView>
       <com.google.android.material.card.MaterialCardView
@@ -201,6 +213,32 @@
           android:layout_width="match_parent"
           android:layout_height="wrap_content"
           android:orientation="vertical">
+          <com.google.android.material.button.MaterialButton
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:id="@+id/btnScan"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:text="扫码连接"
+            android:minHeight="60dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:textColor="@color/nx_on_surface"
+            android:textSize="17sp"
+            android:gravity="start|center_vertical"
+            app:cornerRadius="0dp"
+            app:icon="@drawable/ic_camera"
+            app:iconSize="24dp"
+            app:iconTint="@color/nx_primary"
+            app:iconPadding="14dp"
+            app:iconGravity="start" />
+          <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginStart="58dp"
+            android:layout_marginEnd="20dp"
+            android:background="@color/nx_outline_variant" />
           <com.google.android.material.button.MaterialButton
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

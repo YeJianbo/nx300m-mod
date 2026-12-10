@@ -38,10 +38,132 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 取景器对外可见的状态；只描述客户端看到的东西，不伪装成相机状态。 */
+enum class ViewfinderState {
+    CONNECTING,
+    WAITING_FIRST_FRAME,
+    STREAMING,
+    RECONNECTING,
+    STOPPED,
+}
+
+/**
+ * 取景状态机（纯 JVM，可单测）。
+ *
+ * 之前黑屏最难排查的地方是“没有帧”和“帧是黑的”在界面上完全一样。这里把
+ * “已连接但还没出帧”“已出帧但流断了”“连续失败停止”分开，LiveViewView
+ * 在还没有任何帧时把当前状态直接画在黑底上。
+ */
+class ViewfinderStatusTracker {
+    var state: ViewfinderState = ViewfinderState.CONNECTING
+        private set
+    var message: String = "正在连接取景…"
+        private set
+    var hasFrame: Boolean = false
+        private set
+
+    fun onStart(keepFrame: Boolean = false) {
+        hasFrame = keepFrame && hasFrame
+        state = if (hasFrame) ViewfinderState.RECONNECTING else ViewfinderState.CONNECTING
+        message = if (hasFrame) "正在重新连接取景流…（保留上一帧）" else "正在连接取景…"
+    }
+
+    fun onOpened() {
+        if (hasFrame) {
+            state = ViewfinderState.STREAMING
+            message = "取景流已连接，等待新帧（保留上一帧）"
+        } else {
+            state = ViewfinderState.WAITING_FIRST_FRAME
+            message = "已连接取景流，等待相机出帧…"
+        }
+    }
+
+    fun onFrame(width: Int, height: Int) {
+        hasFrame = true
+        state = ViewfinderState.STREAMING
+        message = "${width}×${height}"
+    }
+
+    fun onFrameRate(text: String) {
+        if (hasFrame) message = text
+    }
+
+    fun onWaitingForData() {
+        message = if (hasFrame) "取景暂不可用，保留上一帧" else "取景暂不可用，等待相机出流…"
+    }
+
+    fun onDecodeFailure(bytes: Int) {
+        message = if (hasFrame) "取景帧解码失败（${bytes} 字节），保留上一帧"
+        else "收到 ${bytes} 字节取景数据，但无法解码为 JPEG"
+    }
+
+    fun onRetry(attempt: Int, max: Int) {
+        state = ViewfinderState.RECONNECTING
+        message = if (hasFrame) "取景请求失败，重试 $attempt/$max（保留上一帧）"
+        else "取景请求失败，重试 $attempt/$max"
+    }
+
+    fun onDropped() {
+        state = ViewfinderState.RECONNECTING
+        message = if (hasFrame) "取景流已断开，正在重连…（保留上一帧）"
+        else "取景流已断开，正在重连…"
+    }
+
+    fun onReconnect(reason: String, retrySeconds: Int) {
+        state = ViewfinderState.RECONNECTING
+        message = if (hasFrame) {
+            "取景流中断：$reason；${retrySeconds}s 后重连（保留上一帧）"
+        } else {
+            "取景流中断：$reason；${retrySeconds}s 后重连"
+        }
+    }
+
+    fun onStopped(reason: String) {
+        state = ViewfinderState.STOPPED
+        message = reason
+    }
+}
+
+/** 与 Android 无关的显示矩形，便于单测取景比例计算。 */
+data class FitRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+    val isEmpty: Boolean get() = width <= 0f || height <= 0f
+}
+
+/** 按源比例居中缩放到可用区域；非法尺寸返回空矩形。 */
+fun fitViewport(
+    sourceWidth: Int,
+    sourceHeight: Int,
+    availableWidth: Float,
+    availableHeight: Float,
+): FitRect {
+    if (sourceWidth <= 0 || sourceHeight <= 0 ||
+        !availableWidth.isFinite() || !availableHeight.isFinite() ||
+        availableWidth <= 0f || availableHeight <= 0f
+    ) {
+        return FitRect(0f, 0f, 0f, 0f)
+    }
+    val scale = minOf(availableWidth / sourceWidth, availableHeight / sourceHeight)
+    val width = sourceWidth * scale
+    val height = sourceHeight * scale
+    val left = (availableWidth - width) / 2f
+    val top = (availableHeight - height) / 2f
+    return FitRect(left, top, left + width, top + height)
+}
+
 /**
  * NV12 实时取景底图，继续复用已有 Nv12Decoder。
  * 每路最多一个请求；画质和请求起点间隔可在运行时改变，不 stop/start。
  * 正常模式保留原来的 40ms 下限；叠加模式由 Activity 设置低画质和 500ms 下限。
+ *
+ * 取景流没有首帧时，onDraw 会把当前状态直接画在黑底上，避免“永久黑屏但
+ * 不知道是没连上、鉴权失败还是相机端没有视频源”。
  */
 class LiveViewView @JvmOverloads constructor(
     context: Context,
@@ -51,6 +173,7 @@ class LiveViewView @JvmOverloads constructor(
 
     companion object {
         private const val MAX_CONSECUTIVE_FAILURES = 6
+        private const val MAX_MJPEG_FAILURES = 12
     }
 
     var osdGeometry = com.nxwa.nxconnect.net.OsdGeometry.NX500
@@ -88,7 +211,23 @@ class LiveViewView @JvmOverloads constructor(
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val destination = RectF()
 
+    /** 没有帧时直接画在黑底上的提示；已出帧后保持为空。 */
+    private var overlayText: String? = null
+    private val overlayTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+    }
+    private val overlayBackgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC000000.toInt()
+    }
+    private val overlayRect = RectF()
+
+    private val status = ViewfinderStatusTracker()
+
     val isRunning: Boolean get() = job?.isActive == true
+
+    /** 当前是否至少显示过一帧；只在主线程读取。 */
+    val hasFrame: Boolean get() = status.hasFrame
 
     /**
      * 最近一次统计出的取景帧率。
@@ -109,6 +248,8 @@ class LiveViewView @JvmOverloads constructor(
 
     fun start() {
         if (isRunning) return
+        status.onStart(keepFrame = bitmap?.isRecycled == false)
+        publishStatus(showOnBlack = true)
         val previous = job
         job = scope.launch {
             // cancel 不代表阻塞 HTTP 已返回；重启本路前等旧请求退出。
@@ -124,6 +265,19 @@ class LiveViewView @JvmOverloads constructor(
                 runPolling(camera)
             }
         }
+    }
+
+    /**
+     * 重新打开取景流。MJPEG 的 downsample 和编码参数在建立连接时固定，
+     * 切换画质必须换一条连接；OSD 循环不受影响。
+     */
+    fun restartStream() {
+        if (!isRunning) {
+            start()
+            return
+        }
+        stop()
+        start()
     }
 
     /**
@@ -144,7 +298,14 @@ class LiveViewView @JvmOverloads constructor(
                 val stream = MjpegStream(camera.baseUrl, camera.httpBinder, downsample = wantLow)
                 mjpeg = stream
                 try {
-                    stream.readFrames { frame ->
+                    stream.readFrames(
+                        onOpened = {
+                            withContext(Dispatchers.Main) {
+                                status.onOpened()
+                                publishStatus(showOnBlack = true)
+                            }
+                        },
+                    ) { frame ->
                         if (!isActive || NxApp.camera !== camera) return@readFrames false
                         val decoded = try {
                             BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size, decoderOptions)
@@ -153,41 +314,58 @@ class LiveViewView @JvmOverloads constructor(
                         }
                         if (decoded == null) {
                             withContext(Dispatchers.Main) {
-                                onStatus?.invoke("无法解码取景帧（${frame.jpeg.size} 字节），继续接收")
+                                status.onDecodeFailure(frame.jpeg.size)
+                                publishStatus(showOnBlack = true)
                             }
                             return@readFrames true
                         }
-                        withContext(Dispatchers.Main) { postFrame(decoded, wantLow) }
+                        // A frame that actually decoded proves the stream works;
+                        // do not let earlier transient failures permanently stop it.
+                        failures = 0
+                        retryDelay = 1_000L
                         frames++
                         val now = SystemClock.elapsedRealtime()
                         val window = now - lastFpsAt
-                        if (window >= 1_500L) {
-                            val fps = frames * 1000.0 / window.coerceAtLeast(1L)
-                            val q = if (wantLow) "低画质" else "高画质"
-                            withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
+                            val firstFrame = !status.hasFrame
+                            postFrame(decoded, wantLow)
+                            status.onFrame(decoded.width, decoded.height)
+                            if (window >= 1_500L) {
+                                val fps = frames * 1000.0 / window.coerceAtLeast(1L)
                                 liveFps = fps
-                                onStatus?.invoke("${decoded.width}×${decoded.height} · $q · " +
-                                    String.format(Locale.US, "%.1ffps", fps))
+                                status.onFrameRate(
+                                    "${decoded.width}×${decoded.height} · " +
+                                        (if (wantLow) "低画质" else "高画质") +
+                                        " · " + String.format(Locale.US, "%.1ffps", fps),
+                                )
+                                publishStatus(showOnBlack = false)
+                                frames = 0
+                                lastFpsAt = now
+                            } else if (firstFrame) {
+                                publishStatus(showOnBlack = false)
                             }
-                            frames = 0
-                            lastFpsAt = now
                         }
                         true
                     }
                     // EOF without cancellation: treat as a dropped stream and reconnect.
                     if (!isActive) return
-                    withContext(Dispatchers.Main) { onStatus?.invoke("取景流已断开，正在重连…") }
+                    withContext(Dispatchers.Main) {
+                        status.onDropped()
+                        publishStatus(showOnBlack = true)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     if (!isActive) return
                     failures++
-                    NxApp.log("取景流中断：${e.message ?: e.javaClass.simpleName}")
+                    val reason = e.message ?: e.javaClass.simpleName
+                    NxApp.log("取景流中断：$reason")
                     withContext(Dispatchers.Main) {
-                        onStatus?.invoke("取景流中断，${retryDelay / 1000}s 后重连（保留上一帧）")
+                        status.onReconnect(reason, (retryDelay / 1000).toInt())
+                        publishStatus(showOnBlack = true)
                     }
-                    if (failures >= 12) {
-                        stop("取景流连续失败：${e.message ?: e.javaClass.simpleName}")
+                    if (failures >= MAX_MJPEG_FAILURES) {
+                        stop("取景流连续失败：$reason")
                         return
                     }
                 } finally {
@@ -210,7 +388,14 @@ class LiveViewView @JvmOverloads constructor(
         }
     }
 
-    /** 把解码好的 Bitmap 换成 View 的当前帧；旧 Bitmap 交给 GC。只在主线程调用。 */
+    /**
+     * 把解码好的 Bitmap 换成 View 的当前帧；旧 Bitmap 交给 GC。只在主线程调用。
+     *
+     * 不做 inBitmap 池：本 View 由硬件加速 Canvas 绘制，display list 在 RenderThread
+     * 上异步执行，框架没有“该位图已离开渲染”的完成回调。复用旧帧的像素会覆盖可能
+     * 仍在显示的图像，recycle 更会直接崩溃；因此保留逐帧分配，旧帧只交给 GC。
+     * 有界池须在实机上记录分配率、GC 和帧间隔，并检查换帧撕裂后再启用。
+     */
     private fun postFrame(decoded: Bitmap, wantLow: Boolean) {
         val old = bitmap
         bitmap = decoded
@@ -221,7 +406,7 @@ class LiveViewView @JvmOverloads constructor(
         invalidate()
         if (needNew) {
             val q = if (wantLow) "低画质" else "高画质"
-            onStatus?.invoke("${decoded.width}×${decoded.height} · $q · 等待帧率统计")
+            status.onFrameRate("${decoded.width}×${decoded.height} · $q · 等待帧率统计")
         }
     }
 
@@ -246,7 +431,8 @@ class LiveViewView @JvmOverloads constructor(
                         stop(reason)
                         return
                     }
-                    onStatus?.invoke("取景重试 $failures/$MAX_CONSECUTIVE_FAILURES，保留上一帧")
+                    status.onRetry(failures, MAX_CONSECUTIVE_FAILURES)
+                    publishStatus(showOnBlack = true)
                     NxApp.log(reason)
                     pace(started, 300L)
                     continue
@@ -258,7 +444,8 @@ class LiveViewView @JvmOverloads constructor(
                     // 出流时偶发空体、空转时稳定空体，均不是网络/解码失败。
                     failures = 0
                     waitingForData = true
-                    onStatus?.invoke("取景暂不可用，保留上一帧并等待出流")
+                    status.onWaitingForData()
+                    publishStatus(showOnBlack = true)
                     pace(started, 300L)
                     continue
                 }
@@ -272,7 +459,8 @@ class LiveViewView @JvmOverloads constructor(
                         stop(reason)
                         return
                     }
-                    onStatus?.invoke("$reason，正在重试")
+                    status.onDecodeFailure(data.size)
+                    publishStatus(showOnBlack = true)
                     pace(started, 200L)
                     continue
                 }
@@ -292,6 +480,7 @@ class LiveViewView @JvmOverloads constructor(
                 bmp.setPixels(decoded.pixels, 0, decoded.width, 0, 0, decoded.width, decoded.height)
                 if (needNew) updateViewport()
                 invalidate()
+                status.onFrame(decoded.width, decoded.height)
 
                 frames++
                 val now = SystemClock.elapsedRealtime()
@@ -299,12 +488,15 @@ class LiveViewView @JvmOverloads constructor(
                 if (needNew || waitingForData || window >= 1500L) {
                     val fps = frames * 1000.0 / window.coerceAtLeast(1L)
                     liveFps = fps
-                    val q = if (wantLow) "低画质" else "高画质"
-                    onStatus?.invoke("${decoded.width}×${decoded.height} · $q · " +
-                        String.format(Locale.US, "%.1ffps", fps))
+                    status.onFrameRate(
+                        "${decoded.width}×${decoded.height} · " +
+                            (if (wantLow) "低画质" else "高画质") +
+                            " · " + String.format(Locale.US, "%.1ffps", fps),
+                    )
                     frames = 0
                     lastFpsAt = now
                     waitingForData = false
+                    publishStatus(showOnBlack = false)
                 }
                 pace(started)
             }
@@ -330,7 +522,11 @@ class LiveViewView @JvmOverloads constructor(
         mjpeg?.close()
         job?.cancel()
         // 保留 Job，供下一次 start / stopAndJoin 等待阻塞请求退出。
-        if (reason != null) onStopped?.invoke(reason)
+        if (reason != null) {
+            status.onStopped(reason)
+            publishStatus(showOnBlack = true)
+            onStopped?.invoke(reason)
+        }
     }
 
     suspend fun stopAndJoin() {
@@ -340,20 +536,29 @@ class LiveViewView @JvmOverloads constructor(
         if (job === previous) job = null
     }
 
+    private fun publishStatus(showOnBlack: Boolean = !status.hasFrame) {
+        overlayText = if (showOnBlack) status.message else null
+        invalidate()
+        onStatus?.invoke(status.message)
+    }
+
     private fun updateViewport() {
         val sourceW = bitmap?.width ?: osdGeometry.width
         val sourceH = bitmap?.height ?: osdGeometry.height
         val availableW = width - paddingLeft - paddingRight
         val availableH = height - paddingTop - paddingBottom
-        if (availableW <= 0 || availableH <= 0) {
+        val fitted = fitViewport(
+            sourceW,
+            sourceH,
+            availableW.toFloat(),
+            availableH.toFloat(),
+        )
+        if (fitted.isEmpty) {
             destination.setEmpty()
         } else {
-            val scale = minOf(availableW.toFloat() / sourceW, availableH.toFloat() / sourceH)
-            val w = sourceW * scale
-            val h = sourceH * scale
-            val left = paddingLeft + (availableW - w) / 2f
-            val top = paddingTop + (availableH - h) / 2f
-            destination.set(left, top, left + w, top + h)
+            val left = paddingLeft + fitted.left
+            val top = paddingTop + fitted.top
+            destination.set(left, top, left + fitted.width, top + fitted.height)
         }
         // 附件还提到 720×404 等取景尺寸，其与 OSD 的坐标关系未验证，不能擅自拉伸。
         val compatible = sourceW.toLong() * osdGeometry.height == sourceH.toLong() * osdGeometry.width
@@ -373,8 +578,55 @@ class LiveViewView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
-        val bmp = bitmap ?: return
-        if (!bmp.isRecycled && !destination.isEmpty) canvas.drawBitmap(bmp, null, destination, paint)
+        val bmp = bitmap
+        if (bmp != null && !bmp.isRecycled && !destination.isEmpty) {
+            canvas.drawBitmap(bmp, null, destination, paint)
+        }
+        val message = overlayText
+        if (message != null && (bmp == null || bmp.isRecycled)) {
+            drawOverlay(canvas, message)
+        }
+    }
+
+    private fun drawOverlay(canvas: Canvas, message: String) {
+        val density = resources.displayMetrics.density
+        val textSize = 13f * resources.displayMetrics.scaledDensity
+        val padding = 12f * density
+        overlayTextPaint.textSize = textSize
+        val maxWidth = (width - padding * 2).coerceAtLeast(1f)
+        val lines = wrapOverlayText(message, maxWidth)
+        if (lines.isEmpty()) return
+        val lineHeight = textSize * 1.35f
+        val textWidth = lines.maxOf { overlayTextPaint.measureText(it) }
+        val boxWidth = (textWidth + padding * 2).coerceAtMost(width.toFloat())
+        val boxHeight = lineHeight * lines.size + padding * 2
+        val left = (width - boxWidth) / 2f
+        val top = (height - boxHeight) / 2f
+        overlayRect.set(left, top, left + boxWidth, top + boxHeight)
+        canvas.drawRoundRect(overlayRect, 8f * density, 8f * density, overlayBackgroundPaint)
+        var baseline = top + padding + textSize
+        for (line in lines) {
+            canvas.drawText(line, width / 2f, baseline, overlayTextPaint)
+            baseline += lineHeight
+        }
+    }
+
+    private fun wrapOverlayText(message: String, maxWidth: Float): List<String> {
+        val lines = mutableListOf<String>()
+        for (paragraph in message.split('\n')) {
+            if (paragraph.isEmpty()) continue
+            val current = StringBuilder()
+            for (char in paragraph) {
+                val candidate = current.toString() + char
+                if (current.isNotEmpty() && overlayTextPaint.measureText(candidate) > maxWidth) {
+                    lines += current.toString()
+                    current.setLength(0)
+                }
+                current.append(char)
+            }
+            if (current.isNotEmpty()) lines += current.toString()
+        }
+        return lines
     }
 
     override fun onDetachedFromWindow() {
@@ -383,6 +635,7 @@ class LiveViewView @JvmOverloads constructor(
         mjpeg = null
         bitmap = null // 硬件 Canvas 可能仍持有旧图，交给 GC。
         pixels = null
+        overlayText = null
         super.onDetachedFromWindow()
     }
 }

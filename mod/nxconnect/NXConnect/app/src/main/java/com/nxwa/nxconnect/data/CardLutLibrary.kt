@@ -16,6 +16,44 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/** Pure-JVM sorting helper for camera & SD-card LUT catalogues. */
+object CardLutOrderHelper {
+    enum class CardSortMode { NAME_ASC, NAME_DESC, GROUP, FAVORITE_FIRST }
+
+    data class SortCandidate(
+        val id: String,
+        val label: String,
+        val favorite: Boolean = false,
+        val groupLabels: List<String> = emptyList(),
+    )
+
+    fun sortLookIds(
+        candidates: List<SortCandidate>,
+        protectedId: String?,
+        mode: CardSortMode,
+    ): List<String> {
+        val protected = candidates.filter { it.id == protectedId }
+        val rest = candidates.filterNot { it.id == protectedId }
+        val sortedRest = when (mode) {
+            CardSortMode.NAME_ASC -> rest.sortedBy { it.label.lowercase(Locale.ROOT) }
+            CardSortMode.NAME_DESC -> rest.sortedByDescending { it.label.lowercase(Locale.ROOT) }
+            CardSortMode.FAVORITE_FIRST -> rest.sortedWith(
+                compareByDescending<SortCandidate> { it.favorite }
+                    .thenBy { it.label.lowercase(Locale.ROOT) }
+            )
+            CardSortMode.GROUP -> rest.sortedWith(
+                compareBy<SortCandidate> { candidate ->
+                    if (candidate.groupLabels.isEmpty()) 1 else 0
+                }.thenBy { candidate ->
+                    candidate.groupLabels.firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
+                }.thenBy { it.label.lowercase(Locale.ROOT) }
+            )
+        }
+        return (protected + sortedRest).map(SortCandidate::id)
+    }
+}
 
 /** Direct, permission-scoped access to nx300m-mod on a removable SD card. */
 class CardLutLibrary private constructor(
@@ -74,7 +112,7 @@ class CardLutLibrary private constructor(
     private val looksTxtUri: Uri
     private val stateUri: Uri
     private val backups = File(context.filesDir, "card-lut-backups").apply { mkdirs() }
-    private val childrenCache = HashMap<String, List<Doc>>()
+    private val childrenCache = ConcurrentHashMap<String, List<Doc>>()
 
     private data class Doc(val id: String, val name: String, val mime: String, val size: Long?)
 
@@ -120,15 +158,80 @@ class CardLutLibrary private constructor(
     }
 
     fun exportMaster(id: String, target: Uri) {
+        val (_, bytes) = exportMasterBytes(id)
+        resolver.openOutputStream(target, "wt")?.use { output -> output.write(bytes) }
+            ?: error("无法写入所选位置")
+    }
+
+    fun exportMasterBytes(id: String): Pair<String, ByteArray> {
         CardLutFormat.validateLookId(id)
         require(id != BASE_ID) { "基础 LUT 不支持导出" }
+        val rows = CardLutFormat.parseCatalog(readText(looksTxtUri, MAX_TEXT_BYTES))
+        val label = rows.firstOrNull { it.id == id }?.label ?: id
         val directory = requiredLookDirectory(id)
         val source = child(directory, "source.cube", "text/plain")
             ?: error("此 LUT 没有保留 source.cube；可导出生成表或重新导入原始 .cube")
-        resolver.openInputStream(source)?.use { input ->
-            resolver.openOutputStream(target, "wt")?.use { output -> input.copyTo(output) }
-                ?: error("无法写入所选位置")
-        } ?: error("无法读取 LUT 原文件")
+        return label to readBytes(source, MAX_CUBE_BYTES)
+    }
+
+    fun exportMasterZip(
+        ids: List<String>,
+        target: Uri,
+        onProgress: (String) -> Unit = {},
+    ): Int {
+        val snapshot = refresh()
+        val requested = if (ids.isEmpty()) snapshot.looks.map(Look::id) else ids
+        val candidates = requested.filter { it != BASE_ID }.distinct()
+        require(candidates.isNotEmpty()) { "没有可导出的 LUT（基础 LUT 不包含在导出中）" }
+        val payload = mutableListOf<Pair<String, ByteArray>>()
+        candidates.forEachIndexed { index, id ->
+            val look = snapshot.looks.firstOrNull { it.id == id } ?: return@forEachIndexed
+            onProgress("正在读取 ${index + 1}/${candidates.size}：${look.label}")
+            val directory = child(looksUri, id, DocumentsContract.Document.MIME_TYPE_DIR) ?: return@forEachIndexed
+            val source = child(directory, "source.cube", "text/plain") ?: return@forEachIndexed
+            payload += look.label to readBytes(source, MAX_CUBE_BYTES)
+        }
+        require(payload.isNotEmpty()) { "所选 LUT 均没有保留 source.cube，无法打包导出" }
+        onProgress("正在写入 .zip (${payload.size} 项)")
+        resolver.openOutputStream(target, "wt")?.use { output ->
+            LutLibraryCodec.writeCubeZip(payload, output)
+        } ?: error("无法写入所选位置")
+        return payload.size
+    }
+
+    fun importZip(input: InputStream, onProgress: (String) -> Unit = {}): Pair<List<ImportResult>, List<String>> {
+        onProgress("正在解压 .zip")
+        val results = mutableListOf<ImportResult>()
+        val failures = mutableListOf<String>()
+        return LutLibraryCodec.withValidatedCubeEntriesFromZip(input, context.cacheDir) { cubes ->
+            cubes.forEachIndexed { index, cube ->
+                try {
+                    results += importCube(cube.file.inputStream(), cube.name) { phase ->
+                        onProgress("正在导入 ${index + 1}/${cubes.size}：${cube.name} · $phase")
+                    }
+                } catch (error: Throwable) {
+                    failures += "${cube.name}：${error.message ?: "导入失败"}"
+                }
+            }
+            results to failures
+        }
+    }
+
+    fun sortLooks(mode: CardLutOrderHelper.CardSortMode): Snapshot {
+        val snapshot = refresh()
+        val orderedIds = CardLutOrderHelper.sortLookIds(
+            candidates = snapshot.looks.map { look ->
+                CardLutOrderHelper.SortCandidate(
+                    id = look.id,
+                    label = look.label,
+                    favorite = look.favorite,
+                    groupLabels = look.groups.map(CardLutFormat.Group::label),
+                )
+            },
+            protectedId = snapshot.protectedId,
+            mode = mode,
+        )
+        return reorderLooks(orderedIds)
     }
 
     fun blendSources(): List<BlendSource> {
@@ -390,6 +493,48 @@ class CardLutLibrary private constructor(
             restore(looksTxtUri, oldCatalog)
             throw error
         }
+        return refresh()
+    }
+
+    /**
+     * Persists the camera's real catalogue order in looks.txt, which is what
+     * the menu, the engine and the Custom-key cycle all read first.
+     *
+     * looks-cycle.txt is a separate curated subset: lut-cycle.sh prefers it
+     * only while no favourites exist. It is reordered with the same relative
+     * order but keeps its exact membership, so cycling does not gain or lose
+     * looks. Either both writes land or the previous bytes are restored.
+     */
+    fun reorderLooks(orderedIds: List<String>): Snapshot {
+        val rows = CardLutFormat.parseCatalog(readText(looksTxtUri, MAX_TEXT_BYTES))
+        val nextRows = CardLutFormat.reorderRows(rows, orderedIds)
+        val oldCatalog = readBytes(looksTxtUri, MAX_TEXT_BYTES)
+        val nextCatalog = CardLutFormat.catalogText(nextRows).toByteArray(Charsets.UTF_8)
+        if (nextCatalog.contentEquals(oldCatalog)) return refresh()
+        val cycleUri = child(moduleUri, CYCLE_FILE, "text/plain")
+        val oldCycle = cycleUri?.let { readBytesOrNull(it) }
+        val cycleRows = oldCycle?.toString(Charsets.UTF_8)
+            ?.let { runCatching { CardLutFormat.parseCatalog(it) }.getOrNull() }
+        require(oldCycle == null || cycleRows != null) {
+            "卡上的 looks-cycle.txt 无法解析；未修改任何文件"
+        }
+        val nextCycle = cycleRows?.let { cycle ->
+            CardLutFormat.catalogText(
+                CardLutFormat.reorderCycle(cycle, orderedIds)).toByteArray(Charsets.UTF_8)
+        }
+        backupText("reorder", "looks.txt", oldCatalog)
+        if (cycleUri != null) backupText("reorder", CYCLE_FILE, oldCycle)
+        try {
+            writeVerified(looksTxtUri, nextCatalog)
+            if (cycleUri != null && nextCycle != null) writeVerified(cycleUri, nextCycle)
+            val actual = CardLutFormat.parseCatalog(readText(looksTxtUri, MAX_TEXT_BYTES))
+            check(actual.map(CardLutFormat.Row::id) == orderedIds) { "排序写入后回读不一致" }
+        } catch (error: Throwable) {
+            restore(looksTxtUri, oldCatalog)
+            if (cycleUri != null) restore(cycleUri, oldCycle)
+            throw error
+        }
+        invalidate(moduleUri)
         return refresh()
     }
 
@@ -799,6 +944,7 @@ class CardLutLibrary private constructor(
 
     companion object {
         private const val MODULE = "nx300m-mod"
+        private const val CYCLE_FILE = "looks-cycle.txt"
         private const val BASE_ID = "nx300-adjust-base"
         private const val MAX_TEXT_BYTES = 4L * 1024 * 1024
         private const val MAX_CUBE_BYTES = 64L * 1024 * 1024

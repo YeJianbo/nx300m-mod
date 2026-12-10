@@ -4,13 +4,16 @@ set -eu
 set -f
 [ "$#" -eq 1 ] || exit 64
 case $1 in
-    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|preview-stop|preview-restore|preview-status|preview-diag-export|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|telnet-status|telnet-toggle|telnet-password|telnet-disable) action=$1 ;;
+    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|preview-stop|preview-restore|preview-status|preview-diag-export|preview-panel-configure|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable) action=$1 ;;
     fw-*) action=$1 ;;
     *) exit 64 ;;
 esac
 . "${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}/common.sh"
 case $action in
     remote-auth-on|remote-auth-off|remote-auth-key)
+        # HTTP Basic auth is persisted in .state/remote-auth.* and stays
+        # independent of the hotspot SSID/password mode; an open AP does not
+        # disable it and a WPA2 AP does not enable it.
         case $action in remote-auth-on) auth_mode=on ;; remote-auth-off) auth_mode=off ;; *) auth_mode=status ;; esac
         "$REMOTE" --http-auth "$auth_mode" || exit 1
         if [ "$auth_mode" != status ]; then
@@ -31,7 +34,7 @@ case $action in
                 # attempt right after a config error), and the daemon always
                 # republishes within the deadline even when it fails again.
                 if [ "$auth_actual" = failed ] && [ "$auth_actual" != "$auth_prev" ]; then
-                    printf '连接鉴权配置异常，服务已拒绝外部连接\n' >&2
+                    printf 'HTTP 连接鉴权配置异常，服务已拒绝外部连接\n' >&2
                     exit 1
                 fi
                 [ "$(monotonic_cs)" -lt "$auth_deadline" ] || { printf '已保存，服务确认超时\n' >&2; exit 1; }
@@ -277,7 +280,7 @@ esac
 # credentials/password print the generated secrets for the UI only; they are
 # never persisted by the panel.
 case $action in
-    hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|telnet-status|telnet-toggle|telnet-password|telnet-disable)
+    hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable)
         script=$ROOT/hotspot.sh
         case $action in telnet-*) script=$ROOT/telnet_toggle.sh ;; esac
         [ -r "$script" ] && [ ! -L "$script" ] || { printf 'wireless control script unavailable\n' >&2; exit 1; }
@@ -286,6 +289,7 @@ case $action in
             hotspot-toggle)      exec /bin/sh "$script" start ;;
             hotspot-stop)        exec /bin/sh "$script" stop ;;
             hotspot-credentials) exec /bin/sh "$script" credentials ;;
+            hotspot-probe-5g)    exec /bin/sh "$script" probe-5g ;;
             telnet-status)       exec /bin/sh "$script" status ;;
             telnet-toggle)       exec /bin/sh "$script" toggle ;;
             telnet-password)     exec /bin/sh "$script" password ;;
@@ -317,7 +321,7 @@ esac
 # Serialize explicit preview changes with the finite boot restore. Keep the
 # descriptor in this parent only: loader/engine descendants must not inherit it.
 case $action in
-    preview-toggle|preview-s2-enable|preview-stop|preview-restore|preview-sync)
+    preview-toggle|preview-s2-enable|preview-stop|preview-restore|preview-sync|preview-panel-configure)
         exec 5>"$STATE/lut-boot.lock" || fail 'cannot open boot restore lock'
         case $action in
             preview-s2-enable|preview-toggle)
@@ -358,6 +362,16 @@ if [ "$action" != status ]; then
     [ ! -L "$ROOT/DISABLED" ] || fail 'runtime DISABLED is a symbolic link'
 fi
 case $action in
+    hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40)
+        script=$ROOT/hotspot.sh
+        [ -r "$script" ] && [ ! -L "$script" ] || fail 'wireless control script unavailable'
+        case $action in
+            hotspot-band-2g)      exec /bin/sh "$script" band 2g 6>&- ;;
+            hotspot-band-5g)      exec /bin/sh "$script" band 5g 6>&- ;;
+            hotspot-band-5g-ht40) exec /bin/sh "$script" band 5g_ht40 6>&- ;;
+        esac ;;
+esac
+case $action in
     preview-*)
         script=$ROOT/smartfilter-preview.sh
         [ -r "$script" ] && [ ! -L "$script" ] || fail 'preview script unavailable'
@@ -375,6 +389,7 @@ case $action in
             preview-monochrome-timing) operation=test-monochrome-timing ;;
             preview-sync) operation=sync ;;
             preview-stop) operation=stop ;;
+            preview-panel-configure) operation=pause ;;
             preview-restore) operation=restore ;;
             preview-status) operation=status ;;
             preview-diag-export) operation=diag-export ;;
@@ -456,12 +471,59 @@ case $action in
             [ "$preview_enable_try" -lt 3 ] || exit "$rc"
             sleep 1
         done
+        if [ "$action" = preview-panel-configure ]; then
+            engine_source_id=${NX300M_MOD_SOURCE_ID:-}
+            [ -n "$engine_source_id" ] || engine_source_id=$(stat -c '%d:%i' "$SOURCE_ROOT") || fail 'source identity unavailable'
+            NX300M_MOD_SOURCE_ROOT="$SOURCE_ROOT" NX300M_MOD_SOURCE_ID="$engine_source_id" \
+                "$ROOT/bin/lut_engine.arm" save-preview 0 5>&- 6>&- ||
+                fail 'preview preference write failed'
+        fi
         case $operation in
             enable-s2-stock) printf 'S2 原样已请求；保持原厂滤镜关闭。单位表处理仅允许独立单帧探针。\n' ;;
             restore) printf '预览已关闭。S2 为软停，完全退出需正常关机重启。\n' ;;
         esac
         exit 0
         ;;
+esac
+case $action in
+    nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status)
+        # Closing autostart removes the in-machine recovery path unless the
+        # current camera really has the NXMOD row installed. The loader's
+        # --menu-status reads the live handler/tables and exits zero only for
+        # menu=1; a missing/failed/stale entry must not be treated as usable.
+        nxmod_menu_ready() {
+            loader=$ROOT/bin/settings_runtime.arm
+            [ -x "$loader" ] && [ ! -L "$loader" ] || return 1
+            line=$("$loader" --menu-status 2>/dev/null) || return 1
+            case $line in pid=*" start="*" menu=1") return 0 ;; esac
+            return 1
+        }
+        data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+        case $data in /*) ;; *) fail 'source root must be absolute' ;; esac
+        pref=$data/.state/nxmod-autostart
+        case $action in
+            nxmod-autostart-status)
+                value=1
+                if [ -f "$pref" ] && [ ! -L "$pref" ]; then
+                    IFS= read -r value < "$pref" || value=1
+                fi
+                case $value in 0|1) ;; *) value=1 ;; esac
+                printf '%s\n' "$value"
+                exit 0 ;;
+            nxmod-autostart-on) value=1 ;;
+            *) nxmod_menu_ready || fail '未检测到原厂 NXMOD 菜单入口；为保留机内恢复入口，未关闭自启动'
+               value=0 ;;
+        esac
+        mkdir -p "$data/.state" 2>/dev/null || fail 'cannot create state directory'
+        [ -d "$data/.state" ] && [ ! -L "$data/.state" ] || fail 'invalid state directory'
+        [ ! -L "$pref" ] && { [ ! -e "$pref" ] || [ -f "$pref" ]; } || fail 'invalid autostart preference'
+        tmp=$pref.tmp.$$
+        printf '%s\n' "$value" > "$tmp" || fail 'cannot write autostart preference'
+        rm -f "$pref" 2>/dev/null || :
+        mv "$tmp" "$pref" || { rm -f "$tmp" 2>/dev/null || :; fail 'cannot publish autostart preference'; }
+        [ -f "$pref" ] && [ ! -L "$pref" ] || fail 'autostart preference publication failed'
+        printf '开机自动启动 MOD：%s\n' "$([ "$value" = 1 ] && printf 开 || printf 关)"
+        exit 0 ;;
 esac
 case $action in
     disable-autostart)
@@ -483,6 +545,17 @@ case $action in
         [ ! -e "$SOURCE_ROOT/DISABLED" ] || fail 'cannot clear source DISABLED'
         [ ! -e "$ROOT/DISABLED" ] || { [ -f "$ROOT/DISABLED" ] && rm -f "$ROOT/DISABLED"; }
         [ ! -e "$ROOT/DISABLED" ] || fail 'cannot clear DISABLED'
+        # Removing the full-stop marker is the user's explicit request to
+        # restore boot auto-start; keep the separate preference in sync. The
+        # reverse direction is deliberately not mirrored: DISABLED is stronger
+        # than a normal off preference.
+        if mkdir -p "$SOURCE_ROOT/.state" 2>/dev/null &&
+           [ -d "$SOURCE_ROOT/.state" ] && [ ! -L "$SOURCE_ROOT/.state" ]; then
+            [ ! -L "$SOURCE_ROOT/.state/nxmod-autostart" ] || fail 'autostart preference is a symlink'
+            printf '1\n' > "$SOURCE_ROOT/.state/nxmod-autostart" || fail 'cannot restore autostart preference'
+        else
+            fail 'cannot prepare autostart preference'
+        fi
         if [ -n "${NX_FN_KEY_LOG:-}" ]; then
             printf '%s panel action enable-autostart source=%s\n' \
                 "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$SOURCE_ROOT" \
@@ -527,5 +600,12 @@ if ! source_present; then
 elif [ -e "$SOURCE_ROOT/DISABLED" ]; then
     printf '下次MFW自动启动：已停用（本次服务继续运行）\n'
 else
-    printf '下次MFW自动启动：已启用\n'
+    autostart_now=1
+    if [ -f "$SOURCE_ROOT/.state/nxmod-autostart" ] && [ ! -L "$SOURCE_ROOT/.state/nxmod-autostart" ]; then
+        IFS= read -r autostart_now < "$SOURCE_ROOT/.state/nxmod-autostart" || autostart_now=1
+    fi
+    case $autostart_now in
+        0) printf '下次MFW自动启动：已关闭（仅保留原厂菜单入口）\n' ;;
+        *) printf '下次MFW自动启动：已启用\n' ;;
+    esac
 fi

@@ -29,9 +29,14 @@ data class NfcWifiCredential(
     }
 }
 
-/** Reads standard WSC and our explicit URI format; NX300M's factory tag is not yet verified. */
+/** Reads standard WSC, nxconnect://connect and the NX300/NX300M factory MIME tag. */
 object NfcPayloadParser {
     private const val MIME_WFA_WSC = "application/vnd.wfa.wsc"
+    // NX300 firmware writes the AP SSID itself as this MIME record's payload.
+    // The companion Android application-record (AAR) is not a credential.
+    private const val MIME_SAMSUNG_FACTORY = "application/com.samsungimaging.connectionmanager"
+    private val FACTORY_SSID = Regex(
+        "AP_SSC_(NX300M|NX300)_[0-9]-[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}")
     private const val ATTR_CREDENTIAL = 0x100E
     private const val ATTR_SSID = 0x1045
     private const val ATTR_AUTH_TYPE = 0x1003
@@ -68,8 +73,12 @@ object NfcPayloadParser {
     }
 
     private fun combine(parts: List<NfcTagInspection>) = NfcTagInspection(
-        parts.firstNotNullOfOrNull { it.credential }, parts.flatMap { it.hints }.distinct(),
-        parts.flatMap { it.records }, parts.any { it.ndefAvailable })
+        credential = parts.firstNotNullOfOrNull { it.credential },
+        hints = parts.flatMap { it.hints }.distinct(),
+        records = parts.flatMap { it.records },
+        ndefAvailable = parts.any { it.ndefAvailable },
+        targetSsid = parts.firstNotNullOfOrNull { it.targetSsid },
+    )
 
     private fun inspectMessage(message: NdefMessage): NfcTagInspection = combine(message.records.map { record ->
         inspectRecordPayload(record.tnf.toInt(), record.type, record.payload,
@@ -80,6 +89,8 @@ object NfcPayloadParser {
     internal fun inspectRecordPayload(tnf: Int, type: ByteArray, payload: ByteArray, uriText: String? = null): NfcTagInspection {
         val rawType = String(type, StandardCharsets.US_ASCII)
         val wsc = tnf == 2 && rawType.equals(MIME_WFA_WSC, true)
+        val samsungFactory = tnf == 2 && rawType.equals(MIME_SAMSUNG_FACTORY, true)
+        val factorySsid = if (samsungFactory) parseFactorySsid(payload) else null
         val text = uriText ?: when {
             tnf == 1 && rawType == "T" && payload.isNotEmpty() -> {
                 val status = payload[0].toInt() and 255
@@ -95,14 +106,21 @@ object NfcPayloadParser {
         val credential = if (wsc) parseWscPayload(payload) else text?.let { parseUriPayload(it) }
         val hints = when {
             wsc -> wscHint(payload)?.let { listOf(it) }.orEmpty()
+            factorySsid != null -> listOf(factoryHint(factorySsid))
             explicit != null -> listOf(uriHint(explicit))
             else -> emptyList()
         }
-        val format = when { wsc -> "wifi-wsc"; explicit != null -> "nxconnect-uri"; else -> "unsupported" }
+        val format = when {
+            wsc -> "wifi-wsc"
+            samsungFactory -> if (factorySsid != null) "samsung-factory-ssid" else "samsung-factory-unsupported"
+            explicit != null -> "nxconnect-uri"
+            else -> "unsupported"
+        }
         // Absolute-URI record types may contain a whole private URL. Keep only the category.
         val diagnosticType = if (tnf == 3) "absolute-uri" else rawType.take(96).map { if (it.code in 32..126) it else '?' }.joinToString("")
-        return NfcTagInspection(credential, hints,
-            listOf(NfcRecordDiagnostic(tnf, diagnosticType, payload.size, format, credential != null)), true)
+        return NfcTagInspection(credential = credential, hints = hints,
+            records = listOf(NfcRecordDiagnostic(tnf, diagnosticType, payload.size, format, credential != null)),
+            ndefAvailable = true, targetSsid = factorySsid)
     }
 
     private fun strictText(bytes: ByteArray, encoding: java.nio.charset.Charset = StandardCharsets.UTF_8): String? = runCatching {
@@ -177,6 +195,21 @@ object NfcPayloadParser {
             auth == "wpa3")
     }.getOrNull()
 
+    /**
+     * NX300/NX300M factory tags carry an exact SSID, never a key. Keep the match
+     * strict so a lookalike network name cannot trigger a connection.
+     */
+    internal fun parseFactorySsid(payload: ByteArray?): String? {
+        val text = payload?.let { strictText(it) } ?: return null
+        return text.takeIf { FACTORY_SSID.matches(it) }
+    }
+
+    private fun factoryHint(ssid: String): NfcCameraHint {
+        val model = FACTORY_SSID.matchEntire(ssid)?.groupValues?.get(1)
+        val suffix = ssid.substringAfterLast('-').replace(":", "").uppercase(Locale.ROOT)
+        return NfcCameraHint(model = model, macSuffix = suffix, source = "samsung-factory-ssid")
+    }
+
     private fun model(value: String?): String? = value?.trim()?.uppercase(Locale.ROOT)?.removePrefix("SAMSUNG ")
         ?.takeIf { it in setOf("NX300M", "NX300", "NX500", "NX1") }
 
@@ -212,5 +245,140 @@ object NfcPayloadParser {
             if (key.isNotEmpty()) return null
         } else if (key.length !in 8..63 || !key.all { it.code in 32..126 }) return null
         return NfcWifiCredential(ssid, key, auth, wpa3)
+    }
+
+    /**
+     * 二维码里的标准 Wi-Fi 分享串：`WIFI:T:WPA;S:<ssid>;P:<pass>;;`。
+     * 只接受能确定安全类型的写法；字段重复、缺 SSID 或密码长度不符时返回 null，
+     * 由界面提示重新扫码而不是猜一个网络去连。
+     */
+    fun parseWifiQr(text: String): QrWifiCredential? {
+        val body = text.trim().takeIf { it.startsWith("WIFI:", ignoreCase = true) }
+            ?.substring(5) ?: return null
+        val fields = splitQrFields(body) ?: return null
+        val grouped = fields.groupBy({ it.first }, { it.second })
+        if (grouped.values.any { it.size != 1 }) return null
+        fun value(key: Char): String? = grouped[key]?.singleOrNull()
+        val ssid = value('S') ?: return null
+        if (ssid.isEmpty() || '\u0000' in ssid || ssid.toByteArray(StandardCharsets.UTF_8).size !in 1..32) return null
+        val password = value('P').orEmpty()
+        val hidden = value('H')?.equals("true", ignoreCase = true) == true
+        val type = when (value('T')?.trim()?.uppercase(Locale.ROOT).orEmpty()) {
+            "", "NOPASS", "OPEN" -> QrWifiType.OPEN
+            "WPA" -> QrWifiType.WPA
+            "WPA2" -> QrWifiType.WPA2
+            "SAE", "WPA3" -> QrWifiType.WPA3
+            "WEP" -> QrWifiType.WEP
+            else -> return null
+        }
+        when (type) {
+            QrWifiType.OPEN -> if (password.isNotEmpty()) return null
+            // WEP 密钥可以是 5/13 位 ASCII；超过 64 位的字段不是有效密钥
+            QrWifiType.WEP -> if (password.length !in 5..64 || !password.all { it.code in 32..126 }) return null
+            else -> if (password.isEmpty() || password.length !in 8..63 || !password.all { it.code in 32..126 }) return null
+        }
+        if ('\u0000' in password) return null
+        return QrWifiCredential(ssid, password, type, hidden)
+    }
+
+    /** 按未转义的分号切分字段；反斜杠转义下一个字符（`\;`、`\,`、`\:`、`\\`）。 */
+    private fun splitQrFields(body: String): List<Pair<Char, String>>? {
+        val fields = mutableListOf<Pair<Char, String>>()
+        val value = StringBuilder()
+        var key: Char? = null
+        var escaped = false
+        for (ch in body) {
+            if (escaped) {
+                value.append(ch)
+                escaped = false
+                continue
+            }
+            when (ch) {
+                '\\' -> escaped = true
+                ';' -> {
+                    if (key != null) fields += key to value.toString() else if (value.isNotEmpty()) return null
+                    key = null
+                    value.clear()
+                }
+                ':' -> if (key == null) {
+                    if (value.length != 1) return null
+                    key = value[0].uppercaseChar()
+                    value.clear()
+                } else value.append(ch)
+                else -> value.append(ch)
+            }
+        }
+        if (escaped) value.append('\\')
+        if (key != null) fields += key to value.toString()
+        return fields
+    }
+}
+
+/** 二维码 Wi-Fi 串声明的安全类型。 */
+enum class QrWifiType { OPEN, WPA, WPA2, WPA3, WEP }
+
+/**
+ * 解析后的二维码热点。WEP 只保留解析结果：Android 10+ 的
+ * `WifiNetworkSpecifier` 不接受 WEP，界面需要引导用户去系统设置连接。
+ */
+data class QrWifiCredential(
+    val ssid: String,
+    val password: String,
+    val type: QrWifiType,
+    val hidden: Boolean = false,
+) {
+    val wpa3: Boolean get() = type == QrWifiType.WPA3
+    val isWep: Boolean get() = type == QrWifiType.WEP
+
+    fun toNfcCredential(): NfcWifiCredential = NfcWifiCredential(
+        ssid = ssid,
+        password = password,
+        authType = if (type == QrWifiType.OPEN) NfcWifiCredential.AUTH_TYPE_OPEN
+        else NfcWifiCredential.AUTH_TYPE_WPA2_PSK,
+        isWpa3 = wpa3,
+    )
+}
+
+/** 本地按 SSID 记住的相机热点连接信息。 */
+data class RememberedWifi(val password: String, val wpa3: Boolean, val open: Boolean)
+
+/**
+ * 按 SSID 存取热点密码的纯逻辑。存储读写由调用方注入，
+ * 单测可以用 Map 直接验证覆盖、按 SSID 隔离和失效清除。
+ */
+class WifiPasswordMemory(
+    private val read: (String) -> String?,
+    private val write: (String, String?) -> Unit,
+) {
+    fun remember(ssid: String, password: String, wpa3: Boolean) {
+        if (ssid.isBlank()) return
+        write(ssid, when {
+            password.isEmpty() -> OPEN
+            wpa3 -> WPA3_PREFIX + password
+            else -> WPA2_PREFIX + password
+        })
+    }
+
+    fun lookup(ssid: String): RememberedWifi? {
+        if (ssid.isBlank()) return null
+        val raw = read(ssid) ?: return null
+        return when {
+            raw == OPEN -> RememberedWifi("", false, true)
+            raw.startsWith(WPA3_PREFIX) -> raw.removePrefix(WPA3_PREFIX)
+                .takeIf { it.isNotEmpty() }?.let { RememberedWifi(it, true, false) }
+            raw.startsWith(WPA2_PREFIX) -> raw.removePrefix(WPA2_PREFIX)
+                .takeIf { it.isNotEmpty() }?.let { RememberedWifi(it, false, false) }
+            else -> null
+        }
+    }
+
+    fun forget(ssid: String) {
+        if (ssid.isNotBlank()) write(ssid, null)
+    }
+
+    private companion object {
+        const val OPEN = "open"
+        const val WPA2_PREFIX = "wpa2:"
+        const val WPA3_PREFIX = "wpa3:"
     }
 }

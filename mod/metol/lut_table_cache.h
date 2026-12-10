@@ -261,7 +261,7 @@ static inline void nx_table_disk_clear(int fd, unsigned int slot) {
 /* The caller re-stats the source after unlocking, so SD metadata I/O never
  * holds the shared RAM cache lock. */
 static int nx_table_shared_lookup(int fd, const char *path, const nx_table_stat_t *st, void *out) {
-    if (flock(fd, LOCK_EX | LOCK_NB)) { nx_table_cache_shared_errors++; return 0; }
+    if (flock(fd, LOCK_EX | LOCK_NB)) { nx_table_cache_shared_errors++; return -EAGAIN; }
     struct nx_table_cache_disk_header header;
     if (pread(fd, &header, sizeof header, 0) != (ssize_t)sizeof header ||
         header.magic != NX_TABLE_CACHE_SHARED_MAGIC ||
@@ -286,19 +286,18 @@ static int nx_table_shared_lookup(int fd, const char *path, const nx_table_stat_
             nx_table_cache_shared_invalidations++;
             continue;
         }
-        unsigned char body[NX_TABLE_CACHE_BYTES];
-        if (pread(fd, body, sizeof body, nx_table_shared_data_offset(i)) != (ssize_t)sizeof body) {
-            nx_table_disk_clear(fd, i);
-            nx_table_cache_shared_invalidations++;
-            nx_table_cache_shared_errors++;
-            continue;
-        }
-        if (entry->crc != nx_table_cache_crc(body, sizeof body) ||
-            !nx_table_cache_bytes_valid(body, sizeof body)) {
-            nx_table_disk_clear(fd, i);
-            nx_table_cache_shared_invalidations++;
-            nx_table_cache_shared_errors++;
-            continue;
+        if (out) {
+            uint16_t body[NX_TABLE_CACHE_BYTES / 2];
+            if (pread(fd, body, sizeof body, nx_table_shared_data_offset(i)) != (ssize_t)sizeof body ||
+                entry->crc != nx_table_cache_crc(body, sizeof body) ||
+                !nx_table_cache_bytes_valid(body, sizeof body)) {
+                nx_table_disk_clear(fd, i);
+                nx_table_cache_shared_invalidations++;
+                nx_table_cache_shared_errors++;
+                continue;
+            }
+            memcpy(out, body, sizeof body);
+            nx_table_cache_shared_reads++;
         }
         entry->last_use = ++clock;
         off_t entry_offset = (off_t)sizeof header +
@@ -309,8 +308,6 @@ static int nx_table_shared_lookup(int fd, const char *path, const nx_table_stat_
         if (pwrite(fd, &clock, sizeof clock,
                    (off_t)offsetof(struct nx_table_cache_disk_header, clock)) != (ssize_t)sizeof clock)
             nx_table_cache_shared_errors++;
-        memcpy(out, body, sizeof body);
-        nx_table_cache_shared_reads++;
         flock(fd, LOCK_UN);
         return 1;
     }
@@ -423,11 +420,11 @@ static inline void nx_table_cache_invalidate(const char *path) {
     }
     flock(fd, LOCK_UN);
 }
-/* Returns 0 on a served table (local hit, shared hit or fresh read), negative
- * errno-style codes on failure: -ENOENT missing, -EIO unreadable/partial,
- * -EINVAL wrong size. */
-static int nx_table_cache_load(const char *path, void *out, size_t size) {
-    if (!path || !out || size != NX_TABLE_CACHE_BYTES) return -EINVAL;
+/* A NULL output warms the shared cache for a later reader. A warm entry only
+ * needs a matching identity and an LRU touch. The reader still checks the
+ * checksum, table contents, and source identity before using the bytes. */
+static int nx_table_cache_fetch(const char *path, void *out, size_t size) {
+    if (!path || size != NX_TABLE_CACHE_BYTES) return -EINVAL;
     nx_table_stat_t st;
     if (nx_table_stat(path, &st) || !S_ISREG(st.st_mode) || (long long)st.st_size != (long long)size) {
         for (int i = 0; i < NX_TABLE_CACHE_SLOTS; i++)
@@ -439,7 +436,7 @@ static int nx_table_cache_load(const char *path, void *out, size_t size) {
     /* The whole slot array is scanned before a victim is chosen. Stopping at the
      * first empty slot would miss a matching entry stored later in the array,
      * re-read the file, and then store a second slot for the same path. */
-    for (int i = 0; i < NX_TABLE_CACHE_SLOTS; i++) {
+    for (int i = 0; out && i < NX_TABLE_CACHE_SLOTS; i++) {
         struct nx_table_cache_slot *s = &nx_table_cache[i];
         if (!s->used) continue;
         if (!strcmp(s->path, path)) {
@@ -456,7 +453,14 @@ static int nx_table_cache_load(const char *path, void *out, size_t size) {
         }
     }
     int shared = nx_table_shared_fd();
-    if (shared >= 0 && nx_table_shared_lookup(shared, path, &st, out)) {
+    if (shared < 0 && !out) return -EAGAIN;
+    int cached = shared >= 0 ? nx_table_shared_lookup(shared, path, &st, out) : 0;
+    if (!out && cached > 0) {
+        nx_table_cache_shared_hits++;
+        return 0;
+    }
+    if (!out && cached < 0) return cached;
+    if (cached > 0) {
         nx_table_stat_t after;
         if (!nx_table_stat(path, &after) && nx_table_meta_equal(&st, &after)) {
             nx_table_cache_store_local(path, &after, out);
@@ -477,10 +481,10 @@ static int nx_table_cache_load(const char *path, void *out, size_t size) {
         nx_table_cache_errors++;
         return -EIO;
     }
-    unsigned char buffer[NX_TABLE_CACHE_BYTES];
+    uint16_t buffer[NX_TABLE_CACHE_BYTES / 2];
     size_t got = 0;
     while (got < size) {
-        ssize_t n = read(fd, buffer + got, size - got);
+        ssize_t n = read(fd, (unsigned char *)buffer + got, size - got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         got += (size_t)n;
@@ -500,11 +504,18 @@ static int nx_table_cache_load(const char *path, void *out, size_t size) {
         nx_table_cache_errors++;
         return -EIO;
     }
-    nx_table_cache_store_local(path, &closed_at, buffer);
+    if (!out && !nx_table_cache_bytes_valid(buffer, sizeof buffer)) return -EIO;
+    if (out) nx_table_cache_store_local(path, &closed_at, buffer);
     if (shared >= 0) nx_table_shared_store(shared, path, &closed_at, buffer);
-    memcpy(out, buffer, size);
+    if (out) memcpy(out, buffer, size);
     nx_table_cache_misses++;
     return 0;
+}
+static inline int nx_table_cache_load(const char *path, void *out, size_t size) {
+    return out ? nx_table_cache_fetch(path, out, size) : -EINVAL;
+}
+static inline void nx_table_cache_prefetch(const char *path) {
+    (void)nx_table_cache_fetch(path, NULL, NX_TABLE_CACHE_BYTES);
 }
 static inline void nx_table_cache_summary(const char *where) {
     fprintf(stderr, "LUT_TABLE_CACHE %s slots=%d hits=%u misses=%u reads=%u invalidations=%u evictions=%u errors=%u"

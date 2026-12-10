@@ -95,6 +95,13 @@ static void gallery_preview(struct mg_connection *c,struct http_message *h) {
         "X-Preview-Source: %s\r\nX-Preview-Width: %u\r\nX-Preview-Height: %u\r\n"
         "X-Preview-Orientation: %u\r\nX-Preview-Cache: %s\r\nX-Preview-Resized: false\r\nX-Preview-Metadata-Changed: %s",
         info.source,info.width,info.height,info.orientation,hit?"hit":"miss",metadata_changed?"true":"false");
+    /* Full-size previews share the download tuning; a refused option is not
+     * a transfer error. */
+    if (c->sock!=INVALID_SOCKET) {
+        int send_buffer=128*1024,no_delay=1;
+        (void)setsockopt(c->sock,SOL_SOCKET,SO_SNDBUF,&send_buffer,sizeof send_buffer);
+        (void)setsockopt(c->sock,IPPROTO_TCP,TCP_NODELAY,&no_delay,sizeof no_delay);
+    }
     mg_send_head(c,200,length,headers);
     if (!head) mg_send(c,data,length);
     if (!entry) free(data);

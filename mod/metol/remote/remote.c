@@ -21,6 +21,7 @@
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <netinet/tcp.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -46,6 +47,7 @@ static int media_paused;
 static struct mg_serve_http_opts assets;
 static volatile sig_atomic_t stopping;
 static int trace_http;
+static int media_transfers_active;
 static unsigned int trace_http_events;
 static volatile unsigned char *held_keys, *held_buttons;
 static long long input_alive;
@@ -330,6 +332,8 @@ struct mjpeg_cache_entry {
 };
 static struct mjpeg_cache_entry mjpeg_cache;
 static struct nv12_jpeg_encoder mjpeg_encoder;
+static unsigned char *mjpeg_scratch;
+static size_t mjpeg_scratch_cap;
 static void mjpeg_cache_store(unsigned long long sec,long nsec,unsigned width,unsigned height,
                               int downsample,int quality,size_t size) {
     mjpeg_cache.size=size;
@@ -349,6 +353,22 @@ static int mjpeg_read_all(int fd,void *buffer,size_t bytes) {
     return 1;
 }
 /* 0 unavailable/no state, 1 new frame, 2 unchanged frame, 3 shared JPEG cache hit. */
+static int mjpeg_portrait_panel(const struct lcd_video *v) {
+    /* NX300M's physical LCD panel is portrait 480x800 (e.g. video 480x720 at y=80)
+     * while the X11 capture() rotates 480x800 -> 800x480 landscape. Do not touch
+     * Xlib Display* from the main HTTP process (X11 runs in x11_worker). */
+    /* Rotating the UV plane writes pairs beginning at y; an odd offset would
+     * shift those pairs by one byte in the destination NV12 chroma rows. */
+    return !(v->y&1U) && v->width<=480 && v->height<=800 && v->height>v->width &&
+           v->x+v->width<=480 && v->y+v->height<=800;
+}
+static int mjpeg_scratch_reserve(size_t required) {
+    if (required<=mjpeg_scratch_cap) return 1;
+    unsigned char *grown=realloc(mjpeg_scratch,required);
+    if (!grown) return 0;
+    mjpeg_scratch=grown;mjpeg_scratch_cap=required;
+    return 1;
+}
 static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     struct lcd_state state;
     if (lcd_state_read(&state)!=1) {
@@ -356,7 +376,7 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
         return 0;
     }
     const struct lcd_window *window=&state.windows[0];
-    if (!window->visible||!window->completed||window->video.format!=0||window->video.bit) {
+    if (!window->visible||!window->completed||window->video.format>1||window->video.bit) {
         if (!stream->reported) fprintf(stderr,"NX_REMOTE_MJPEG window unavailable visible=%u completed=%u format=%u bit=%u\n",
                                         window->visible,window->completed,window->video.format,window->video.bit);
         return 0;
@@ -370,10 +390,15 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     unsigned long long sec=(unsigned long long)before.st_mtim.tv_sec;
     long nsec=before.st_mtim.tv_nsec;
     if (stream->have_frame&&sec==stream->frame_sec&&nsec==stream->frame_nsec) return 2;
+    int rotate=mjpeg_portrait_panel(&window->video);
+    unsigned target_w=rotate?800U:window->video.width;
+    unsigned target_h=rotate?480U:window->video.height;
     if (mjpeg_cache.valid&&mjpeg_cache.sec==sec&&mjpeg_cache.nsec==nsec&&
-        mjpeg_cache.width==window->video.width&&mjpeg_cache.height==window->video.height&&
+        mjpeg_cache.width==target_w&&mjpeg_cache.height==target_h&&
         mjpeg_cache.downsample==stream->downsample&&mjpeg_cache.quality==quality) {
         stream->width=mjpeg_cache.width;stream->height=mjpeg_cache.height;
+        /* A cache hit is still only "read but not delivered": the caller may
+         * still fail to queue the chunk, and then this stamp must be retried. */
         stream->pending_sec=sec;stream->pending_nsec=nsec;
         return 3;
     }
@@ -383,7 +408,7 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
     if (fstat(fd,&after)||!S_ISREG(after.st_mode)) {close(fd);return 0;}
     struct lcd_video info;
     if (mjpeg_read_all(fd,&info,sizeof info)!=1) {close(fd);return 0;}
-    if (info.window!=0||info.format!=0||info.bit||!info.width||!info.height||
+    if (info.window!=0||info.format>1||info.bit||!info.width||!info.height||
         (info.width&1U)||(info.height&1U)||info.width>4096||info.height>4096||
         info.display_width!=info.width||info.display_height!=info.height||
         info.width!=window->video.width||info.height!=window->video.height) {
@@ -392,20 +417,72 @@ static int mjpeg_read_nv12(struct mjpeg_stream *stream,int quality) {
             window->video.width,window->video.height,info.display_width,info.display_height);
         close(fd);return 0;
     }
+    rotate=mjpeg_portrait_panel(&info);
+    unsigned out_w=rotate?800U:info.width;
+    unsigned out_h=rotate?480U:info.height;
     size_t luma=(size_t)info.width*info.height;
-    size_t chroma=(size_t)info.width*(info.height/2);
-    size_t bytes=luma+chroma;
-    if (after.st_size<(off_t)(sizeof info+bytes)) {close(fd);return 0;}
-    if (bytes>stream->capacity) {
-        unsigned char *grown=realloc(stream->frame,bytes);
+    size_t chroma=(size_t)info.width*(info.format==0?info.height/2:info.height);
+    size_t file_bytes=luma+chroma;
+    size_t nv12_bytes=(size_t)out_w*out_h+((size_t)out_w*(out_h/2));
+    if (after.st_size<(off_t)(sizeof info+file_bytes)) {close(fd);return 0;}
+    if (nv12_bytes>stream->capacity) {
+        unsigned char *grown=realloc(stream->frame,nv12_bytes);
         if (!grown) {close(fd);return 0;}
-        stream->frame=grown;stream->capacity=bytes;
+        stream->frame=grown;stream->capacity=nv12_bytes;
     }
-    if (mjpeg_read_all(fd,stream->frame,bytes)!=1) {close(fd);return 0;}
+    if (!rotate && info.format==0) {
+        if (mjpeg_read_all(fd,stream->frame,file_bytes)!=1) {close(fd);return 0;}
+    } else {
+        if (!mjpeg_scratch_reserve(file_bytes)) {close(fd);return 0;}
+        if (mjpeg_read_all(fd,mjpeg_scratch,file_bytes)!=1) {close(fd);return 0;}
+        const unsigned char *scratch=mjpeg_scratch;
+        if (!rotate) {
+            /* 4:2:2 (NV16) -> 4:2:0 (NV12) by taking even chroma rows. */
+            memcpy(stream->frame,scratch,luma);
+            unsigned char *dst_uv=stream->frame+luma;
+            const unsigned char *src_uv=scratch+luma;
+            for (unsigned y=0;y<out_h/2;y++) {
+                memcpy(dst_uv+(size_t)y*out_w,src_uv+(size_t)(y*2U)*info.width,out_w);
+            }
+        } else {
+            /* Rotate portrait LCD frame (e.g. 480x720 @ y=80) to landscape 800x480
+             * using the exact coordinate transform of capture() in X11 OSD. */
+            size_t out_luma=(size_t)out_w*out_h;
+            memset(stream->frame,0,out_luma);
+            memset(stream->frame+out_luma,128,(size_t)out_w*(out_h/2));
+            for (unsigned oy=0;oy<out_h;oy++) {
+                unsigned sx=479U-oy;
+                if (sx<info.x || sx>=info.x+info.width) continue;
+                unsigned lx=sx-info.x;
+                unsigned char *row=stream->frame+(size_t)oy*out_w;
+                for (unsigned ox=info.y;ox<info.y+info.height && ox<out_w;ox++) {
+                    unsigned ly=ox-info.y;
+                    row[ox]=scratch[(size_t)ly*info.width+lx];
+                }
+            }
+            const unsigned char *src_uv=scratch+luma;
+            unsigned char *dst_uv=stream->frame+out_luma;
+            for (unsigned oyh=0;oyh<out_h/2;oyh++) {
+                unsigned sx=479U-(oyh*2U);
+                if (sx<info.x || sx>=info.x+info.width) continue;
+                unsigned lcx=(sx-info.x)&~1U;
+                unsigned char *uv_row=dst_uv+(size_t)oyh*out_w;
+                for (unsigned ox=info.y;ox+1<info.y+info.height && ox+1<out_w;ox+=2) {
+                    unsigned ly=ox-info.y;
+                    unsigned uvy=(info.format==0)?(ly/2U):ly;
+                    const unsigned char *p=src_uv+(size_t)uvy*info.width+lcx;
+                    uv_row[ox]=p[0];
+                    uv_row[ox+1]=p[1];
+                }
+            }
+        }
+    }
     char extra;
     if (read(fd,&extra,1)!=0) {close(fd);return 0;}
     close(fd);
-    stream->width=info.width;stream->height=info.height;
+    stream->width=out_w;stream->height=out_h;
+    /* Reading a frame does not deliver it. Until mjpeg_tick has queued the
+     * whole chunk, frame_* stays on the last frame the peer actually got. */
     stream->pending_sec=(unsigned long long)after.st_mtim.tv_sec;
     stream->pending_nsec=after.st_mtim.tv_nsec;
     return 1;
@@ -476,20 +553,43 @@ static void mjpeg_tick(struct mg_connection *c) {
     stream->frame_sec=stream->pending_sec;stream->frame_nsec=stream->pending_nsec;
     stream->have_frame=1;stream->frames++;stream->reported=0;
 }
+static int mjpeg_active_count;
 static void mjpeg_release(struct mg_connection *c) {
     struct mjpeg_stream *stream=c->user_data;
     if (!stream) return;
+    if (mjpeg_active_count>0) mjpeg_active_count--;
     free(stream->frame);free(stream);c->user_data=NULL;
+}
+static int mjpeg_source_ready(const char **why) {
+    struct lcd_state state;
+    if (lcd_state_read(&state)!=1) { *why="lcd_state_unavailable"; return 0; }
+    const struct lcd_window *w=&state.windows[0];
+    if (!w->visible) { *why="lcd_window_hidden"; return 0; }
+    if (!w->completed) { *why="lcd_frame_incomplete"; return 0; }
+    if (w->video.format>1) { *why="lcd_format_unsupported"; return 0; }
+    if (w->video.bit) { *why="lcd_bit_depth_unsupported"; return 0; }
+    if (!w->video.width || !w->video.height) { *why="lcd_geometry_missing"; return 0; }
+    return 1;
 }
 static void mjpeg_request(struct mg_connection *c,struct http_message *h) {
     if (mg_vcmp(&h->method,"GET")) {reply(c,405,"{\"error\":\"GET required\"}");return;}
     if (c->user_data) {reply(c,409,"{\"error\":\"stream already active\"}");return;}
+    const char *why=NULL;
+    if (!mjpeg_source_ready(&why)) {
+        char body[192];
+        snprintf(body,sizeof body,
+            "{\"error\":\"lcd video source unavailable\",\"reason\":\"%s\",\"video_source\":\"%s\"}",
+            why,lcd_video_source());
+        reply(c,503,body);
+        return;
+    }
     struct mjpeg_stream *stream=calloc(1,sizeof *stream);
     if (!stream) {reply(c,503,"{\"error\":\"stream memory unavailable\"}");return;}
     char value[8];
     if (mg_get_http_var(&h->query_string,"downsample",value,sizeof value)>=0)
         stream->downsample=!strcmp(value,"1")||!strcasecmp(value,"true");
     c->user_data=stream;
+    mjpeg_active_count++;
     c->flags&=~MG_F_USER_1; /* a streaming response must outlive the request */
     /* Every header line ends with CRLF except the last one: mg_send_response_line
      * appends that CRLF itself, and a trailing one here closes the header block
@@ -590,8 +690,19 @@ static void dirlist(struct mg_connection *c,struct http_message *h) {
 }
 static void serve_media_path(struct mg_connection *c,struct http_message *h,const char *path,const char *type) {
     struct mg_str mime=mg_mk_str(type);
+    /* Large downloads (JPEG/DNG originals) leave the 2.4/5 GHz link sooner
+     * with a deeper kernel send buffer and no Nagle delay. Both are hints:
+     * a socket that refuses them still transfers correctly. */
+    if (c->sock!=INVALID_SOCKET) {
+        int send_buffer=256*1024,no_delay=1;
+        (void)setsockopt(c->sock,SOL_SOCKET,SO_SNDBUF,&send_buffer,sizeof send_buffer);
+        (void)setsockopt(c->sock,IPPROTO_TCP,TCP_NODELAY,&no_delay,sizeof no_delay);
+    }
     /* Mongoose keeps a FILE until transfer completion or connection teardown. */
     c->flags|=MG_F_USER_1|MG_F_USER_2;
+    /* Bounded idle poll while a file is streaming; select() still wakes on
+     * every writable callback, this only shortens the final drain window. */
+    if (!(c->flags&MG_F_USER_5)) { c->flags|=MG_F_USER_5;media_transfers_active++; }
     /* Its generated Connection header follows request metadata, not extra
      * response headers. Force both its bookkeeping and header to close. */
     struct http_message request=*h;
@@ -1198,6 +1309,7 @@ static void gallery_upload(struct mg_connection *c,struct http_message *h) {
 #include "quickshare.h"
 #include "panel_shortcut.h"
 #include "custom_key.h"
+#include "wifi_key.h"
 #include "menu_key.h"
 #include "exposure.h"
 #include "dial.h"
@@ -1229,7 +1341,10 @@ static void handler(struct mg_connection *c,int event,void *data) {
                 event,(int)c->sock,(unsigned long)c->recv_mbuf.len,(unsigned long)c->send_mbuf.len);
         trace_http_events++;
     }
-    if (event==MG_EV_CLOSE) { mjpeg_release(c);ex_closed(c);rp_closed(c);xw_closed(c);upload_closed(c);return; }
+    if (event==MG_EV_CLOSE) {
+        if (c->flags&MG_F_USER_5) { c->flags&=~MG_F_USER_5;if(media_transfers_active>0)media_transfers_active--; }
+        mjpeg_release(c);ex_closed(c);rp_closed(c);xw_closed(c);upload_closed(c);return;
+    }
     if (event==MG_EV_TIMER) {
         if (c->user_data) {
             mjpeg_tick(c);
@@ -1303,8 +1418,8 @@ static void handler(struct mg_connection *c,int event,void *data) {
         char mac_json[20]="null",instance_json[44]="null";
         if (nx_discovery.mac[0]) snprintf(mac_json,sizeof mac_json,"\"%s\"",nx_discovery.mac);
         if (nx_discovery.instance[0]) snprintf(instance_json,sizeof instance_json,"\"%s\"",nx_discovery.instance);
-        char custom_json[768],menu_json[384];custom_key_status(custom_json,sizeof custom_json);menu_key_status(menu_json,sizeof menu_json);
-        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"osd_overlay\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
+        char custom_json[768],menu_json[384],wifi_json[512];custom_key_status(custom_json,sizeof custom_json);menu_key_status(menu_json,sizeof menu_json);wifi_key_status(wifi_json,sizeof wifi_json);
+        char json[4096];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"osd_overlay\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":false,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"wifi_key\":%s,\"menu_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,wifi_json,menu_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
     } else if (!strcmp(uri,"/api/v1/mods/status")) mm_request(c,h,0);
     else if (!strcmp(uri,"/api/v1/panel/entry")) {
         if (mg_vcmp(&h->method,"GET")) reply(c,405,"{\"error\":\"GET required\"}");
@@ -1336,6 +1451,10 @@ static void handler(struct mg_connection *c,int event,void *data) {
     else if (!strcmp(uri,"/api/v1/looks")) lk_request(c,h,0);
     else if (!strcmp(uri,"/api/v1/looks/select")) lk_request(c,h,1);
     else if (!strcmp(uri,"/api/v1/looks/stock")) lk_request(c,h,2);
+    else if (!strcmp(uri,"/api/v1/looks/order")) lk_request(c,h,3);
+    else if (!strcmp(uri,"/api/v1/looks/rename")) lk_request(c,h,4);
+    else if (!strcmp(uri,"/api/v1/looks/delete")) lk_request(c,h,5);
+    else if (!strcmp(uri,"/api/v1/looks/tune")) lk_request(c,h,6);
     else if (!strcmp(uri,"/api/v1/gallery/preview")) gallery_preview(c,h);
     else if (!strcmp(uri,"/api/v1/gallery/original")) gallery_original(c,h);
     else if (!strcmp(uri,"/api/v1/gallery/upload")) { c->flags&=~MG_F_USER_6;gallery_upload(c,h); }
@@ -1370,7 +1489,13 @@ int main(int argc,char **argv) {
     signal(SIGHUP,nx_auth_hup);
     nx_http_auth_in_daemon=1;
     if(!nx_auth_load())fputs("NX_REMOTE_AUTH invalid configuration; private routes locked\n",stderr);
-    setpriority(PRIO_PROCESS,0,19);
+    /* +19 starved multi-megabyte downloads behind the stock camera app on the
+     * single-core SoC. +5 still yields to focus/shutter work without letting a
+     * streaming transfer stall. NX_REMOTE_NICE overrides for diagnosis. */
+    {int nice_value=5;const char *nice_env=getenv("NX_REMOTE_NICE");
+     if(nice_env&&*nice_env){char *end;long v=strtol(nice_env,&end,10);
+         if(!*end&&v>=0&&v<=19)nice_value=(int)v;}
+     setpriority(PRIO_PROCESS,0,nice_value);}
     nx_model_init();
     if (!xw_init()) { fputs("NX REMOTE: X worker memory unavailable\n",stderr);fn_log_exit("xw-init");return 3; }
     panel_shortcut_init();
@@ -1391,6 +1516,7 @@ int main(int argc,char **argv) {
     nx_discovery_init(server->sock,get_nx_model_name(),get_nx_model_version());
     fprintf(stderr,"NX_REMOTE_READY model=%s version=%s listen=%s media=%s source=stock-LCD-and-X11\n",get_nx_model_name(),get_nx_model_version(),listen,media_root);
     custom_key_init();
+    wifi_key_init();
     menu_key_init();
     input_alive=now_ms();
     /* The supervisor creates "starting" before fork. Publish only after the
@@ -1403,11 +1529,19 @@ int main(int argc,char **argv) {
         if(nx_http_auth_reload){nx_http_auth_reload=0;if(!nx_auth_load())fputs("NX_REMOTE_AUTH reload failed; private routes locked\n",stderr);}
         int trace_poll=trace_http && traced_polls<3;
         if (trace_poll) fprintf(stderr,"NX_REMOTE_HTTP poll_begin=%u\n",traced_polls);
-        mg_mgr_poll(&manager,50);
+        /* The idle 50 ms wait is also the only backpressure for the passive
+         * evdev/X helpers: their socketpairs and the X worker result socket
+         * are drained, and the panel PID is reaped, by polls after
+         * mg_mgr_poll; no eventfd/self-pipe wakes it early. Lengthening it
+         * would delay key reports, X capture completion, the 1.5 s X deadline,
+         * the 5 s input watchdog and the 1 s discovery refresh. Keep 50 ms
+         * until a wakeup channel and on-device latency measurements exist. */
+        int poll_ms = media_transfers_active ? 5 : (mjpeg_active_count > 0 ? 16 : 50);
+        mg_mgr_poll(&manager, poll_ms);
         if (trace_poll) { fprintf(stderr,"NX_REMOTE_HTTP poll_end=%u\n",traced_polls);traced_polls++; }
-        qs_poll();ex_poll();rp_poll();usb_storage_poll(0);media_io_poll(&manager);xw_poll();panel_shortcut_poll();custom_key_poll();menu_key_poll();
+        qs_poll();ex_poll();rp_poll();usb_storage_poll(0);media_io_poll(&manager);xw_poll();panel_shortcut_poll();custom_key_poll();wifi_key_poll();menu_key_poll();
         nx_discovery_poll(media_paused);
         xw_input_watchdog();
     }
-    usb_storage_shutdown();custom_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);mg_mgr_free(&manager);xw_shutdown();return result;
+    usb_storage_shutdown();custom_key_shutdown();wifi_key_shutdown();menu_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_scratch);mjpeg_scratch=NULL;mjpeg_scratch_cap=0;mg_mgr_free(&manager);xw_shutdown();return result;
 }

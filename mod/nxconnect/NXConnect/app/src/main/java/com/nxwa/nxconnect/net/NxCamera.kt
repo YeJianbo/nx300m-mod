@@ -47,7 +47,10 @@ class NxCamera(
     val cgiPort: Int = CGI_PORT,
     binder: HttpBinder = HttpBinder.None,
     authKey: String? = null,
+    cameraIdentity: String? = null,
 ) {
+    val downloadIdentity: String = cameraIdentity?.takeIf { it.isNotBlank() }
+        ?: "session:${java.util.UUID.randomUUID()}"
     private val binder: HttpBinder = authKey?.let { CameraAuthBinder(binder, ip, setOf(port, cgiPort), it) } ?: binder
     /** Share the captured camera route with the stock service on another port. */
     val httpBinder: HttpBinder get() = binder
@@ -132,6 +135,7 @@ class NxCamera(
             model = MiniJson.strAny(o, "model", "camera", "modelName"),
             firmware = MiniJson.strAny(o, "fw_ver", "firmware", "version", "firmwareVersion"),
             mac = MiniJson.strAny(o, "mac_address", "mac", "macAddress"),
+            instanceId = MiniJson.str(o, "instance_id"),
             raw = text,
         )
     } catch (e: Exception) {
@@ -387,8 +391,29 @@ class NxCamera(
     suspend fun downloadMedia(
         entry: MediaEntry,
         onProgress: (Long, Long) -> Unit,
+        ensureCurrent: () -> Unit = {
+            check(isCurrentConnection()) { "相机连接已改变，请重新选择照片后下载" }
+        },
         onChunk: (ByteArray, Int) -> Unit,
-    ): Long = NxHttp.download(fileUrl(entry.relPath), 180_000, binder, onProgress, onChunk)
+    ): Long {
+        val verifyConnection = {
+            ensureCurrent()
+            check(isCurrentConnection()) { "相机连接已改变，请重新选择照片后下载" }
+        }
+        val received = NxHttp.downloadComplete(
+            fileUrl(entry.relPath),
+            180_000,
+            binder,
+            verifyConnection,
+            onProgress,
+            onChunk,
+        )
+        verifyConnection()
+        check(entry.size < 0L || received == entry.size) {
+            "下载不完整：$received / ${entry.size} 字节"
+        }
+        return received
+    }
 
     data class GalleryEditStatus(val backupAvailable: Boolean, val size: Long)
 
@@ -616,6 +641,91 @@ class NxCamera(
             }
             if (strength != null && (!it.strengthSupported || it.strength != strength)) {
                 throw NxException("LUT 强度读回与请求不一致")
+            }
+        }
+    }
+
+    /**
+     * Writes the deployed LUT order to the camera card. The camera validates
+     * that the list is an exact permutation of its current looks.txt and that
+     * orderVersion still matches; a concurrent change returns a conflict and
+     * the previous order stays on the card.
+     */
+    suspend fun reorderLooks(version: String, ids: List<String>): ExposureControls.LooksState =
+        nativeControlRequestMutex.withLock {
+            check(profile.looks) { "当前连接未提供 LUT 库" }
+            ExposureControls.validateOrderVersion(version)
+            require(ids.isNotEmpty() && ids.size <= 256) { "LUT 顺序列表为空或超出上限" }
+            require(ids.distinct().size == ids.size) { "LUT 顺序列表有重复 ID" }
+            ids.forEach(ExposureControls::validateLookId)
+            val json = buildString {
+                append("{\"version\":\"").append(version).append("\",\"order\":[")
+                ids.forEachIndexed { index, id ->
+                    if (index > 0) append(',')
+                    append('"').append(id).append('"')
+                }
+                append("]}")
+            }
+            ExposureControls.parseLooks(postNativeControl("looks/order", json)).also {
+                if (!it.orderSupported) throw NxException("相机不支持调整 LUT 顺序")
+                if (it.looks.map(ExposureControls.Look::id) != ids) {
+                    throw NxException("相机 LUT 顺序读回与请求不一致")
+                }
+            }
+        }
+
+    /** Renames a deployed look on the camera card. looks.txt is authoritative;
+     * the version guard refuses a stale edit instead of overwriting it. */
+    suspend fun renameDeployedLook(id: String, version: String, label: String): ExposureControls.LooksState =
+        nativeControlRequestMutex.withLock {
+            check(profile.looks) { "当前连接未提供 LUT 库" }
+            ExposureControls.validateLookId(id)
+            ExposureControls.validateOrderVersion(version)
+            val normalized = validateLookLabel(label)
+            val json = "{\"version\":\"$version\",\"id\":\"$id\",\"label\":\"" +
+                jsonEscape(normalized) + "\"}"
+            ExposureControls.parseLooks(postNativeControl("looks/rename", json)).also {
+                if (!it.manageSupported) throw NxException("相机不支持无线重命名 LUT")
+                if (it.looks.firstOrNull { look -> look.id == id }?.label != normalized) {
+                    throw NxException("LUT 名称读回与请求不一致")
+                }
+            }
+        }
+
+    /** Moves the look out of looks/ into the card's .state/lut-backups.
+     * The camera refuses the base look, the current selection and any look a
+     * deployed blend recipe still names as a source. */
+    suspend fun deleteDeployedLook(id: String, version: String): ExposureControls.LooksState =
+        nativeControlRequestMutex.withLock {
+            check(profile.looks) { "当前连接未提供 LUT 库" }
+            ExposureControls.validateLookId(id)
+            ExposureControls.validateOrderVersion(version)
+            val json = "{\"version\":\"$version\",\"id\":\"$id\"}"
+            ExposureControls.parseLooks(postNativeControl("looks/delete", json)).also {
+                if (!it.manageSupported) throw NxException("相机不支持无线删除 LUT")
+                if (it.looks.any { look -> look.id == id }) {
+                    throw NxException("LUT 删除后目录读回仍有此项")
+                }
+            }
+        }
+
+    private fun validateLookLabel(value: String): String {
+        val label = value.trim()
+        require(label.isNotEmpty()) { "名称不能为空" }
+        require(label.toByteArray(Charsets.UTF_8).size <= 191) { "名称最多 191 字节" }
+        require(label.none { it.isISOControl() || it == '|' }) { "名称不能包含竖线、换行或控制字符" }
+        return label
+    }
+
+    private fun jsonEscape(value: String): String = buildString {
+        value.forEach { c ->
+            when (c) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (c.code < 0x20) append(String.format("\\u%04x", c.code)) else append(c)
             }
         }
     }

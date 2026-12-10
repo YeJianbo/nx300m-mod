@@ -58,6 +58,8 @@ class ExposureSettingsDialog(
     private var isoSnapshot: ExposureControls.IsoState? = null
     private var looksState: ExposureControls.LooksState? = null
     private var pendingLook: LookChoice? = null
+    private var draftTune = ExposureControls.LutTune()
+    private var looksSubMode = 0 // 0 = LUT 列表, 1 = 7 项微调
     private var recipeCatalogue: RecipeControls.Catalogue? = null
     private var recipeState: RecipeControls.State? = null
     private var recipeSnapshotConfirmed = false
@@ -90,7 +92,15 @@ class ExposureSettingsDialog(
     private var selectedRecipeCategory = 0
 
     // Tab 1: 3D LUT 视图
+    private lateinit var looksContainer: LinearLayout
+    private lateinit var looksModeListBtn: TextView
+    private lateinit var looksModeTuneBtn: TextView
+    private lateinit var looksActiveSummaryText: TextView
     private lateinit var looksCardList: LinearLayout
+    private lateinit var looksTunePanel: LinearLayout
+    private lateinit var looksTuneHintText: TextView
+    private lateinit var btnResetLookTune: Button
+    private val lookTuneSliders = linkedMapOf<String, Pair<Slider, TextView>>()
     private lateinit var looksDetailText: TextView
     private lateinit var btnClearLook: Button
     private lateinit var btnApplyLook: Button
@@ -590,73 +600,279 @@ class ExposureSettingsDialog(
     // 视图构建：Tab 1 3D LUT
     // ==========================================
     private fun buildLooksTab(): View {
-        val scroll = NestedScrollView(activity).apply {
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            isVerticalScrollBarEnabled = false
-        }
-        val container = LinearLayout(activity).apply {
+        looksContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(16))
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-        btnClearLook = Button(activity).apply {
-            text = "清除 LUT · 恢复原厂色彩"
-            textSize = 17f
-            styleSecondaryAction()
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                resources.getDimensionPixelSize(R.dimen.oneui_row_height)).apply {
-                bottomMargin = dp(12)
+        // 顶部常驻快捷行：恢复原厂 + 管理 LUT 库
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
             }
+        }
+        btnClearLook = Button(activity).apply {
+            text = "清除 LUT · 原厂"
+            textSize = 14f
+            styleSecondaryAction()
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) }
             GalleryChrome.press(this)
             setOnClickListener { set(Field.LOOK, LookChoice(null, "原厂")) }
         }
-        container.addView(btnClearLook)
+        topBar.addView(btnClearLook)
 
-        container.addView(Button(activity).apply {
+        topBar.addView(Button(activity).apply {
             text = "管理 LUT 库"
+            textSize = 14f
             styleSecondaryAction()
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            GalleryChrome.press(this)
             setOnClickListener {
                 sheet.dismiss()
                 OneUiTransitions.open(activity, android.content.Intent(activity, LutLibraryActivity::class.java)
                     .putExtra("camera_tab", true))
             }
         })
+        looksContainer.addView(topBar)
+
+        // 顶部常驻操作卡：当前/待切换 LUT + 立即应用按钮 + 强度滑块（无需滚动到底部）
+        val actionCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val summaryRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        looksActiveSummaryText = TextView(activity).apply {
+            text = "正在读取相机 LUT…"
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(ContextCompat.getColor(activity, R.color.nx_on_surface))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        summaryRow.addView(looksActiveSummaryText)
+
+        btnApplyLook = Button(activity).apply {
+            text = "应用 LUT"
+            textSize = 14f
+            isAllCaps = false
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.nx_primary))
+            setTextColor(ContextCompat.getColor(activity, R.color.nx_on_primary))
+            minimumHeight = dp(40)
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            GalleryChrome.press(this)
+            setOnClickListener { pendingLook?.let { set(Field.LOOK, it) } }
+        }
+        summaryRow.addView(btnApplyLook)
+        actionCard.addView(summaryRow)
+
+        val strengthRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        val strengthTitle = TextView(activity).apply {
+            text = "强度"
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(activity, R.color.nx_text_dim))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        }
+        sliderLookStrength = Slider(activity).apply {
+            valueFrom = 0f
+            valueTo = 100f
+            stepSize = 1f
+            value = 100f
+            contentDescription = "LUT 强度，确认后暂存"
+            thumbTintList = ColorStateList.valueOf(Color.parseColor("#EF8B63"))
+            trackActiveTintList = ColorStateList.valueOf(Color.parseColor("#EF8B63"))
+            trackInactiveTintList = ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.nx_outline_variant))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addOnChangeListener { _, value, _ ->
+                val v = value.toInt()
+                if (::labelLookStrength.isInitialized) labelLookStrength.text = "$v%"
+                if (!rendering) pendingLook = pendingLook?.copy(strength = v)
+            }
+            addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+                override fun onStartTrackingTouch(slider: Slider) = Unit
+                override fun onStopTrackingTouch(slider: Slider) {
+                    val state = looksState ?: return
+                    val draft = pendingLook ?: return
+                    if (!busy && state.writable && !state.stock && state.selectedId == draft.id) {
+                        set(Field.LOOK, draft)
+                    }
+                }
+            })
+        }
+        labelLookStrength = TextView(activity).apply {
+            text = "100%"
+            textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#EF8B63"))
+            minWidth = dp(42)
+            gravity = Gravity.END
+        }
+        strengthRow.addView(strengthTitle)
+        strengthRow.addView(sliderLookStrength)
+        strengthRow.addView(labelLookStrength)
+        lookStrengthCard = strengthRow
+        actionCard.addView(strengthRow)
+        looksContainer.addView(actionCard)
+
+        // 子模式切换胶囊：LUT 列表 | 7 项微调
+        val modeBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            weightSum = 2f
+            background = roundedBg(ContextCompat.getColor(activity, R.color.nx_surface_variant), 20)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        looksModeListBtn = TextView(activity).apply {
+            text = "LUT 列表"
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                looksSubMode = 0
+                renderLooksMode()
+            }
+        }
+        looksModeTuneBtn = TextView(activity).apply {
+            text = "7 项微调"
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                looksSubMode = 1
+                renderLooksMode()
+            }
+        }
+        modeBar.addView(looksModeListBtn)
+        modeBar.addView(looksModeTuneBtn)
+        looksContainer.addView(modeBar)
+
+        // 中间可滚动列表/微调区
+        val scroll = NestedScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            isVerticalScrollBarEnabled = false
+        }
+        val scrollInner = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
 
         looksCardList = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
-        container.addView(looksCardList)
+        scrollInner.addView(looksCardList)
 
-        val strengthCard = buildSliderCard("LUT 强度", "#EF8B63", 0f, 100f, 100f) { strength ->
-            if (::labelLookStrength.isInitialized) labelLookStrength.text = "$strength%"
-            if (!rendering) pendingLook = pendingLook?.copy(strength = strength)
+        looksTunePanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
         }
-        sliderLookStrength = strengthCard.first
-        sliderLookStrength.contentDescription = "LUT 强度，确认后暂存"
-        labelLookStrength = strengthCard.second
-        lookStrengthCard = strengthCard.third
-        container.addView(lookStrengthCard)
+        looksTuneHintText = TextView(activity).apply {
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(activity, R.color.nx_text_dim))
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        looksTunePanel.addView(looksTuneHintText)
 
-        btnApplyLook = Button(activity).apply {
-            text = "确认并暂存"
-            textSize = 17f
+        lookTuneSliders.clear()
+        val tuneColors = listOf("#EF8B63", "#FB8C00", "#D81B60", "#E53935", "#8E24AA", "#00897B", "#1E88E5")
+        ExposureControls.LUT_TUNE_FIELDS.forEachIndexed { idx, field ->
+            val hex = tuneColors[idx % tuneColors.size]
+            val card = buildSliderCard("${field.label} (-10 至 +10)", hex, -10f, 10f, 0f, step = 1f) { v ->
+                lookTuneSliders[field.key]?.second?.text = if (v > 0) "+$v" else "$v"
+                if (!rendering) draftTune = draftTune.with(field.key, v)
+            }
+            val slider = card.first
+            val label = card.second
+            slider.contentDescription = "${field.label}微调"
+            bindLookTuneSlider(slider, field.key)
+            lookTuneSliders[field.key] = slider to label
+            looksTunePanel.addView(card.third)
+        }
+
+        btnResetLookTune = Button(activity).apply {
+            text = "重置 7 项微调为 0"
+            textSize = 15f
             styleSecondaryAction()
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                resources.getDimensionPixelSize(R.dimen.oneui_row_height))
+                resources.getDimensionPixelSize(R.dimen.oneui_row_height)).apply {
+                topMargin = dp(4)
+            }
             GalleryChrome.press(this)
-            setOnClickListener { pendingLook?.let { set(Field.LOOK, it) } }
+            setOnClickListener { writeLookTune(ExposureControls.LutTune(), reset = true) }
         }
-        container.addView(btnApplyLook)
+        looksTunePanel.addView(btnResetLookTune)
+        scrollInner.addView(looksTunePanel)
 
+        scroll.addView(scrollInner)
+        looksContainer.addView(scroll)
+
+        // 底部固定转发状态文本
         looksDetailText = TextView(activity).apply {
             textSize = 12f
             setTextColor(ContextCompat.getColor(activity, R.color.nx_text_dim))
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
-        container.addView(looksDetailText)
+        looksContainer.addView(looksDetailText)
 
-        scroll.addView(container)
-        return scroll
+        renderLooksMode()
+        return looksContainer
+    }
+
+    private fun renderLooksMode() {
+        val listSelected = looksSubMode == 0
+        looksModeListBtn.background = if (listSelected) roundedBg(ContextCompat.getColor(activity, R.color.nx_surface), 17) else null
+        looksModeListBtn.setTextColor(ContextCompat.getColor(activity, if (listSelected) R.color.nx_primary else R.color.nx_on_surface_variant))
+        looksModeTuneBtn.background = if (!listSelected) roundedBg(ContextCompat.getColor(activity, R.color.nx_surface), 17) else null
+        looksModeTuneBtn.setTextColor(ContextCompat.getColor(activity, if (!listSelected) R.color.nx_primary else R.color.nx_on_surface_variant))
+        val nonZero = draftTune.nonZeroCount()
+        looksModeTuneBtn.text = if (nonZero > 0) "7 项微调 ($nonZero)" else "7 项微调"
+        looksCardList.visibility = if (listSelected) View.VISIBLE else View.GONE
+        looksTunePanel.visibility = if (listSelected) View.GONE else View.VISIBLE
+    }
+
+    private fun bindLookTuneSlider(slider: Slider, key: String) {
+        slider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) {
+                sliderJobs.remove(slider)?.cancel()
+                draggingSliders.add(slider)
+            }
+            override fun onStopTrackingTouch(slider: Slider) {
+                draggingSliders.remove(slider)
+                draftTune = draftTune.with(key, slider.value.toInt())
+                writeLookTune(draftTune, reset = false)
+            }
+        })
+        slider.addOnChangeListener { changed, value, fromUser ->
+            if (fromUser && !busy && !rendering && changed !in draggingSliders) {
+                sliderJobs.remove(changed)?.cancel()
+                sliderJobs[changed] = activity.lifecycleScope.launch {
+                    delay(300)
+                    sliderJobs.remove(changed)
+                    val next = draftTune.with(key, value.toInt())
+                    draftTune = next
+                    writeLookTune(next, reset = false)
+                }
+            }
+        }
     }
 
     private fun renderLooksCards() {
@@ -671,6 +887,46 @@ class ExposureSettingsDialog(
         if (sliderLookStrength.value != strength.toFloat()) sliderLookStrength.value = strength.toFloat()
         labelLookStrength.text = "$strength%"
         btnApplyLook.isEnabled = editable && selectable
+        btnApplyLook.alpha = if (btnApplyLook.isEnabled) 1f else .45f
+
+        val activeLook = state?.looks?.firstOrNull { it.id == state.selectedId }
+        looksActiveSummaryText.text = when {
+            state == null -> if (busy) "正在读取 3D LUT…" else "未读取到 LUT 状态"
+            draft != null && (state.stock || draft.id != state.selectedId) ->
+                "待切换：${draft.label}（点击右侧应用）"
+            state.stock -> "当前：原厂色彩（请从下方选择 LUT）"
+            activeLook != null -> "当前：${activeLook.label}" +
+                (if (state.tuneSupported && !state.tune.isZero()) " · ${state.tune.describe()}" else "")
+            else -> "当前选择无效"
+        }
+        btnApplyLook.text = when {
+            draft != null && state != null && !state.stock && draft.id == state.selectedId -> "重新应用"
+            else -> "应用 LUT"
+        }
+
+        // 更新 7 项微调滑块与可用状态
+        val hasTargetLook = state != null && ((!state.stock && state.selectedId != null) || selectable)
+        val tuneSupported = state?.tuneSupported == true
+        val tuneEditable = editable && tuneSupported && hasTargetLook
+        looksTuneHintText.text = when {
+            state == null -> "未连接到相机 LUT 模块"
+            !tuneSupported -> "当前相机固件不支持 7 项 LUT 微调（需更新相机固件插件；不报错）"
+            !hasTargetLook -> "请先在「LUT 列表」中选择一款 LUT，再调节 7 项微调"
+            !editable -> "正在同步或相机 LUT 桥尚未就绪"
+            else -> "范围 -10 至 +10（步进 1），拖动松手后生效并保存到相机"
+        }
+        ExposureControls.LUT_TUNE_FIELDS.forEach { field ->
+            val pair = lookTuneSliders[field.key] ?: return@forEach
+            val v = draftTune.get(field.key)
+            if (pair.first.value != v.toFloat()) pair.first.value = v.toFloat()
+            pair.second.text = if (v > 0) "+$v" else "$v"
+            pair.first.isEnabled = tuneEditable
+            pair.first.alpha = if (tuneEditable) 1f else .45f
+        }
+        btnResetLookTune.isEnabled = tuneEditable
+        btnResetLookTune.alpha = if (tuneEditable) 1f else .45f
+        renderLooksMode()
+
         if (state == null) {
             looksDetailText.text = ""
             val empty = TextView(activity).apply {
@@ -694,13 +950,24 @@ class ExposureSettingsDialog(
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(8)
                 }
-                background = cardBackground(isPending)
-                setPadding(dp(16), dp(16), dp(16), dp(16))
+                background = cardBackground(isPending || isCurrent)
+                setPadding(dp(16), dp(14), dp(12), dp(14))
                 GalleryChrome.press(this)
                 setOnClickListener {
                     if (editable) {
-                        pendingLook = LookChoice(look.id, look.label, pendingLook?.strength ?: state.strength)
+                        val nextStrength = if (isCurrent) state.strength else (pendingLook?.strength ?: state.strength)
+                        pendingLook = LookChoice(look.id, look.label, nextStrength)
+                        draftTune = if (isCurrent) state.tune else ExposureControls.LutTune()
                         render()
+                        if (!isCurrent && state.tuneSupported) {
+                            activity.lifecycleScope.launch {
+                                val saved = runCatching { ExposureControls.readLookTuneForId(camera, look.id) }.getOrNull()
+                                if (saved != null && !busy && sheet.isShowing && pendingLook?.id == look.id) {
+                                    draftTune = saved
+                                    render()
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -717,7 +984,7 @@ class ExposureSettingsDialog(
             }
             val title = TextView(activity).apply {
                 text = look.label
-                textSize = 17f
+                textSize = 16f
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
                 setTextColor(if (isCurrent) ContextCompat.getColor(activity, R.color.nx_primary) else ContextCompat.getColor(activity, R.color.nx_on_surface))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -738,25 +1005,40 @@ class ExposureSettingsDialog(
             leftCol.addView(titleRow)
 
             val sub = TextView(activity).apply {
-                text = "ID: ${look.id} · D4 硬件 9x9x9 表"
+                text = if (isCurrent && state.tuneSupported && !state.tune.isZero()) {
+                    "${look.id} · ${state.tune.describe()}"
+                } else {
+                    "ID: ${look.id} · D4 硬件 9x9x9 表"
+                }
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(activity, R.color.nx_text_dim))
-                setPadding(0, dp(4), 0, 0)
+                setPadding(0, dp(3), 0, 0)
             }
             leftCol.addView(sub)
             card.addView(leftCol)
 
-            val selectBtn = TextView(activity).apply {
-                text = if (isPending) "已选择" else "选择"
+            val quickApplyBtn = TextView(activity).apply {
+                text = if (isCurrent) "已应用" else "应用"
                 textSize = 14f
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(ContextCompat.getColor(activity, R.color.nx_primary))
-                minWidth = dp(48)
-                minHeight = dp(48)
+                setTextColor(ContextCompat.getColor(activity,
+                    if (isCurrent) R.color.nx_ok else R.color.nx_primary))
+                background = roundedBg(ContextCompat.getColor(activity,
+                    if (isCurrent) R.color.nx_surface else R.color.nx_surface_variant), 16)
+                minWidth = dp(56)
+                minHeight = dp(38)
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(6), dp(12), dp(6))
+                GalleryChrome.press(this)
+                setOnClickListener {
+                    if (editable) {
+                        val choice = LookChoice(look.id, look.label, pendingLook?.strength ?: state.strength)
+                        pendingLook = choice
+                        set(Field.LOOK, choice)
+                    }
+                }
             }
-            card.addView(selectBtn)
+            card.addView(quickApplyBtn)
 
             looksCardList.addView(card)
         }
@@ -1520,6 +1802,7 @@ class ExposureSettingsDialog(
         isoSnapshot = null
         looksState = null
         pendingLook = null
+        draftTune = ExposureControls.LutTune()
         recipeCatalogue = null
         recipeState = null
         recipeSnapshotConfirmed = false
@@ -1560,6 +1843,7 @@ class ExposureSettingsDialog(
             else -> throw NxException("已选 LUT 不在当前部署列表中")
         }
         pendingLook = (values[Field.LOOK] as LookChoice).takeIf { state.selectionValid && !state.stock }
+        draftTune = if (state.selectionValid && !state.stock && state.tuneSupported) state.tune else ExposureControls.LutTune()
         val stage = when (state.stage) {
             "hook-unavailable" -> "原厂 LUT 桥未就绪"
             "invalid-selection" -> "当前选择无效"
@@ -1572,7 +1856,8 @@ class ExposureSettingsDialog(
         }
         val selected = if (state.stock) "原厂" else current?.label ?: "无效选择"
         val strength = if (state.strengthSupported && !state.stock) " · 强度 ${state.strength}%" else ""
-        looksDetailText.text = "当前：$selected$strength\n$stage · 实拍效果未验证"
+        val tuneDesc = if (state.tuneSupported && !state.stock && !state.tune.isZero()) " · ${state.tune.describe()}" else ""
+        looksDetailText.text = "当前：$selected$strength$tuneDesc\n$stage · 实拍效果未验证"
     }
 
     private fun putRecipe(state: RecipeControls.State) {
@@ -1692,7 +1977,7 @@ class ExposureSettingsDialog(
                 read(Group.DIAL, "拨盘锁") { values[Field.DIAL] = camera.readDialLock() }
                 read(Group.RGB, "RGB") { putRgb(camera.readRgbSettings()) }
                 read(Group.PW, "原厂画面") { putPw(camera.readPictureWizard()) }
-                read(Group.LOOKS, "LUT") { putLooks(camera.readLooks()) }
+                read(Group.LOOKS, "LUT") { putLooks(ExposureControls.readLookTune(camera)) }
                 if (camera.profile.recipes) read(Group.RECIPE, "配方目录") {
                     recipeCatalogue = camera.readRecipes()
                     values[Field.RECIPE] = "请选择配方"
@@ -1710,6 +1995,32 @@ class ExposureSettingsDialog(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { invalidate(); statusText.text = "读取异常：${e.message}" }
             finally { busy = false; render(); scheduleRecipePoll() }
+        }
+    }
+
+    private fun writeLookTune(requested: ExposureControls.LutTune, reset: Boolean) {
+        val state = looksState ?: return
+        if (busy || rendering || !supported(Group.LOOKS) || NxApp.camera !== camera) return
+        if (!state.tuneSupported) {
+            statusText.text = "当前相机固件不支持 7 项 LUT 微调"
+            render()
+            return
+        }
+        val targetId = pendingLook?.id ?: state.selectedId?.takeIf { !state.stock }
+        if (targetId == null) {
+            statusText.text = "请先选择一个 LUT 后再调整 7 项微调"
+            render()
+            return
+        }
+        val targetStrength = (pendingLook?.strength ?: state.strength).takeIf { state.strengthSupported }
+        write("LUT 微调") {
+            putLooks(ExposureControls.setLookTune(
+                camera = camera,
+                id = targetId,
+                tune = if (reset) null else requested,
+                strength = targetStrength,
+                reset = reset,
+            ))
         }
     }
 

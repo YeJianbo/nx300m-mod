@@ -38,7 +38,7 @@ object PhotoDetails {
             val header = if (source.ext in setOf("jpg", "jpeg")) camera.fetchJpegMetadata(source) else null
             if (header != null) temp.writeBytes(header.bytes)
             else temp.outputStream().use { output ->
-                camera.downloadMedia(source, { _, _ -> }, { bytes, count -> output.write(bytes, 0, count) })
+                camera.downloadMedia(source, { _, _ -> }, onChunk = { bytes, count -> output.write(bytes, 0, count) })
             }
             parse(temp, edits)
         } finally {

@@ -386,11 +386,24 @@ static inline int nx_lut_blend_catalog(struct nx_lut_look *looks,int *count,int 
 }
 /* looks.txt uses the same 9-column format as NXUI. Refuse ambiguous IDs and
  * malformed metadata instead of letting CLI and HTTP select different rows. */
+/* Defined with the publish helpers below; declared here so the catalogue
+ * reader can serve the rollback copy while a publish is in flight. */
+static inline int nx_lut_pub_dir(char *out,size_t cap,int create);
+static inline int nx_lut_pub_previous(const char *dir,const char *base,char *out,size_t cap);
 static inline int nx_lut_catalog_read(struct nx_lut_look *looks,int *count,int verify_tables) {
     char path[256];*count=0;
     unsigned hits_before=nx_table_verdict_memo.memo_hits;
     unsigned reads_before=nx_table_verdict_memo.data_reads;
-    if (!nx_lut_file("looks.txt",path)) return 4;
+    if (!nx_lut_file("looks.txt",path)) {
+        /* A publish moves the old name aside before installing the new one.
+         * Serve the rollback copy instead of an empty catalogue. */
+        char dir[256],previous[640];
+        const char *root=nx_lut_data_root();
+        if (!root||!nx_lut_pub_dir(dir,sizeof dir,0)||
+            !nx_lut_pub_previous(dir,"looks.txt",previous,sizeof previous)||
+            strncmp(previous,root,strlen(root))||
+            snprintf(path,sizeof path,"%s",previous)>=(int)sizeof path) return 4;
+    }
     FILE *in=fopen(path,"r");if (!in) return 4;
     char line[1024];int result=0;
     while (fgets(line,sizeof line,in)) {
@@ -430,6 +443,819 @@ static inline int nx_lut_catalog_index(struct nx_lut_look *looks,int *count) {
 }
 static inline int nx_lut_catalog(struct nx_lut_look *looks,int *count) {
     return nx_lut_catalog_read(looks,count,1);
+}
+/* ------------------------------------------------------------------ *
+ * Catalogue order update (NXConnect V15).
+ *
+ * looks.txt is the real camera order: the native menu, the panel and the
+ * Custom-key cycle all read it first. looks-cycle.txt is only the cycle
+ * subset preferred while no favourites exist, so it keeps its membership and
+ * merely adopts the new relative order.
+ *
+ * Version contract: callers send the FNV-1a hash of the looks.txt bytes they
+ * last read. A different hash means another writer changed the catalogue in
+ * between, which is a conflict, not something to overwrite. Every failure
+ * path restores the previous bytes, so a refused request never leaves a
+ * half-applied order behind.
+ * ------------------------------------------------------------------ */
+#define NX_LUT_ORDER_MAX_BYTES (512*1024)
+#define NX_LUT_ORDER_PATH 320
+struct nx_lut_order_row { char *fields[9]; };
+static inline void nx_lut_order_hash(const unsigned char *data,size_t size,char out[17]) {
+    unsigned long long hash=1469598103934665603ULL;
+    for (size_t i=0;i<size;i++) { hash^=data[i];hash*=1099511628211ULL; }
+    snprintf(out,17,"%016llx",hash);
+}
+/* ------------------------------------------------------------------ *
+ * Crash-safe card publishing.
+ *
+ * The camera's exFAT driver corrupts the directory when rename() replaces an
+ * existing dirent (docs/DEPLOY_READY_2026-11-20.md section 7, and the same
+ * rule documented in autoexec-connected.sh: never rename over an existing
+ * name). Every publish here therefore only renames onto absent names:
+ *
+ *   write <publish-dir>/<base>.new.<pid>.<n>
+ *   rename(target, <publish-dir>/<base>.prev.<pid>.<n>)   (target absent now)
+ *   rename(new, target)                                    (target absent now)
+ *   fsync(target dir) + fsync(publish dir) -> read back
+ *
+ * The previous bytes stay in .state/lut-publish until commit, which is the
+ * durable rollback point for a failed second file, a failed fsync or a power
+ * cut. While the target is briefly absent, readers fall back to the newest
+ * .prev copy instead of seeing a missing catalogue. A busy marker keeps a
+ * concurrent reader from consuming the rollback copy mid-publish.
+ * ------------------------------------------------------------------ */
+#define NX_LUT_PUB_DIR_NAME ".state/lut-publish"
+#define NX_LUT_PUB_BUSY_AGE 120
+struct nx_lut_pub { char target[NX_LUT_ORDER_PATH]; char prev[640]; int have_prev,published; };
+static inline unsigned long nx_lut_pub_serial(void) {
+    static unsigned long counter;
+    return ++counter;
+}
+static inline int nx_lut_pub_dir(char *out,size_t cap,int create) {
+    const char *root=nx_lut_data_root();
+    if (!root||snprintf(out,cap,"%s/%s",root,NX_LUT_PUB_DIR_NAME)>=(int)cap) return 0;
+    struct stat state;
+    if (!lstat(out,&state)) return S_ISDIR(state.st_mode);
+    if (!create||errno!=ENOENT) return 0;
+    if (mkdir(out,0755)&&errno!=EEXIST) return 0;
+    return !lstat(out,&state)&&S_ISDIR(state.st_mode);
+}
+static inline int nx_lut_fsync_dir(const char *file) {
+    char directory[NX_LUT_ORDER_PATH];
+    if (snprintf(directory,sizeof directory,"%s",file)>=(int)sizeof directory) return 0;
+    char *slash=strrchr(directory,'/');
+    if (slash) *slash=0;
+    int fd=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (fd<0) return 0;
+    int ok=!fsync(fd);
+    close(fd);
+    return ok;
+}
+static inline int nx_lut_pub_name(char *out,size_t cap,const char *dir,const char *base,
+                                  const char *kind,unsigned long serial) {
+    int n=snprintf(out,cap,"%s/%s.%s.%ld.%lu",dir,base,kind,(long)getpid(),serial);
+    return n>0&&n<(int)cap;
+}
+static inline const char *nx_lut_pub_base(const char *path) {
+    const char *slash=strrchr(path,'/');
+    return slash?slash+1:path;
+}
+static inline int nx_lut_pub_absent(const char *path) {
+    struct stat state;
+    return lstat(path,&state)&&errno==ENOENT;
+}
+/* Newest regular <base>.prev.* in the publish dir, or 0. Read-only: callers
+ * either publish to it or read from it without renaming. */
+static inline int nx_lut_pub_previous(const char *dir,const char *base,char *out,size_t cap) {
+    DIR *entries=opendir(dir);
+    if (!entries) return 0;
+    size_t prefix_length=strlen(base)+6; /* "<base>.prev." */
+    char best[640]="";time_t best_time=0;
+    struct dirent *entry;
+    while ((entry=readdir(entries))) {
+        if (strncmp(entry->d_name,base,strlen(base))||strncmp(entry->d_name+strlen(base),".prev.",6)) continue;
+        (void)prefix_length;
+        char candidate[640];
+        if (snprintf(candidate,sizeof candidate,"%s/%s",dir,entry->d_name)>=(int)sizeof candidate) continue;
+        struct stat state;
+        if (lstat(candidate,&state)||!S_ISREG(state.st_mode)) continue;
+        if (!best[0]||state.st_mtime>best_time) { strcpy(best,candidate);best_time=state.st_mtime; }
+    }
+    closedir(entries);
+    if (!best[0]||strlen(best)>=cap) return 0;
+    strcpy(out,best);
+    return 1;
+}
+static inline int nx_lut_pub_busy_path(char *out,size_t cap,const char *dir) {
+    int n=snprintf(out,cap,"%s/publish.busy",dir);
+    return n>0&&n<(int)cap;
+}
+static inline int nx_lut_pub_busy_fresh(const char *dir) {
+    char busy[640];
+    if (!nx_lut_pub_busy_path(busy,sizeof busy,dir)) return 0;
+    struct stat state;
+    if (lstat(busy,&state)) return 0;
+    time_t now=time(NULL);
+    return now>=state.st_mtime&&now-state.st_mtime<NX_LUT_PUB_BUSY_AGE;
+}
+static inline int nx_lut_pub_begin(const char *dir) {
+    char busy[640];
+    if (!nx_lut_pub_busy_path(busy,sizeof busy,dir)) return 0;
+    if (!nx_lut_pub_absent(busy)) {
+        if (nx_lut_pub_busy_fresh(dir)) return 0;
+        unlink(busy); /* stale marker from a crash */
+    }
+    int fd=open(busy,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0644);
+    if (fd<0) return 0;
+    close(fd);
+    return 1;
+}
+static inline void nx_lut_pub_end(const char *dir) {
+    char busy[640];
+    if (nx_lut_pub_busy_path(busy,sizeof busy,dir)) unlink(busy);
+}
+/* Returns 1 = published and both directory entries durable, -1 = published but
+ * directory fsync failed (durability unconfirmed), 0 = not published (target
+ * keeps its previous bytes). Never renames onto an existing name. */
+static inline int nx_lut_pub_publish(struct nx_lut_pub *pub,const char *dir,const char *path,
+                                     const unsigned char *data,size_t size) {
+    memset(pub,0,sizeof *pub);
+    if (strlen(path)>=(size_t)sizeof pub->target) return 0;
+    strcpy(pub->target,path);
+    const char *base=nx_lut_pub_base(path);
+    unsigned long serial=nx_lut_pub_serial();
+    char temp[640],prev[640];
+    if (!nx_lut_pub_name(temp,sizeof temp,dir,base,"new",serial)) return 0;
+    int fd=open(temp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0644);
+    if (fd<0) return 0;
+    size_t done=0;int ok=1;
+    while (done<size) {
+        ssize_t wrote=write(fd,data+done,size-done);
+        if (wrote<0) { if (errno==EINTR) continue;ok=0;break; }
+        if (!wrote) {ok=0;break;}
+        done+=(size_t)wrote;
+    }
+    if (ok&&fsync(fd)) ok=0;
+    if (close(fd)) ok=0;
+    if (!ok) {unlink(temp);return 0;}
+    struct stat state;
+    int exists=!lstat(path,&state);
+    if (exists&&!S_ISREG(state.st_mode)) {unlink(temp);return 0;}
+    if (exists) {
+        if (!nx_lut_pub_name(prev,sizeof prev,dir,base,"prev",serial)||rename(path,prev)) {
+            unlink(temp);return 0;
+        }
+        strcpy(pub->prev,prev);
+        pub->have_prev=1;
+    }
+    /* A reader-side recovery or another writer could have recreated the name
+     * in between; never rename onto it. The previous bytes stay in .prev as a
+     * durable copy; leaving the other writer's name intact is safer than
+     * overwriting it. */
+    if (!nx_lut_pub_absent(path)) {
+        unlink(temp);
+        memset(pub,0,sizeof *pub);
+        return 0;
+    }
+    if (rename(temp,path)) {
+        if (pub->have_prev) rename(pub->prev,path);
+        unlink(temp);
+        memset(pub,0,sizeof *pub);
+        return 0;
+    }
+    pub->published=1;
+    int durable=nx_lut_fsync_dir(path)&&nx_lut_fsync_dir(dir);
+    return durable?1:-1;
+}
+static inline int nx_lut_pub_rollback(struct nx_lut_pub *pub,const char *dir) {
+    if (!pub->published) {
+        if (pub->have_prev) { rename(pub->prev,pub->target);pub->have_prev=0; }
+        return 1;
+    }
+    char bad[640];
+    if (!nx_lut_pub_name(bad,sizeof bad,dir,nx_lut_pub_base(pub->target),"bad",nx_lut_pub_serial())) return 0;
+    if (rename(pub->target,bad)) return 0;
+    if (pub->have_prev&&rename(pub->prev,pub->target)) { rename(bad,pub->target);return 0; }
+    unlink(bad);
+    int durable=nx_lut_fsync_dir(pub->target);
+    pub->published=0;
+    pub->have_prev=0;
+    return durable;
+}
+static inline void nx_lut_pub_commit(struct nx_lut_pub *pub) {
+    if (pub->have_prev) unlink(pub->prev);
+    pub->have_prev=0;
+    pub->published=0;
+}
+/* Restores a target that a crash left missing, using the newest rollback copy.
+ * A fresh busy marker means a publish is in flight, so recovery must not
+ * consume its .prev file. */
+static inline int nx_lut_pub_recover(const char *dir,const char *base,const char *target) {
+    struct stat state;
+    if (!lstat(target,&state)) return 1;
+    if (errno!=ENOENT) return 0;
+    if (nx_lut_pub_busy_fresh(dir)) return 0;
+    char prev[640];
+    if (!nx_lut_pub_previous(dir,base,prev,sizeof prev)) return 0;
+    struct stat prev_state;
+    if (lstat(prev,&prev_state)||!S_ISREG(prev_state.st_mode)) return 0;
+    if (!nx_lut_pub_absent(target)) return 0;
+    if (rename(prev,target)) return 0;
+    int durable=nx_lut_fsync_dir(target);
+    nx_lut_pub_end(dir);
+    return durable;
+}
+/* Called by the looks API under the engine lock before reading or mutating. */
+static inline void nx_lut_pub_recover_all(void) {
+    const char *root=nx_lut_data_root();
+    char dir[256];
+    if (!root||!nx_lut_pub_dir(dir,sizeof dir,0)) return;
+    static const struct { const char *base,*relative; } files[] = {
+        {"looks.txt","looks.txt"},
+        {"looks-cycle.txt","looks-cycle.txt"},
+        {"lut-favorites",".state/lut-favorites"},
+        {"lut-groups.txt",".state/lut-groups.txt"},
+    };
+    for (unsigned i=0;i<sizeof files/sizeof files[0];i++) {
+        char target[512];
+        if (snprintf(target,sizeof target,"%s/%s",root,files[i].relative)<(int)sizeof target)
+            nx_lut_pub_recover(dir,files[i].base,target);
+    }
+}
+/* Capability probe: a publish briefly removes the target name, so the
+ * rollback copy keeps "LUT library present" true for that window. */
+static inline int nx_lut_catalog_available(void) {
+    char path[256];
+    if (nx_lut_file("looks.txt",path)) return 1;
+    char dir[256],previous[640];
+    const char *root=nx_lut_data_root();
+    return root&&nx_lut_pub_dir(dir,sizeof dir,0)&&
+        nx_lut_pub_previous(dir,"looks.txt",previous,sizeof previous);
+}
+/* Target path for a catalogue file. During the short publish window the name
+ * is absent; nx_lut_order_read then serves the newest .prev copy. */
+static inline int nx_lut_order_target(const char *relative,char *out,size_t cap) {
+    if (nx_lut_file(relative,out)) return 1;
+    const char *root=nx_lut_data_root();
+    if (!root) return 0;
+    int n=snprintf(out,cap,"%s/%s",root,relative);
+    return n>0&&n<(int)cap;
+}
+static inline int nx_lut_order_read(const char *path,unsigned char **out,size_t *size) {
+    *out=NULL;*size=0;
+    int fd=open(path,O_RDONLY|O_CLOEXEC);
+    if (fd<0) {
+        /* Publish moves the old name aside before installing the new one; a
+         * concurrent reader must still see the previous catalogue. */
+        char dir[256],previous[640];
+        const char *root=nx_lut_data_root();
+        if (root&&nx_lut_pub_dir(dir,sizeof dir,0)&&
+            nx_lut_pub_previous(dir,nx_lut_pub_base(path),previous,sizeof previous)&&
+            !strncmp(previous,root,strlen(root)))
+            fd=open(previous,O_RDONLY|O_CLOEXEC);
+    }
+    if (fd<0) return 0;
+    struct stat state;
+    if (fstat(fd,&state)||!S_ISREG(state.st_mode)||state.st_size<0||state.st_size>(off_t)NX_LUT_ORDER_MAX_BYTES) {close(fd);return 0;}
+    size_t capacity=(size_t)state.st_size+1;
+    unsigned char *buffer=malloc(capacity);
+    if (!buffer) {close(fd);return 0;}
+    size_t total=0;
+    while (total<capacity-1) {
+        ssize_t got=read(fd,buffer+total,capacity-1-total);
+        if (got<0) { if (errno==EINTR) continue;free(buffer);close(fd);return 0; }
+        if (!got) break;
+        total+=(size_t)got;
+    }
+    close(fd);
+    buffer[total]=0;
+    *out=buffer;*size=total;return 1;
+}
+static inline int nx_lut_order_split(char *line,char *fields[9]) {
+    int count=0;char *p=line;
+    for (;;) {
+        fields[count++]=p;
+        char *bar=strchr(p,'|');
+        if (!bar) break;
+        if (count==9) return 0;
+        *bar=0;p=bar+1;
+    }
+    return count==9;
+}
+static inline int nx_lut_order_fields_valid(char *const fields[9]) {
+    if (!nx_lut_id_valid(fields[0])) return 0;
+    size_t label=strlen(fields[1]);
+    if (!label||label>191) return 0;
+    for (const unsigned char *p=(const unsigned char *)fields[1];*p;p++) if (*p<32||*p==127) return 0;
+    for (int i=2;i<9;i++) { char *end;errno=0;strtol(fields[i],&end,10);if (errno||end==fields[i]||*end) return 0; }
+    return 1;
+}
+/* Turns the raw file into newline-separated rows. Blank lines are dropped,
+ * matching nx_lut_catalog_read; a CRLF file is normalised to LF. */
+static inline int nx_lut_order_parse(unsigned char *buffer,size_t size,struct nx_lut_order_row *rows,unsigned *count) {
+    *count=0;char *p=(char *)buffer,*end=(char *)buffer+size;
+    while (p<end) {
+        char *nl=memchr(p,'\n',(size_t)(end-p));
+        char *line_end=nl?nl:end;
+        size_t length=(size_t)(line_end-p);
+        if (length&&p[length-1]=='\r') {p[--length]=0;}
+        if (nl) *nl=0;
+        char *line=p;p=nl?nl+1:end;
+        if (!length) continue;
+        if (*count>=NX_LUT_MAX_LOOKS) return 0;
+        char *fields[9];
+        if (!nx_lut_order_split(line,fields)||!nx_lut_order_fields_valid(fields)) return 0;
+        for (unsigned i=0;i<*count;i++) if (!strcmp(rows[i].fields[0],fields[0])) return 0;
+        memcpy(rows[*count].fields,fields,sizeof fields);(*count)++;
+    }
+    return 1;
+}
+static inline int nx_lut_order_append_row(unsigned char *out,size_t capacity,size_t *used,char *const fields[9]) {
+    size_t need=0;
+    for (int i=0;i<9;i++) need+=strlen(fields[i])+(i?1:0);
+    if (*used+need+1>capacity) return 0;
+    for (int i=0;i<9;i++) {
+        if (i) out[(*used)++]='|';
+        size_t length=strlen(fields[i]);
+        memcpy(out+*used,fields[i],length);*used+=length;
+    }
+    out[(*used)++]='\n';return 1;
+}
+static inline int nx_lut_order_cycle(unsigned char *out,size_t *used,struct nx_lut_order_row *rows,
+                                     unsigned cycle_count,const char *const *ids,unsigned count) {
+    int key[NX_LUT_MAX_LOOKS];
+    for (unsigned r=0;r<cycle_count;r++) {
+        int rank=INT_MAX;
+        for (unsigned i=0;i<count;i++) if (!strcmp(rows[r].fields[0],ids[i])) {rank=(int)i;break;}
+        key[r]=rank;
+    }
+    /* Stable insertion sort: unknown ids keep their previous relative order
+     * at the end, so the cycle subset never gains or loses an entry. */
+    for (unsigned i=1;i<cycle_count;i++) {
+        int value=key[i];struct nx_lut_order_row row=rows[i];unsigned j=i;
+        while (j>0&&key[j-1]>value) {key[j]=key[j-1];rows[j]=rows[j-1];j--;}
+        key[j]=value;rows[j]=row;
+    }
+    *used=0;
+    for (unsigned r=0;r<cycle_count;r++)
+        if (!nx_lut_order_append_row(out,NX_LUT_ORDER_MAX_BYTES,used,rows[r].fields)) return 0;
+    return 1;
+}
+/* Writes both files or neither. reason is an ASCII token the App maps to a
+ * user-facing message. Files whose normalized bytes are unchanged are not
+ * rewritten and not fsynced; every real publish uses the non-overwriting
+ * protocol above and keeps its rollback copy until both files verify. */
+static inline int nx_lut_reorder_catalog(const char *version,const char *const *ids,unsigned count,
+                                         char *reason,size_t cap) {
+    char catalog[256],cycle[256];
+    snprintf(reason,cap,"lut_order_catalog_invalid");
+    if (!nx_lut_file("looks.txt",catalog)) return 0;
+    unsigned char *old=NULL,*old_cycle=NULL,*old_raw=NULL,*old_cycle_raw=NULL;
+    size_t old_size=0,old_cycle_size=0;
+    struct nx_lut_order_row *rows=NULL,*cycle_rows=NULL;
+    unsigned char *catalog_out=NULL,*cycle_out=NULL;
+    int *order=NULL,result=0,catalog_changed=0,cycle_changed=0;
+    size_t used=0,cycle_used=0;
+    if (!nx_lut_order_read(catalog,&old,&old_size)) return 0;
+    /* nx_lut_order_parse rewrites the buffer in place, so keep the raw bytes
+     * for the "normalized content unchanged" comparison below. */
+    old_raw=malloc(old_size?old_size:1);
+    if (!old_raw) {snprintf(reason,cap,"lut_order_write_failed");goto done;}
+    memcpy(old_raw,old,old_size);
+    char current[17];
+    nx_lut_order_hash(old,old_size,current);
+    if (!version||strcmp(version,current)) {snprintf(reason,cap,"lut_order_version_mismatch");goto done;}
+    rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    cycle_rows=calloc(NX_LUT_MAX_LOOKS,sizeof *cycle_rows);
+    catalog_out=malloc(NX_LUT_ORDER_MAX_BYTES+1);
+    order=calloc(NX_LUT_MAX_LOOKS,sizeof *order);
+    if (!rows||!cycle_rows||!catalog_out||!order) {snprintf(reason,cap,"lut_order_write_failed");goto free_all;}
+    unsigned row_count=0,cycle_count=0;
+    if (!nx_lut_order_parse(old,old_size,rows,&row_count)) goto free_all;
+    if (row_count!=count) {snprintf(reason,cap,"lut_order_not_a_permutation");goto free_all;}
+    for (unsigned i=0;i<count;i++) {
+        int found=-1;for (unsigned r=0;r<row_count;r++) if (!strcmp(rows[r].fields[0],ids[i])) {found=(int)r;break;}
+        /* A repeated caller id resolves to the same row a second time; the
+         * earlier slot already holds it, so this is not a permutation. */
+        for (unsigned j=0;j<i;j++) if (found>=0&&order[j]==found+1) found=-1;
+        if (found<0) {snprintf(reason,cap,"lut_order_not_a_permutation");goto free_all;}
+        order[i]=found+1;
+    }
+    for (unsigned i=0;i<count;i++)
+        if (!nx_lut_order_append_row(catalog_out,NX_LUT_ORDER_MAX_BYTES,&used,rows[order[i]-1].fields)) {
+            snprintf(reason,cap,"lut_order_write_failed");goto free_all;
+        }
+    catalog_changed=used!=old_size||memcmp(catalog_out,old_raw,used);
+    /* Resolve the cycle path before lstat: an uninitialised buffer would
+     * silently look like a missing file and skip the subset write. */
+    const char *order_root=nx_lut_data_root();
+    char cycle_probe[256]="";
+    int cycle_present=0;
+    if (order_root&&snprintf(cycle_probe,sizeof cycle_probe,"%s/looks-cycle.txt",order_root)<(int)sizeof cycle_probe) {
+        struct stat probe_state;
+        cycle_present=!lstat(cycle_probe,&probe_state);
+    }
+    if (cycle_present) {
+        if (!nx_lut_file("looks-cycle.txt",cycle)||!nx_lut_order_read(cycle,&old_cycle,&old_cycle_size)) {
+            snprintf(reason,cap,"lut_order_cycle_invalid");goto free_all;
+        }
+        old_cycle_raw=malloc(old_cycle_size?old_cycle_size:1);
+        if (!old_cycle_raw) {snprintf(reason,cap,"lut_order_write_failed");goto free_all;}
+        memcpy(old_cycle_raw,old_cycle,old_cycle_size);
+        if (!nx_lut_order_parse(old_cycle,old_cycle_size,cycle_rows,&cycle_count)) {
+            snprintf(reason,cap,"lut_order_cycle_invalid");goto free_all;
+        }
+        cycle_out=malloc(NX_LUT_ORDER_MAX_BYTES+1);
+        if (!cycle_out||!nx_lut_order_cycle(cycle_out,&cycle_used,cycle_rows,cycle_count,ids,count)) {
+            snprintf(reason,cap,"lut_order_write_failed");goto free_all;
+        }
+        cycle_changed=cycle_used!=old_cycle_size||memcmp(cycle_out,old_cycle_raw,cycle_used);
+    }
+    if (!catalog_changed&&!cycle_changed) {result=1;reason[0]=0;goto free_all;}
+    {
+        char dir[256];
+        struct nx_lut_pub pub_catalog,pub_cycle;
+        memset(&pub_catalog,0,sizeof pub_catalog);
+        memset(&pub_cycle,0,sizeof pub_cycle);
+        if (!nx_lut_pub_dir(dir,sizeof dir,1)) {
+            snprintf(reason,cap,"lut_order_write_failed");goto free_all;
+        }
+        if (!nx_lut_pub_begin(dir)) {
+            snprintf(reason,cap,"lut_order_busy");goto free_all;
+        }
+        if (catalog_changed) {
+            int published=nx_lut_pub_publish(&pub_catalog,dir,catalog,catalog_out,used);
+            if (published<=0) {
+                if (published<0) nx_lut_pub_rollback(&pub_catalog,dir);
+                snprintf(reason,cap,published<0?"lut_order_durability_unconfirmed":"lut_order_write_failed");
+                goto end_publish;
+            }
+        }
+        if (cycle_changed) {
+            int published=nx_lut_pub_publish(&pub_cycle,dir,cycle,cycle_out,cycle_used);
+            if (published<=0) {
+                if (published<0) nx_lut_pub_rollback(&pub_cycle,dir);
+                if (catalog_changed) nx_lut_pub_rollback(&pub_catalog,dir);
+                snprintf(reason,cap,published<0?"lut_order_durability_unconfirmed":"lut_order_write_failed");
+                goto end_publish;
+            }
+        }
+        /* Read back both files: a short write must never be reported as success. */
+        {
+            unsigned char *check=NULL;size_t check_size=0;
+            int ok=1;
+            if (catalog_changed&&(!nx_lut_order_read(catalog,&check,&check_size)||
+                check_size!=used||memcmp(check,catalog_out,used))) ok=0;
+            free(check);check=NULL;
+            if (ok&&cycle_changed&&(!nx_lut_order_read(cycle,&check,&check_size)||
+                check_size!=cycle_used||memcmp(check,cycle_out,cycle_used))) ok=0;
+            free(check);
+            if (!ok) {
+                if (cycle_changed) nx_lut_pub_rollback(&pub_cycle,dir);
+                if (catalog_changed) nx_lut_pub_rollback(&pub_catalog,dir);
+                snprintf(reason,cap,"lut_order_write_failed");
+                goto end_publish;
+            }
+        }
+        if (catalog_changed) nx_lut_pub_commit(&pub_catalog);
+        if (cycle_changed) nx_lut_pub_commit(&pub_cycle);
+        result=1;reason[0]=0;
+end_publish:
+        nx_lut_pub_end(dir);
+    }
+free_all:
+    free(old);free(old_cycle);free(old_raw);free(old_cycle_raw);
+    free(rows);free(cycle_rows);free(catalog_out);free(cycle_out);free(order);
+    return result;
+done:
+    free(old);free(old_cycle);free(old_raw);free(old_cycle_raw);
+    return 0;
+}
+static inline int nx_lut_order_version(char out[17]) {
+    char path[256];unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_target("looks.txt",path,sizeof path)||!nx_lut_order_read(path,&data,&size)) return 0;
+    nx_lut_order_hash(data,size,out);free(data);return 1;
+}
+/* ------------------------------------------------------------------ *
+ * Catalogue management (NXConnect V16): rename and backup-then-remove.
+ *
+ * Both mutations use the same version contract as the order write, so a
+ * concurrent card change is refused instead of overwritten. Removal moves the
+ * whole look directory into .state/lut-backups on the same filesystem: the
+ * runtime stops seeing it, the bytes stay on the card, and no recursive
+ * delete runs on the camera.
+ * ------------------------------------------------------------------ */
+#define NX_LUT_BASE_ID "nx300-adjust-base"
+static inline int nx_lut_manage_label(const char *value) {
+    size_t length=strlen(value);
+    if (!length||length>191) return 0;
+    for (const unsigned char *p=(const unsigned char *)value;*p;p++)
+        if (*p<32||*p==127||*p=='|') return 0;
+    return 1;
+}
+static inline int nx_lut_manage_prepare(const char *version,char *path,unsigned char **data,size_t *size,
+                                        char *reason,size_t cap) {
+    /* Mutations require the real target: the rollback copy is only for readers. */
+    if (!nx_lut_file("looks.txt",path)) {snprintf(reason,cap,"lut_manage_catalog_invalid");return 0;}
+    if (!nx_lut_order_read(path,data,size)) {snprintf(reason,cap,"lut_manage_catalog_invalid");return 0;}
+    char current[17];nx_lut_order_hash(*data,*size,current);
+    if (!version||strcmp(version,current)) {
+        snprintf(reason,cap,"lut_manage_version_mismatch");
+        free(*data);*data=NULL;*size=0;return 0;
+    }
+    return 1;
+}
+static inline int nx_lut_manage_verify_label(const char *path,const char *id,const char *label) {
+    unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_read(path,&data,&size)) return 0;
+    struct nx_lut_order_row *rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    unsigned count=0;int ok=0;
+    if (rows&&nx_lut_order_parse(data,size,rows,&count))
+        for (unsigned i=0;i<count;i++)
+            if (!strcmp(rows[i].fields[0],id)) {ok=!strcmp(rows[i].fields[1],label);break;}
+    free(rows);free(data);return ok;
+}
+static inline int nx_lut_rename_look(const char *version,const char *id,const char *label,
+                                     char *reason,size_t cap) {
+    if (!nx_lut_id_valid(id)) {snprintf(reason,cap,"lut_manage_not_found");return 0;}
+    if (!nx_lut_manage_label(label)) {snprintf(reason,cap,"lut_manage_label_invalid");return 0;}
+    char path[256];unsigned char *old=NULL;size_t size=0;
+    if (!nx_lut_manage_prepare(version,path,&old,&size,reason,cap)) return 0;
+    struct nx_lut_order_row *rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    unsigned char *out=malloc(NX_LUT_ORDER_MAX_BYTES+1);
+    int result=0,found=0,same=0;unsigned count=0;size_t used=0;
+    if (!rows||!out) {snprintf(reason,cap,"lut_manage_write_failed");goto done;}
+    if (!nx_lut_order_parse(old,size,rows,&count)) {snprintf(reason,cap,"lut_manage_catalog_invalid");goto done;}
+    for (unsigned i=0;i<count;i++) {
+        char *fields[9];memcpy(fields,rows[i].fields,sizeof fields);
+        if (!strcmp(fields[0],id)) {found=1;if (!strcmp(fields[1],label)) same=1;fields[1]=(char *)label;}
+        if (!nx_lut_order_append_row(out,NX_LUT_ORDER_MAX_BYTES,&used,fields)) {
+            snprintf(reason,cap,"lut_manage_write_failed");goto done;
+        }
+    }
+    if (!found) {snprintf(reason,cap,"lut_manage_not_found");goto done;}
+    /* Same id and same label: no card write and no fsync. */
+    if (same) {result=1;reason[0]=0;goto done;}
+    {
+        char dir[256];
+        struct nx_lut_pub pub;
+        if (!nx_lut_pub_dir(dir,sizeof dir,1)) {
+            snprintf(reason,cap,"lut_manage_write_failed");goto done;
+        }
+        if (!nx_lut_pub_begin(dir)) {
+            snprintf(reason,cap,"lut_manage_busy");goto done;
+        }
+        int published=nx_lut_pub_publish(&pub,dir,path,out,used);
+        if (published<=0) {
+            if (published<0) nx_lut_pub_rollback(&pub,dir);
+            snprintf(reason,cap,published<0?"lut_manage_durability_unconfirmed":"lut_manage_write_failed");
+            nx_lut_pub_end(dir);
+            goto done;
+        }
+        if (!nx_lut_manage_verify_label(path,id,label)) {
+            nx_lut_pub_rollback(&pub,dir);
+            snprintf(reason,cap,"lut_manage_write_failed");
+            nx_lut_pub_end(dir);
+            goto done;
+        }
+        nx_lut_pub_commit(&pub);
+        nx_lut_pub_end(dir);
+    }
+    result=1;
+done:
+    free(rows);free(out);free(old);
+    if (result) reason[0]=0;
+    return result;
+}
+/* True when another deployed blend recipe names this look as source A or B.
+ * Removing it would leave a blend that can no longer be reconstructed. */
+static inline int nx_lut_manage_blend_reference(const char *id) {
+    const char *root=nx_lut_data_root();if (!root) return 1;
+    char directory[768];
+    if (snprintf(directory,sizeof directory,"%s/looks",root)>=(int)sizeof directory) return 1;
+    DIR *dir=opendir(directory);if (!dir) return 0;
+    struct dirent *entry;int referenced=0;
+    while (!referenced&&(entry=readdir(dir))) {
+        if (entry->d_name[0]=='.') continue;
+        char file[1024];
+        if (snprintf(file,sizeof file,"%s/%s/blend.txt",directory,entry->d_name)>=(int)sizeof file) continue;
+        FILE *in=fopen(file,"r");if (!in) continue;
+        char line[256];
+        while (fgets(line,sizeof line,in)) {
+            line[strcspn(line,"\r\n")]=0;
+            if (!strncmp(line,"a=",2)&&!strcmp(line+2,id)) {referenced=1;break;}
+            if (!strncmp(line,"b=",2)&&!strcmp(line+2,id)) {referenced=1;break;}
+        }
+        fclose(in);
+    }
+    closedir(dir);return referenced;
+}
+/* Defined later; declared here so the management helpers can read the
+ * published selection without reordering the whole header. */
+static inline int nx_lut_read_selection_with_strength(const char *file,unsigned int *generation,char *path,unsigned int *strength);
+static inline int nx_lut_selection_id(const char *selected,char id[64],struct nx_lut_tune *t);
+static inline int nx_lut_manage_selected(const char *id) {
+    unsigned int generation=0,strength=100;char path[256],selected[64];struct nx_lut_tune tune={{0}};
+    if (!nx_lut_read_selection_with_strength(NX_LUT_SELECTION,&generation,path,&strength)||!generation) return 0;
+    if (!nx_lut_selection_id(path,selected,&tune)) return 0;
+    return !strcmp(selected,id);
+}
+/* Line-oriented helpers used by removal. They never write: the caller
+ * publishes the returned bytes through the non-overwriting protocol, so a
+ * failed later step restores every file together. */
+static inline int nx_lut_manage_favorites_filter(const char *path,const char *id,
+        unsigned char **out,size_t *out_size,int *present,int *changed) {
+    *out=NULL;*out_size=0;*present=0;*changed=0;
+    struct stat state;
+    if (lstat(path,&state)) return errno==ENOENT;
+    *present=1;
+    unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_read(path,&data,&size)) return 0;
+    unsigned char *buffer=malloc(size+1);
+    if (!buffer) {free(data);return 0;}
+    size_t used=0;
+    char *p=(char *)data,*end=(char *)data+size;
+    while (p<end) {
+        char *nl=memchr(p,'\n',(size_t)(end-p));char *line_end=nl?nl:end;
+        size_t length=(size_t)(line_end-p);
+        if (length&&p[length-1]=='\r') length--;
+        if (length==strlen(id)&&!strncmp(p,id,length)) *changed=1;
+        else { memcpy(buffer+used,p,length);used+=length;buffer[used++]='\n'; }
+        p=nl?nl+1:end;
+    }
+    free(data);
+    *out=buffer;*out_size=used;return 1;
+}
+static inline int nx_lut_manage_cycle_filter(const char *path,const char *id,
+        unsigned char **out,size_t *out_size,int *present,int *changed) {
+    *out=NULL;*out_size=0;*present=0;*changed=0;
+    struct stat state;
+    if (lstat(path,&state)) return errno==ENOENT;
+    *present=1;
+    unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_read(path,&data,&size)) return 0;
+    struct nx_lut_order_row *rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    unsigned char *buffer=malloc(NX_LUT_ORDER_MAX_BYTES+1);
+    unsigned count=0;int ok=rows&&buffer&&nx_lut_order_parse(data,size,rows,&count);
+    size_t used=0;
+    for (unsigned i=0;ok&&i<count;i++) {
+        if (!strcmp(rows[i].fields[0],id)) {*changed=1;continue;}
+        if (!nx_lut_order_append_row(buffer,NX_LUT_ORDER_MAX_BYTES,&used,rows[i].fields)) ok=0;
+    }
+    free(rows);free(data);
+    if (!ok) {free(buffer);return 0;}
+    *out=buffer;*out_size=used;return 1;
+}
+/* Camera groups are line records (G|... and L|<look>|<groups>). Only the
+ * look's own L record is dropped; the look id is never a group id. */
+static inline int nx_lut_manage_groups_filter(const char *path,const char *id,
+        unsigned char **out,size_t *out_size,int *present,int *changed) {
+    *out=NULL;*out_size=0;*present=0;*changed=0;
+    struct stat state;
+    if (lstat(path,&state)) return errno==ENOENT;
+    *present=1;
+    unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_read(path,&data,&size)) return 0;
+    unsigned char *buffer=malloc(size+1);
+    if (!buffer) {free(data);return 0;}
+    size_t used=0;
+    char needle[128];
+    int needle_length=snprintf(needle,sizeof needle,"L|%s|",id);
+    char *p=(char *)data,*end=(char *)data+size;
+    while (p<end) {
+        char *nl=memchr(p,'\n',(size_t)(end-p));char *line_end=nl?nl:end;
+        size_t length=(size_t)(line_end-p);
+        if (length&&p[length-1]=='\r') length--;
+        if (needle_length>0&&length>=(size_t)needle_length&&!strncmp(p,needle,(size_t)needle_length)) *changed=1;
+        else { memcpy(buffer+used,p,length);used+=length;buffer[used++]='\n'; }
+        p=nl?nl+1:end;
+    }
+    free(data);
+    *out=buffer;*out_size=used;return 1;
+}
+static inline int nx_lut_manage_verify_absent(const char *path,const char *id) {
+    unsigned char *data=NULL;size_t size=0;
+    if (!nx_lut_order_read(path,&data,&size)) return 0;
+    struct nx_lut_order_row *rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    unsigned count=0;int ok=0;
+    if (rows&&nx_lut_order_parse(data,size,rows,&count)) {
+        ok=1;
+        for (unsigned i=0;i<count;i++) if (!strcmp(rows[i].fields[0],id)) {ok=0;break;}
+    }
+    free(rows);free(data);return ok;
+}
+static inline int nx_lut_delete_look(const char *version,const char *id,char *reason,size_t cap,
+                                     const char *backup_label) {
+    if (!nx_lut_id_valid(id)) {snprintf(reason,cap,"lut_manage_not_found");return 0;}
+    if (!strcmp(id,NX_LUT_BASE_ID)) {snprintf(reason,cap,"lut_manage_protected");return 0;}
+    char path[256];unsigned char *old=NULL;size_t size=0;
+    if (!nx_lut_manage_prepare(version,path,&old,&size,reason,cap)) return 0;
+    struct nx_lut_order_row *rows=calloc(NX_LUT_MAX_LOOKS,sizeof *rows);
+    unsigned char *out=malloc(NX_LUT_ORDER_MAX_BYTES+1);
+    int result=0,found=0,moved=0,marker=0;
+    unsigned count=0;size_t used=0;
+    unsigned char *cycle_new=NULL,*fav_new=NULL,*groups_new=NULL;
+    size_t cycle_size=0,fav_size=0,groups_size=0;
+    int cycle_present=0,cycle_changed=0,fav_present=0,fav_changed=0,groups_present=0,groups_changed=0;
+    struct nx_lut_pub pubs[4];int pub_count=0;
+    char dir[256];
+    const char *pub_path[4];const unsigned char *pub_data[4];size_t pub_size[4];
+    if (!rows||!out) {snprintf(reason,cap,"lut_manage_write_failed");goto done;}
+    if (!nx_lut_order_parse(old,size,rows,&count)) {snprintf(reason,cap,"lut_manage_catalog_invalid");goto done;}
+    for (unsigned i=0;i<count;i++) if (!strcmp(rows[i].fields[0],id)) {found=1;break;}
+    if (!found) {snprintf(reason,cap,"lut_manage_not_found");goto done;}
+    if (nx_lut_manage_selected(id)) {snprintf(reason,cap,"lut_manage_selected");goto done;}
+    if (nx_lut_manage_blend_reference(id)) {snprintf(reason,cap,"lut_manage_blend_referenced");goto done;}
+    for (unsigned i=0;i<count;i++) {
+        if (!strcmp(rows[i].fields[0],id)) continue;
+        if (!nx_lut_order_append_row(out,NX_LUT_ORDER_MAX_BYTES,&used,rows[i].fields)) {
+            snprintf(reason,cap,"lut_manage_write_failed");goto done;
+        }
+    }
+    const char *root=nx_lut_data_root();
+    char cycle_path[512],fav_path[512],groups_path[512],backup_root[768],backup[1024],source[1024];
+    if (!root||
+        snprintf(cycle_path,sizeof cycle_path,"%s/looks-cycle.txt",root)>=(int)sizeof cycle_path||
+        snprintf(fav_path,sizeof fav_path,"%s/.state/lut-favorites",root)>=(int)sizeof fav_path||
+        snprintf(groups_path,sizeof groups_path,"%s/.state/lut-groups.txt",root)>=(int)sizeof groups_path||
+        snprintf(backup_root,sizeof backup_root,"%s/.state/lut-backups",root)>=(int)sizeof backup_root||
+        snprintf(source,sizeof source,"%s/looks/%s",root,id)>=(int)sizeof source) {
+        snprintf(reason,cap,"lut_manage_write_failed");goto done;
+    }
+    /* Keep the cycle subset, favourites and the camera group record consistent
+     * with the removal; every file is published through the same transaction. */
+    if (!nx_lut_manage_cycle_filter(cycle_path,id,&cycle_new,&cycle_size,&cycle_present,&cycle_changed)) {
+        snprintf(reason,cap,"lut_manage_cycle_invalid");goto done;
+    }
+    if (!nx_lut_manage_favorites_filter(fav_path,id,&fav_new,&fav_size,&fav_present,&fav_changed)||
+        !nx_lut_manage_groups_filter(groups_path,id,&groups_new,&groups_size,&groups_present,&groups_changed)) {
+        snprintf(reason,cap,"lut_manage_write_failed");goto done;
+    }
+    if (!nx_lut_pub_dir(dir,sizeof dir,1)) {
+        snprintf(reason,cap,"lut_manage_write_failed");goto done;
+    }
+    if (!nx_lut_pub_begin(dir)) {
+        snprintf(reason,cap,"lut_manage_busy");goto done;
+    }
+    marker=1;
+    pub_path[pub_count]=path;pub_data[pub_count]=out;pub_size[pub_count]=used;pub_count++;
+    if (cycle_present&&cycle_changed) {pub_path[pub_count]=cycle_path;pub_data[pub_count]=cycle_new;pub_size[pub_count]=cycle_size;pub_count++;}
+    if (fav_present&&fav_changed) {pub_path[pub_count]=fav_path;pub_data[pub_count]=fav_new;pub_size[pub_count]=fav_size;pub_count++;}
+    if (groups_present&&groups_changed) {pub_path[pub_count]=groups_path;pub_data[pub_count]=groups_new;pub_size[pub_count]=groups_size;pub_count++;}
+    int published=1;
+    int index=0;
+    for (;index<pub_count;index++) {
+        published=nx_lut_pub_publish(&pubs[index],dir,pub_path[index],pub_data[index],pub_size[index]);
+        if (published<=0) break;
+    }
+    if (published<=0) {
+        if (published<0) nx_lut_pub_rollback(&pubs[index],dir);
+        for (int i=index-1;i>=0;i--) nx_lut_pub_rollback(&pubs[i],dir);
+        snprintf(reason,cap,published<0?"lut_manage_durability_unconfirmed":"lut_manage_write_failed");
+        goto rollback_files;
+    }
+    if (mkdir(backup_root,0755)&&errno!=EEXIST) {
+        snprintf(reason,cap,"lut_manage_backup_failed");
+        goto rollback_published;
+    }
+    {
+        unsigned long serial=nx_lut_pub_serial();
+        int fits=0;
+        for (int attempt=0;attempt<8&&!fits;attempt++) {
+            /* The backup directory name must not exist: renaming onto an
+             * existing directory entry is exactly what corrupts this exFAT. */
+            fits=snprintf(backup,sizeof backup,"%s/%s-%s-%ld-%lu",
+                backup_root,backup_label,id,(long)getpid(),serial+(unsigned long)attempt)<(int)sizeof backup&&
+                nx_lut_pub_absent(backup);
+        }
+        if (!fits) {snprintf(reason,cap,"lut_manage_backup_failed");goto rollback_published;}
+    }
+    if (rename(source,backup)) {snprintf(reason,cap,"lut_manage_backup_failed");goto rollback_published;}
+    moved=1;
+    if (!nx_lut_manage_verify_absent(path,id)) {
+        snprintf(reason,cap,"lut_manage_write_failed");goto restore_backup;
+    }
+    if (cycle_present&&cycle_changed) {
+        unsigned char *check=NULL;size_t check_size=0;
+        int ok=nx_lut_order_read(cycle_path,&check,&check_size)&&
+            check_size==cycle_size&&!memcmp(check,cycle_new,cycle_size);
+        free(check);
+        if (!ok) {snprintf(reason,cap,"lut_manage_write_failed");goto restore_backup;}
+    }
+    for (int i=0;i<pub_count;i++) nx_lut_pub_commit(&pubs[i]);
+    result=1;reason[0]=0;
+    goto rollback_files;
+restore_backup:
+    if (moved&&nx_lut_pub_absent(source)) rename(backup,source);
+rollback_published:
+    for (int i=pub_count-1;i>=0;i--) nx_lut_pub_rollback(&pubs[i],dir);
+rollback_files:
+    if (marker) nx_lut_pub_end(dir);
+done:
+    free(rows);free(out);free(old);
+    free(cycle_new);free(fav_new);free(groups_new);
+    return result;
 }
 #include "lut_tune_cache.h"
 static inline int nx_lut_uint(const char *value,unsigned int *out) {

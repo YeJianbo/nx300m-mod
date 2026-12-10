@@ -1,5 +1,8 @@
-/* Optional camera-local credentials. Missing configuration preserves legacy
- * clients; a damaged existing configuration fails closed until locally fixed. */
+/* Optional camera-local HTTP Basic credentials. This switch is deliberately
+ * independent of the Wi-Fi hotspot security mode: an open AP still enforces a
+ * configured HTTP login, and a WPA2 AP still permits the legacy no-auth mode.
+ * Missing configuration preserves legacy clients; a damaged existing
+ * configuration fails closed until locally fixed. */
 #ifndef NX_REMOTE_HTTP_AUTH_H
 #define NX_REMOTE_HTTP_AUTH_H
 #include "../nx_atomic_write.h"
@@ -83,6 +86,8 @@ static void nx_auth_publish_status(int valid) {
     }
 }
 static int nx_auth_load(void) {
+    /* Only remote-auth.* is consulted here. The hotspot SSID, password seed
+     * and open-AP marker must never gate HTTP authentication. */
     char directory[PATH_MAX],mode[8],key[NX_AUTH_KEY_BYTES+2];
     nx_http_auth_enabled=1;nx_http_auth_expected[0]=0;
     int directory_state=nx_auth_directory(directory,sizeof directory,0);
@@ -99,7 +104,7 @@ static int nx_auth_load(void) {
 static int nx_auth_configure(const char *operation) {
     char directory[PATH_MAX],key[NX_AUTH_KEY_BYTES+2];
     if(!strcmp(operation,"status")) {
-        if(!nx_auth_load()){fputs("连接鉴权配置异常\n",stderr);return 1;}
+        if(!nx_auth_load()){fputs("HTTP 连接鉴权配置异常\n",stderr);return 1;}
     }else{
         if(strcmp(operation,"on")&&strcmp(operation,"off"))return 64;
         if(nx_auth_directory(directory,sizeof directory,1)!=1)return 1;
@@ -118,10 +123,10 @@ static int nx_auth_configure(const char *operation) {
          * is unconfirmed: keep going and let the runtime confirmation via
          * remote-auth.status tell the panel, instead of claiming a plain
          * success or a failure. */
-        if(saved<0)fputs("连接鉴权：已写入，耐久未确认\n",stderr);
+        if(saved<0)fputs("HTTP 连接鉴权：已写入，耐久未确认\n",stderr);
         if(!nx_auth_load())return 1;
     }
-    printf("连接鉴权：%s\n",nx_http_auth_enabled?"开":"关（兼容旧版）");
+    printf("HTTP 连接鉴权：%s\n",nx_http_auth_enabled?"开":"关（兼容旧版）");
     if(nx_http_auth_enabled) {
         if(nx_auth_directory(directory,sizeof directory,0)!=1||!nx_auth_key(directory,key,0))return 1;
         key[NX_AUTH_KEY_BYTES]=0;

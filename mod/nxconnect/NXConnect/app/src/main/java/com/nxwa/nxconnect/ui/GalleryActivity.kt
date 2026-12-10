@@ -2,10 +2,13 @@
 package com.nxwa.nxconnect.ui
 
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.animation.ValueAnimator
 import android.os.Build
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.view.MenuItem
 import android.view.ViewGroup
@@ -17,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
@@ -29,7 +33,8 @@ import com.nxwa.nxconnect.R
 import com.nxwa.nxconnect.data.MediaGroup
 import com.nxwa.nxconnect.databinding.ActivityGalleryBinding
 import com.nxwa.nxconnect.net.NxCamera
-import com.nxwa.nxconnect.transfer.DownloadService
+import com.nxwa.nxconnect.transfer.DownloadQueueSnapshot
+import com.nxwa.nxconnect.transfer.DownloadQueueState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,6 +60,8 @@ class GalleryActivity : AppCompatActivity() {
     private var compactHeader = false
     private var expandedTitleWidth = 0f
     private var selectingPreviously = false
+    private lateinit var downloadAction: MenuItem
+    private lateinit var downloadBadgeCount: TextView
     private lateinit var searchAction: MenuItem
     private lateinit var menuAction: MenuItem
 
@@ -84,6 +91,10 @@ class GalleryActivity : AppCompatActivity() {
             if (width > 0 && b.navigationDock.layoutParams.width != width) {
                 b.navigationDock.layoutParams = b.navigationDock.layoutParams.apply { this.width = width }
             }
+            val barWidth = minOf(dp(440), (available - dp(32)).coerceAtLeast(0))
+            if (barWidth > 0 && b.downloadStatusCard.layoutParams.width != barWidth) {
+                b.downloadStatusCard.layoutParams = b.downloadStatusCard.layoutParams.apply { this.width = barWidth }
+            }
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { view, insets ->
@@ -95,7 +106,12 @@ class GalleryActivity : AppCompatActivity() {
         if (requireBrowsingCamera() == null) return
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                NxApp.connection.collect { if (it !== browsingCamera) finish() }
+                launch {
+                    NxApp.connection.collect { if (it !== browsingCamera) finish() }
+                }
+                launch {
+                    DownloadQueueState.snapshot.collect { renderDownloadStatus(it) }
+                }
             }
         }
 
@@ -118,8 +134,9 @@ class GalleryActivity : AppCompatActivity() {
 
         dragSelection = GalleryDragSelection(b.list, mediaAdapter)
 
-        b.toolbar.setNavigationIconTint(androidx.core.content.ContextCompat.getColor(this, R.color.nx_on_surface))
+        b.toolbar.setNavigationIconTint(ContextCompat.getColor(this, R.color.nx_on_surface))
         b.toolbar.setNavigationOnClickListener { back() }
+        downloadAction = createDownloadActionItem()
         searchAction = b.toolbar.menu.add("搜索").apply {
             setIcon(R.drawable.ic_search)
             setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
@@ -130,6 +147,10 @@ class GalleryActivity : AppCompatActivity() {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
             setOnMenuItemClickListener { menu(); true }
         }
+
+        GalleryChrome.press(b.downloadStatusCard)
+        b.downloadStatusCard.setOnClickListener { DownloadManagerSheet.show(this) }
+        b.btnDismissDownloadStatus.setOnClickListener { DownloadQueueState.clearFinished() }
 
         b.swipe.setOnRefreshListener { load() }
         b.tabPhotos.setOnClickListener { chooseTab(0) }
@@ -153,7 +174,6 @@ class GalleryActivity : AppCompatActivity() {
                 group.files.filter(PhotoEdits::supports).takeIf { it.isNotEmpty() }?.let { MediaGroup(it) }
             }
             val camera = requireBrowsingCamera() ?: return@setOnClickListener
-            val ip = camera.ip
             if (selected.isEmpty()) {
                 Toast.makeText(this, "所选项目中没有可编辑的 JPEG 或 SRW 照片", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -170,7 +190,7 @@ class GalleryActivity : AppCompatActivity() {
                         return@choose
                     }
                     // Read each file's merged edits; a shared override would discard earlier adjustments.
-                    DownloadService.start(this, ip, files, null)
+                    MediaDownloads.startDownload(this, camera, files, null, selected)
                     mediaAdapter.clearSelection()
                     renderSelection()
                     Toast.makeText(this, "已加入下载队列，镜头信息将写入副本", Toast.LENGTH_SHORT).show()
@@ -180,9 +200,10 @@ class GalleryActivity : AppCompatActivity() {
 
         b.btnDownload.setOnClickListener {
             val camera = requireBrowsingCamera() ?: return@setOnClickListener
-            MediaDownloads.choose(this, mediaAdapter.selectedEntries()) { files, metadata ->
+            val selectedGroups = mediaAdapter.selectedEntries()
+            MediaDownloads.choose(this, selectedGroups) { files, metadata ->
                 if (requireBrowsingCamera() !== camera) return@choose
-                DownloadService.start(this, camera.ip, files, metadata)
+                MediaDownloads.startDownload(this, camera, files, metadata, selectedGroups)
                 mediaAdapter.clearSelection()
                 renderSelection()
                 Toast.makeText(this, "已加入下载队列", Toast.LENGTH_SHORT).show()
@@ -245,6 +266,158 @@ class GalleryActivity : AppCompatActivity() {
         pendingRestore = null
         b.list.layoutManager?.onRestoreInstanceState(saved.getParcelable("galleryScroll"))
         mediaAdapter.restoreSelection(saved.getStringArrayList("gallerySelection").orEmpty(), saved.getBoolean("gallerySelecting"))
+    }
+
+    private fun listBottomPadding(): Int =
+        if (::b.isInitialized && b.downloadStatusCard.visibility == View.VISIBLE) dp(164) else dp(88)
+
+    private fun createDownloadActionItem(): MenuItem {
+        val container = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(dp(48), dp(48))
+            setBackgroundResource(R.drawable.bg_oneui_action_touch)
+            contentDescription = "下载队列"
+            isClickable = true
+            isFocusable = true
+            GalleryChrome.press(this)
+            setOnClickListener { DownloadManagerSheet.show(this@GalleryActivity) }
+        }
+        val icon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_download)
+            imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@GalleryActivity, R.color.nx_on_surface))
+        }
+        container.addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+
+        downloadBadgeCount = TextView(this).apply {
+            minWidth = dp(16)
+            height = dp(16)
+            setPadding(dp(4), 0, dp(4), 0)
+            gravity = Gravity.CENTER
+            textSize = 9.5f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@GalleryActivity, R.color.nx_on_primary))
+            visibility = View.GONE
+        }
+        container.addView(downloadBadgeCount, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(16),
+            Gravity.TOP or Gravity.END,
+        ).apply {
+            topMargin = dp(6)
+            marginEnd = dp(4)
+        })
+
+        return b.toolbar.menu.add("下载队列").apply {
+            actionView = container
+            setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            setOnMenuItemClickListener { DownloadManagerSheet.show(this@GalleryActivity); true }
+        }
+    }
+
+    private fun renderDownloadStatus(snap: DownloadQueueSnapshot) {
+        if (!::downloadBadgeCount.isInitialized) return
+        when {
+            snap.hasActive -> {
+                downloadBadgeCount.visibility = View.VISIBLE
+                downloadBadgeCount.text = snap.activeCount.toString()
+                downloadBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_primary))
+                downloadBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@GalleryActivity, R.color.nx_primary))
+                }
+            }
+            snap.failedCount > 0 -> {
+                downloadBadgeCount.visibility = View.VISIBLE
+                downloadBadgeCount.text = snap.failedCount.toString()
+                downloadBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_error))
+                downloadBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@GalleryActivity, R.color.nx_error))
+                }
+            }
+            snap.completedCount > 0 -> {
+                downloadBadgeCount.visibility = View.VISIBLE
+                downloadBadgeCount.text = "✓"
+                downloadBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_primary))
+                downloadBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@GalleryActivity, R.color.nx_ok))
+                }
+            }
+            else -> downloadBadgeCount.visibility = View.GONE
+        }
+
+        val wasVisible = b.downloadStatusCard.visibility == View.VISIBLE
+        if (snap.tasks.isEmpty()) {
+            b.downloadStatusCard.visibility = View.GONE
+        } else {
+            b.downloadStatusCard.visibility = View.VISIBLE
+            when {
+                snap.hasActive -> {
+                    b.btnDismissDownloadStatus.visibility = View.GONE
+                    b.downloadStatusProgress.visibility = View.VISIBLE
+                    b.downloadStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_primary))
+                    b.downloadStatusPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_primary))
+                    val current = snap.currentTask
+                    if (current != null) {
+                        b.downloadStatusTitle.text = if (snap.batchTotalCount > 1) {
+                            "正在下载 ${(snap.batchFinishedCount + 1).coerceAtMost(snap.batchTotalCount)}/${snap.batchTotalCount} · ${current.displayName}"
+                        } else {
+                            "正在下载 · ${current.displayName}"
+                        }
+                        val bytesPart = if (current.totalBytes > 0L) {
+                            "${DownloadQueueState.formatBytes(current.bytesRead)} / ${DownloadQueueState.formatBytes(current.totalBytes)}"
+                        } else {
+                            "已收 ${DownloadQueueState.formatBytes(current.bytesRead)}"
+                        }
+                        val speedPart = if (snap.currentSpeedBytesPerSec > 0L) {
+                            " · ${DownloadQueueState.formatSpeed(snap.currentSpeedBytesPerSec)}"
+                        } else ""
+                        b.downloadStatusSubtitle.text = "$bytesPart$speedPart · 点击展开队列"
+                        b.downloadStatusPercent.text = if (current.totalBytes > 0L) {
+                            DownloadQueueState.formatPercent(current.progressPercent)
+                        } else {
+                            "传输中"
+                        }
+                    } else {
+                        b.downloadStatusTitle.text = "准备下载 ${snap.pendingCount} 项"
+                        b.downloadStatusSubtitle.text = "点击展开下载队列"
+                        b.downloadStatusPercent.text = "等待中"
+                    }
+                    if (snap.overallIndeterminate || snap.currentTask == null) {
+                        if (!b.downloadStatusProgress.isIndeterminate) b.downloadStatusProgress.isIndeterminate = true
+                    } else {
+                        if (b.downloadStatusProgress.isIndeterminate) b.downloadStatusProgress.isIndeterminate = false
+                        b.downloadStatusProgress.progress = snap.overallPermille.coerceIn(0, 1000)
+                    }
+                }
+                snap.failedCount > 0 -> {
+                    b.btnDismissDownloadStatus.visibility = View.GONE
+                    b.downloadStatusProgress.visibility = View.GONE
+                    b.downloadStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_error))
+                    b.downloadStatusTitle.text = "有 ${snap.failedCount} 项下载失败"
+                    b.downloadStatusSubtitle.text = snap.firstError ?: "点击展开队列重试或查看原因"
+                    b.downloadStatusPercent.text = "重试"
+                    b.downloadStatusPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_error))
+                }
+                else -> {
+                    b.btnDismissDownloadStatus.visibility = View.VISIBLE
+                    b.downloadStatusProgress.visibility = View.GONE
+                    b.downloadStatusIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_ok))
+                    b.downloadStatusTitle.text = if (snap.completedCount > 0) {
+                        "已完成 ${snap.completedCount} 项下载"
+                    } else {
+                        "已取消 ${snap.cancelledCount} 项下载"
+                    }
+                    b.downloadStatusSubtitle.text = "点击查看下载记录与详情"
+                    b.downloadStatusPercent.text = "队列"
+                    b.downloadStatusPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_primary))
+                }
+            }
+        }
+        val nowVisible = b.downloadStatusCard.visibility == View.VISIBLE
+        if (wasVisible != nowVisible) {
+            b.list.setPadding(b.list.paddingLeft, b.list.paddingTop, b.list.paddingRight, listBottomPadding())
+        }
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -323,7 +496,7 @@ class GalleryActivity : AppCompatActivity() {
         (b.list.layoutManager as GridLayoutManager).spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(position: Int) = if (!albums && mediaAdapter.isHeader(position)) columns else 1
         }
-        b.list.setPadding(if (albums) dp(8) else 0, headerContentPadding(), if (albums) dp(8) else 0, dp(88))
+        b.list.setPadding(if (albums) dp(8) else 0, headerContentPadding(), if (albums) dp(8) else 0, listBottomPadding())
         val targetAdapter: RecyclerView.Adapter<*> = if (albums) folderAdapter else mediaAdapter
         val onCommitted: () -> Unit = committed@{
             if (b.list.adapter !== targetAdapter) return@committed
@@ -399,6 +572,7 @@ class GalleryActivity : AppCompatActivity() {
         val topPadding = headerContentPadding()
         if (b.list.paddingTop != topPadding) b.list.setPadding(b.list.paddingLeft, topPadding, b.list.paddingRight, b.list.paddingBottom)
         b.swipe.isEnabled = !selecting
+        downloadAction.isVisible = !selecting
         searchAction.isVisible = !selecting
         menuAction.isVisible = !selecting
         b.btnDownload.isEnabled = count > 0
@@ -438,7 +612,7 @@ class GalleryActivity : AppCompatActivity() {
             val expandedCenterX = b.headingContainer.left + b.galleryHeading.left + b.galleryHeading.width / 2f
             val titleWidth = expandedTitleWidth.coerceAtMost(b.galleryHeading.width.toFloat()) * (20f / 30f)
             val compactLeft = dp(if (selecting || folder != null || query.isNotEmpty()) 72 else 24)
-            val available = (b.galleryAppBar.width - compactLeft - dp(116)).coerceAtLeast(0)
+            val available = (b.galleryAppBar.width - compactLeft - dp(164)).coerceAtLeast(0)
             val compactCenterX = compactLeft + minOf(titleWidth, available.toFloat()) / 2f
             b.headingContainer.translationY = -appBarOffset + (dp(28) - expandedCenterY) * progress
             b.galleryHeading.translationX = (compactCenterX - expandedCenterX) * progress
@@ -453,7 +627,7 @@ class GalleryActivity : AppCompatActivity() {
     private fun configureToolbar(selecting: Boolean) {
         val nested = folder != null || query.isNotEmpty()
         val fullToolbar = selecting || compactHeader
-        val targetWidth = if (fullToolbar) ViewGroup.LayoutParams.MATCH_PARENT else dp(if (nested) 152 else 104)
+        val targetWidth = if (fullToolbar) ViewGroup.LayoutParams.MATCH_PARENT else dp(if (nested) 200 else 152)
         val targetHeight = dp(if (fullToolbar) 56 else 48)
         val params = b.toolbar.layoutParams as FrameLayout.LayoutParams
         val margin = if (fullToolbar) 0 else dp(12)
@@ -527,6 +701,7 @@ class GalleryActivity : AppCompatActivity() {
             items.add("选择照片" to { mediaAdapter.beginSelection(); renderSelection() })
         }
         items.addAll(listOf(
+            "下载队列" to { DownloadManagerSheet.show(this) },
             "相机设置" to {
                 requireBrowsingCamera()?.let { camera ->
                     ExposureSettingsDialog(this, camera) {
@@ -546,7 +721,10 @@ class GalleryActivity : AppCompatActivity() {
         val camera = requireBrowsingCamera() ?: return
         if (!group.isImage) {
             MediaDownloads.choose(this, listOf(group)) { files, metadata ->
-                if (requireBrowsingCamera() === camera) DownloadService.start(this, camera.ip, files, metadata)
+                if (requireBrowsingCamera() === camera) {
+                    MediaDownloads.startDownload(this, camera, files, metadata, listOf(group))
+                    Toast.makeText(this, "已加入下载队列", Toast.LENGTH_SHORT).show()
+                }
             }
             return
         }

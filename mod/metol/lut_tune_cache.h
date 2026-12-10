@@ -176,22 +176,31 @@ static inline int nx_tune_cache(const char *id,const struct nx_lut_tune *t,unsig
     char directory[512],temp[512],file[600];
     snprintf(directory,sizeof directory,"%s/looks/nx-tune-%016llx",nx_lut_data_root(),(unsigned long long)hash);
     struct stat st;
-    if(!lstat(directory,&st)) {
+    int existed=!lstat(directory,&st);int exist_errno=errno;int hit=0;
+    if(existed) {
         if(!S_ISDIR(st.st_mode))return 5;
         char base[64];struct nx_lut_tune saved;unsigned level;
         snprintf(file,sizeof file,"%s/tune.txt",directory);
-        if(!nx_tune_read(file,base,&saved,&level)||strcmp(base,id)||memcmp(&saved,t,sizeof saved))return 5;
+        hit=nx_tune_read(file,base,&saved,&level)&&!strcmp(base,id)&&!memcmp(&saved,t,sizeof saved);
         for(int k=0;k<=composed;k++) {
             snprintf(file,sizeof file,"%s/%s",directory,names[k]);
-            uint16_t check[2190];int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0)return 5;
-            int ok=read(fd,check,4380)==4380 && read(fd,&st,1)==0 && !memcmp(check,tables[k],4380);close(fd);if(!ok)return 5;
+            uint16_t check[2190];int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0){hit=0;break;}
+            int ok=read(fd,check,4380)==4380 && read(fd,&st,1)==0 && !memcmp(check,tables[k],4380);close(fd);if(!ok)hit=0;
         }
-        if(!composed) {
+        if(hit&&!composed) {
             snprintf(file,sizeof file,"%s/table-stock3d.d4lut",directory);
-            if(!lstat(file,&st)||errno!=ENOENT)return 5;
+            if(!lstat(file,&st)||errno!=ENOENT)hit=0;
         }
-    } else {
-        if(errno!=ENOENT)return 4;
+        if(!hit) {
+            /* Stale cache (e.g. composed before a tune-math change) is dropped
+             * and recomposed below instead of failing this look forever. */
+            for(int k=0;k<2;k++){snprintf(file,sizeof file,"%s/%s",directory,names[k]);unlink(file);}
+            snprintf(file,sizeof file,"%s/tune.txt",directory);unlink(file);
+            if(rmdir(directory))return 5;
+        }
+    }
+    if(!hit) {
+        if(!existed&&exist_errno!=ENOENT)return 4;
         snprintf(temp,sizeof temp,"%s/looks/.nx-tune-%ld",nx_lut_data_root(),(long)getpid());
         if(mkdir(temp,0700))return 4;
         int ok=1;

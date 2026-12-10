@@ -63,6 +63,26 @@ object CardLutFormat {
         return rows.joinToString("\n", postfix = "\n", transform = Row::line)
     }
 
+    /** Reorders a complete catalogue. The caller's list must be an exact
+     * permutation of the current rows: a concurrent add or removal on the
+     * card is a conflict, not something to silently overwrite. */
+    fun reorderRows(rows: List<Row>, orderedIds: List<String>): List<Row> {
+        require(orderedIds.distinct().size == orderedIds.size) { "排序列表有重复 LUT ID" }
+        val byId = rows.associateBy(Row::id)
+        require(orderedIds.size == rows.size && orderedIds.all { it in byId }) {
+            "LUT 目录已变化，请刷新后重试"
+        }
+        return orderedIds.map { byId.getValue(it) }
+    }
+
+    /** Cycle lists are a subset of the catalogue. Keep exactly the same
+     * membership, only adopt the new relative order; ids the catalogue no
+     * longer knows stay at the end in their previous order. */
+    fun reorderCycle(cycle: List<Row>, order: List<String>): List<Row> {
+        val rank = order.withIndex().associate { (index, id) -> id to index }
+        return cycle.sortedWith(compareBy({ rank[it.id] ?: Int.MAX_VALUE }))
+    }
+
     fun parseGroups(raw: String?, rows: List<Row>): GroupState {
         if (raw.isNullOrBlank()) return GroupState()
         val root = JSONObject(raw)

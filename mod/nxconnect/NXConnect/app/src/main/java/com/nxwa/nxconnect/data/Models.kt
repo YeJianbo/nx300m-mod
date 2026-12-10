@@ -99,8 +99,14 @@ data class CameraInfo(
     val model: String? = null,
     val firmware: String? = null,
     val mac: String? = null,
+    val instanceId: String? = null,
     val raw: String = "",
-)
+) {
+    /** Stable camera identity for queued transfers; MAC survives reconnects, daemon ID is the fallback. */
+    val downloadIdentity: String?
+        get() = mac?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()?.let { "mac:$it" }
+            ?: instanceId?.trim()?.takeIf { it.isNotEmpty() }?.let { "instance:$it" }
+}
 
 /**
  * 相机状态（`/api/v1/camera/status`）。

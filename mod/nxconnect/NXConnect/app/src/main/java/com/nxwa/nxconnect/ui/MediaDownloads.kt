@@ -16,10 +16,52 @@ import com.nxwa.nxconnect.data.DownloadFormat
 import com.nxwa.nxconnect.data.MediaEntry
 import com.nxwa.nxconnect.data.MediaGroup
 import com.nxwa.nxconnect.databinding.DialogDownloadFormatBinding
+import com.nxwa.nxconnect.net.NxCamera
+import com.nxwa.nxconnect.transfer.DownloadService
 
 object MediaDownloads {
     private fun sizeText(files: List<MediaEntry>): String =
         if (files.all { it.size >= 0 }) MediaEntry.formatSize(files.sumOf { it.size }).orEmpty() else "大小未知"
+
+    fun buildGroupLabels(files: List<MediaEntry>, groups: List<MediaGroup>): Map<String, String?> {
+        if (files.isEmpty()) return emptyMap()
+        val pathSet = files.map { it.relPath }.toSet()
+        val labels = mutableMapOf<String, String?>()
+        for (group in groups) {
+            val pairedSelected = group.paired &&
+                group.jpeg?.relPath in pathSet &&
+                group.raw?.relPath in pathSet
+            for (file in group.files) {
+                if (file.relPath in pathSet) {
+                    labels[file.relPath] = if (pairedSelected) "RAW+JPG" else file.kindLabel
+                }
+            }
+        }
+        for (file in files) {
+            if (file.relPath !in labels) {
+                labels[file.relPath] = file.kindLabel
+            }
+        }
+        return labels
+    }
+
+    fun startDownload(
+        activity: AppCompatActivity,
+        camera: NxCamera,
+        files: List<MediaEntry>,
+        lensMetadata: String? = null,
+        groups: List<MediaGroup> = emptyList(),
+    ) {
+        if (files.isEmpty()) return
+        DownloadService.start(
+            ctx = activity,
+            ip = camera.ip,
+            cameraIdentity = camera.downloadIdentity,
+            entries = files,
+            lensMetadata = lensMetadata,
+            groupLabelsByPath = buildGroupLabels(files, groups),
+        )
+    }
 
     fun choose(
         activity: AppCompatActivity,

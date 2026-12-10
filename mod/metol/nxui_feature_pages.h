@@ -1,6 +1,9 @@
 /* Single-window feature navigation. Readiness is sampled on entry, not polled. */
 #include "mode_dial_x11.h"
 #include "settings_animation_status.h"
+/* Custom key values, reader, defaults and token names are the dispatch
+ * daemon's own; the settings page must not re-implement them. */
+#include "remote/shortcut_actions.h"
 struct nx_ui_lens {char id[64],label[128];int min,max;};
 static struct nx_ui_lens feature_lenses[64];
 static int feature_lens_count,feature_lens_selected=-1,feature_focal;
@@ -15,22 +18,27 @@ static int feature_auto_iso_max;
 #define NX_FEATURE_POPUP_MAX 8
 static int feature_popup_open,feature_popup_page,feature_popup_row,feature_popup_count;
 static int feature_popup_selected,feature_popup_current;
+/* Set while a confirmed option is being applied. It prevents an option whose
+ * name is also a row opener (autostart/disable) from reopening the popup. */
+static int feature_popup_applying;
 static char feature_popup_labels[NX_FEATURE_POPUP_MAX][128];
 static char feature_popup_actions[NX_FEATURE_POPUP_MAX][64];
 extern int __lxstat64(int,const char *,struct stat64 *);
 extern int __fxstat64(int,int,struct stat64 *);
 /* This is the saved preference. The running cap changes at enable/sync. */
 static int feature_saved_fps=30;
-/* 0 = classic 800x480 panel, 1 = experimental floating HUD. Sampled on page
- * entry from the same strict reader the LUT panel uses. */
+/* 0 = classic 800x480 panel, 1 = floating HUD, 2 = fullscreen live carousel.
+ * Sampled on page entry from the same strict reader the LUT panel uses. */
 static int feature_saved_layout;
+/* Reference sample is a classic-fullscreen-only presentation switch. */
+static int feature_reference_sample;
 static enum nx_hud_theme feature_hud_theme;
 static const char *const feature_hud_theme_names[]={
     [NX_HUD_THEME_CLASSIC]="原版",
     [NX_HUD_THEME_CAROUSEL]="胶片轮播",
     [NX_HUD_THEME_SLIM]="精简轮播"
 };
-static int feature_hud_motion;
+static int feature_hud_motion,feature_hud_auto_hide,feature_panel_preview;
 /* 0 = standard photo LUT only (no S2 liveview modification), 1 = experimental S2 live preview. */
 static int feature_saved_preview;
 static int feature_saved_mode_lock,feature_saved_animation,feature_saved_iso_lock;
@@ -181,6 +189,69 @@ static int feature_saved_value(const char *name,int fallback) {
     int fields=fscanf(in,"%d %c",&value,&extra);fclose(in);
     return fields==1?value:fallback;
 }
+/* The menu candidate is opt-in on the SD source. The default package has no
+ * marker, so its settings page keeps the existing DISABLED rescue row. */
+static int feature_nxmod_candidate(void) {
+    const char *env=getenv("NXMOD_MENU_CANDIDATE");
+    if(env&&!strcmp(env,"1"))return 1;
+    char path[NXUI_PATH];struct stat64 st;
+    if(snprintf(path,sizeof path,"%s/MENU_CANDIDATE",nx_ui_data_root())>=(int)sizeof path)return 0;
+    return !__lxstat64(3,path,&st)&&S_ISREG(st.st_mode);
+}
+/* ---- NX_SHORTCUT_PREFS_BEGIN (the host test extracts this block) ----
+ * Custom key tap/hold/double bindings for the three single-token files the
+ * dispatch daemon re-reads on every gesture:
+ *   NX_SHORTCUT_SHORT_STATE   default NX_SHORTCUT_LUT   40-1199 ms tap, preview
+ *   NX_SHORTCUT_LONG_STATE    default NX_SHORTCUT_MENU  1200-10000 ms hold
+ *   NX_SHORTCUT_DOUBLE_STATE  default NX_SHORTCUT_NONE  second tap, off by default
+ * Everything about the values comes from remote/shortcut_actions.h, the header
+ * the daemon itself compiles: the accepted tokens, the strict reader, the
+ * per-file defaults and the canonical name written back. This page only adds
+ * the display order and the Chinese labels, so a row cannot disagree with the
+ * daemon about what a file means (a value with an embedded NUL, an unknown
+ * token or a non-regular file all read as the daemon's fallback here too).
+ * `settings` is the daemon's alias of `menu`, so it maps onto the single
+ * 系统设置 row; `mode` has no row because the card-only entry has no firmware
+ * bridge to perform it, and as a double tap it would only add the 500 ms
+ * single-tap delay. */
+static const int feature_shortcut_order[]={
+    NX_SHORTCUT_MENU,NX_SHORTCUT_LUT,NX_SHORTCUT_CONNECTION,NX_SHORTCUT_CYCLE,
+    NX_SHORTCUT_LUT_OFF,NX_SHORTCUT_PREVIEW,NX_SHORTCUT_NONE};
+static const char *const feature_shortcut_labels[]={
+    "系统设置","LUT","手机连接","下一款收藏","关闭 LUT","开关实时预览","原厂功能"};
+#define NX_FEATURE_SHORTCUT_COUNT ((int)(sizeof feature_shortcut_order/sizeof feature_shortcut_order[0]))
+static int feature_shortcut_short,feature_shortcut_long,feature_shortcut_double;
+/* Row of a stored value; -1 for a value this page does not offer (mode). */
+static int feature_shortcut_row(int action) {
+    if(action==NX_SHORTCUT_SETTINGS)action=NX_SHORTCUT_MENU;
+    for(int i=0;i<NX_FEATURE_SHORTCUT_COUNT;i++)
+        if(feature_shortcut_order[i]==action)return i;
+    return -1;
+}
+/* Row value: the label of the action the daemon will actually run. */
+static const char *feature_shortcut_label(int action) {
+    int row=feature_shortcut_row(action);
+    if(row>=0)return feature_shortcut_labels[row];
+    if(action==NX_SHORTCUT_MODE)return "模式切换 · 未加载";
+    return shortcut_action_name(action);
+}
+static void feature_shortcut_snapshot(void) {
+    const char *data=nx_ui_data_root();
+    feature_shortcut_short=shortcut_action_read(data,NX_SHORTCUT_SHORT_STATE,NX_SHORTCUT_LUT);
+    feature_shortcut_long=shortcut_action_read(data,NX_SHORTCUT_LONG_STATE,NX_SHORTCUT_MENU);
+    feature_shortcut_double=shortcut_action_read(data,NX_SHORTCUT_DOUBLE_STATE,NX_SHORTCUT_NONE);
+}
+/* Writes the token the daemon publishes for that row, one token plus newline,
+ * through the same atomic SD preference writer the other rows use
+ * (nx_ui_data_root() resolves ${NX300M_MOD_SOURCE_ROOT:-$NX300M_MOD_ROOT}/.state,
+ * never the fn-panel subdirectory and never the RAM stage). */
+static int feature_shortcut_save(const char *name,int row) {
+    char text[16];
+    if(row<0||row>=NX_FEATURE_SHORTCUT_COUNT)return 0;
+    snprintf(text,sizeof text,"%s\n",shortcut_action_name(feature_shortcut_order[row]));
+    return nx_ui_pref_write(name,text);
+}
+/* ---- NX_SHORTCUT_PREFS_END ---- */
 static int feature_ready(const char *prefix,const char *module) {
     char path[NXUI_PATH],exe[256],line[512],extra;int pid=0;
     snprintf(path,sizeof path,"/var/run/%s-ready",prefix);FILE *in=fopen(path,"r");if(!in)return 0;
@@ -201,6 +272,7 @@ static void feature_snapshot(void) {
     if(feature_saved_animation<0||feature_saved_animation>2)feature_saved_animation=0;
     feature_saved_iso_lock=feature_saved_value("fw-auto-iso-lock",0);
     if(feature_saved_iso_lock!=0&&feature_saved_iso_lock!=6400)feature_saved_iso_lock=0;
+    feature_shortcut_snapshot();
     feature_fw_loaded=feature_ready("nx300m-firmware-mod","/camera_firmware_mod.so");
     feature_iso_loaded=feature_ready("nx300m-exposure","/exposure_controls.so");
     feature_mode_locked=feature_animation_mode=feature_iso_lock=feature_current_mode=-1;
@@ -250,8 +322,11 @@ static void feature_snapshot(void) {
     snprintf(path,sizeof path,"%s/.state/lut-fps",nx_ui_data_root());
     feature_read_lut_fps(path);
     feature_saved_layout=nx_ui_pref_read_layout();
+    feature_reference_sample=nx_ui_pref_read_switch("lut-reference-sample",1);
     feature_hud_theme=nx_ui_pref_read_hud_theme();
-    feature_hud_motion=nx_ui_pref_read_hud_motion();
+    feature_hud_motion=nx_ui_pref_read_switch("lut-hud-motion",1);
+    feature_hud_auto_hide=nx_ui_pref_read_switch("lut-hud-auto-hide",1);
+    feature_panel_preview=nx_ui_pref_read_switch("lut-panel-preview",0);
     feature_saved_preview=feature_saved_value("lut-preview",0)==1;
     snprintf(path,sizeof path,"%s/lenses.txt",nx_ui_data_root());in=fopen(path,"r");
     if(in){while(feature_lens_count<64&&fgets(line,sizeof line,in)){
@@ -280,7 +355,7 @@ static int feature_action(const char *action);
 /* ---------- right-side single-select popup ---------- */
 static void feature_popup_close(void) {
     feature_popup_open=0;feature_popup_count=0;feature_popup_page=0;feature_popup_row=-1;
-    feature_popup_selected=feature_popup_current=0;dirty=1;
+    feature_popup_selected=feature_popup_current=0;feature_popup_applying=0;dirty=1;
 }
 static int feature_popup_begin(int page,int row,int current) {
     feature_popup_open=1;feature_popup_page=page;feature_popup_row=row;
@@ -306,15 +381,34 @@ static int feature_popup_open_for(const char *action,int row) {
         return 1;
     }
     if(!strcmp(action,"lut-hud-layout")){
-        feature_popup_begin(mfw_preview,row,feature_saved_layout?1:0);
+        feature_popup_begin(mfw_preview,row,feature_saved_layout);
         feature_popup_add("全屏","lut-hud-layout-0");
         feature_popup_add("悬浮","lut-hud-layout-1");
+        feature_popup_add("全屏轮播","lut-hud-layout-2");
+        return 1;
+    }
+    if(!strcmp(action,"lut-reference-sample")){
+        feature_popup_begin(mfw_preview,row,feature_reference_sample);
+        feature_popup_add("关","lut-reference-sample-0");
+        feature_popup_add("开","lut-reference-sample-1");
         return 1;
     }
     if(!strcmp(action,"lut-hud-motion")){
         feature_popup_begin(mfw_preview,row,feature_hud_motion);
         feature_popup_add("关","lut-hud-motion-0");
         feature_popup_add("开","lut-hud-motion-1");
+        return 1;
+    }
+    if(!strcmp(action,"lut-hud-auto-hide")){
+        feature_popup_begin(mfw_preview,row,feature_hud_auto_hide);
+        feature_popup_add("关","lut-hud-auto-hide-0");
+        feature_popup_add("开","lut-hud-auto-hide-1");
+        return 1;
+    }
+    if(!strcmp(action,"lut-panel-preview")){
+        feature_popup_begin(mfw_preview,row,feature_panel_preview);
+        feature_popup_add("关","lut-panel-preview-0");
+        feature_popup_add("开","lut-panel-preview-1");
         return 1;
     }
     if(!strcmp(action,"lut-hud-theme")){
@@ -395,6 +489,12 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_add("开","enable-autostart");
         return 1;
     }
+    if(!strcmp(action,"nxmod-autostart-on")||!strcmp(action,"nxmod-autostart-off")){
+        feature_popup_begin(mfw_preview,row,!strcmp(action,"nxmod-autostart-on")?1:0);
+        feature_popup_add("关","nxmod-autostart-off");
+        feature_popup_add("开","nxmod-autostart-on");
+        return 1;
+    }
     if(!strcmp(action,"hotspot-autostart")){
         feature_popup_begin(mfw_preview,row,feature_saved_value("hotspot-autostart",0)?1:0);
         feature_popup_add("关","hotspot-autostart-0");
@@ -412,6 +512,24 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_begin(mfw_preview,row,!strcmp(action,"remote-auth-on")?0:1);
         feature_popup_add("关","remote-auth-off");
         feature_popup_add("开","remote-auth-on");
+        return 1;
+    }
+    if(!strcmp(action,"panel-key-short")||!strcmp(action,"panel-key-long")||
+       !strcmp(action,"panel-key-double")){
+        int current=!strcmp(action,"panel-key-short")?feature_shortcut_short:
+                    !strcmp(action,"panel-key-long")?feature_shortcut_long:feature_shortcut_double;
+        int row=feature_shortcut_row(current);
+        /* One shared option list for all three gestures. A stored value this
+         * page does not offer (mode) marks no row: the popup starts on the
+         * first row it can actually write, while the row value keeps
+         * reporting the pending state. */
+        feature_popup_begin(mfw_preview,row,row>=0?row:0);
+        if(row<0)feature_popup_current=-1;
+        for(int i=0;i<NX_FEATURE_SHORTCUT_COUNT;i++){
+            char command[48];
+            snprintf(command,sizeof command,"%s-%d",action,i);
+            feature_popup_add(feature_shortcut_labels[i],command);
+        }
         return 1;
     }
     if(!strcmp(action,"wifi-key-bind")){
@@ -432,7 +550,9 @@ static void feature_popup_confirm(void) {
     snprintf(action,sizeof action,"%s",feature_popup_actions[feature_popup_selected]);
     int page=feature_popup_page,row=feature_popup_row;
     feature_popup_close();
+    feature_popup_applying=1;
     feature_action(action);
+    feature_popup_applying=0;
     if(mfw_preview==page&&row>=0&&row<item_count)mfw_selected=row;
     dirty=1;
 }
@@ -461,16 +581,37 @@ static void feature_page(int page_id) {
         feature_add("软件切档","fw-mode",
             feature_fw_loaded&&feature_current_mode>=0?feature_mode_name(feature_current_mode):"未加载",
             feature_fw_loaded&&feature_current_mode>=0);
-        char flag[NXUI_PATH];snprintf(flag,sizeof flag,"%s/DISABLED",nx_ui_data_root());
-        feature_add("开机自动启用 MOD",access(flag,F_OK)?"disable-autostart":"enable-autostart",access(flag,F_OK)?"开":"关",1);
+        if(feature_nxmod_candidate()){
+            int autostart=feature_saved_value("nxmod-autostart",1)!=0;
+            feature_add("开机自动启用 MOD",
+                autostart?"nxmod-autostart-on":"nxmod-autostart-off",
+                autostart?"开":"关",1);
+        }else{
+            char flag[NXUI_PATH];snprintf(flag,sizeof flag,"%s/DISABLED",nx_ui_data_root());
+            feature_add("开机自动启用 MOD",access(flag,F_OK)?"disable-autostart":"enable-autostart",access(flag,F_OK)?"开":"关",1);
+        }
         snprintf(value,sizeof value,"%d fps",feature_saved_fps);
         feature_add("LUT 取景帧率","lut-fps-menu",value,1);
         feature_add("LUT 界面布局","lut-hud-layout",
-            feature_saved_layout?"悬浮":"全屏",1);
-        if(feature_saved_layout){
+            feature_saved_layout==0?"全屏":feature_saved_layout==1?"悬浮":"全屏轮播",1);
+        if(feature_saved_layout==1){
             feature_add("悬浮界面主题","lut-hud-theme",feature_hud_theme_names[feature_hud_theme],1);
-            if(feature_hud_theme)feature_add("轮播动效","lut-hud-motion",feature_hud_motion?"开":"关",1);
+            if(feature_hud_theme){
+                feature_add("轮播动效","lut-hud-motion",feature_hud_motion?"开":"关",1);
+                feature_add("卡片自动收起","lut-hud-auto-hide",feature_hud_auto_hide?"开":"关",1);
+            }
+            feature_add("仅面板内预览","lut-panel-preview",feature_panel_preview?"开":"关",1);
+        }else if(feature_saved_layout==0){
+            feature_add("参考样图","lut-reference-sample",feature_reference_sample?"开":"关",1);
         }
+        /* Custom key tap/hold/double. The daemon re-reads the three files on
+         * every gesture, so a confirmed choice applies to the next press with
+         * no restart; the rows only name the saved value. */
+        feature_add("自定义键单击","panel-key-short",feature_shortcut_label(feature_shortcut_short),1);
+        feature_add("自定义键长按","panel-key-long",feature_shortcut_label(feature_shortcut_long),1);
+        feature_add("自定义键双击","panel-key-double",
+            feature_shortcut_double==NX_SHORTCUT_NONE?"关":
+            feature_shortcut_label(feature_shortcut_double),1);
         feature_add("系统调试与状态","debug","",1);
     }else if(page_id==6){
         feature_add("不记录手动镜头","lens-clear",feature_lens_selected<0?"当前":"",1);
@@ -574,18 +715,33 @@ static int feature_action(const char *action) {
     if(!strcmp(action,"exposure")){feature_page(4);return 1;}
     if(!strcmp(action,"settings")){feature_page(5);return 1;}
     /* A configurable row opens the right-side single-select popup. It never
-     * cycles the value in place and never swaps the whole page. */
+     * cycles the value in place and never swaps the whole page. The
+     * applying guard lets a confirmed option with the same spelling as its
+     * row reach the real panel action below instead of reopening the popup. */
+    if(!feature_popup_applying&&
+       (!strcmp(action,"disable-autostart")||!strcmp(action,"enable-autostart")||
+        !strcmp(action,"nxmod-autostart-on")||!strcmp(action,"nxmod-autostart-off"))){
+        if(feature_popup_open_for(action,mfw_selected))return 1;
+    }
     if(!strcmp(action,"lut-fps-menu")||!strcmp(action,"lut-hud-layout")||!strcmp(action,"lut-hud-motion")||
-       !strcmp(action,"lut-hud-theme")||
+       !strcmp(action,"lut-hud-theme")||!strcmp(action,"lut-hud-auto-hide")||!strcmp(action,"lut-panel-preview")||
+       !strcmp(action,"lut-reference-sample")||
        !strcmp(action,"fw-mode-lock")||!strcmp(action,"fw-animation")||
        !strcmp(action,"fw-mode")||!strcmp(action,"fw-auto-iso")||
        !strcmp(action,"fw-auto-iso-max")||!strncmp(action,"fw-auto-iso-max-",16)||
        !strcmp(action,"lens-select")||!strcmp(action,"lens-focal")||
-       !strcmp(action,"disable-autostart")||!strcmp(action,"enable-autostart")||
        !strcmp(action,"hotspot-autostart")||!strcmp(action,"hotspot-band")||
        !strcmp(action,"remote-auth-on")||!strcmp(action,"remote-auth-off")||
-       !strcmp(action,"wifi-key-bind")){
+       !strcmp(action,"wifi-key-bind")||
+       !strcmp(action,"panel-key-short")||!strcmp(action,"panel-key-long")||
+       !strcmp(action,"panel-key-double")){
         if(feature_popup_open_for(action,mfw_selected))return 1;
+    }
+    if(!strcmp(action,"disable-autostart")||!strcmp(action,"enable-autostart")||
+       !strcmp(action,"nxmod-autostart-on")||!strcmp(action,"nxmod-autostart-off")){
+        if(mfw_readonly){message("截图模式不执行操作");return 1;}
+        if(!start_mfw_action(action))message("操作未能启动");
+        return 1;
     }
     if(!strcmp(action,"lut-fps-30")||!strcmp(action,"lut-fps-45")||!strcmp(action,"lut-fps-60")){
         /* Save failure and a saved selection stay distinct facts: the card
@@ -605,21 +761,43 @@ static int feature_action(const char *action) {
         message("已保存");
         return 1;
     }
-    if(!strcmp(action,"lut-hud-layout")||!strcmp(action,"lut-hud-layout-0")||!strcmp(action,"lut-hud-layout-1")){
+    if(!strcmp(action,"lut-hud-layout")||!strcmp(action,"lut-hud-layout-0")||
+       !strcmp(action,"lut-hud-layout-1")||!strcmp(action,"lut-hud-layout-2")){
         /* Layout is a panel-only preference: no engine or preview control is
          * involved, and the next LUT panel open reads the saved value. */
         if(mfw_readonly){message("截图模式不保存设置");return 1;}
-        int next=!strcmp(action,"lut-hud-layout")?(feature_saved_layout?0:1):atoi(action+15);
+        int next=!strcmp(action,"lut-hud-layout")?(feature_saved_layout==0?1:0):atoi(action+15);
         char text[8];snprintf(text,sizeof text,"%d\n",next);
         if(!nx_ui_pref_write("lut-hud-layout",text)){message("保存失败");return 1;}
         feature_page(5);
         message("已保存");
         return 1;
     }
+    if(!strcmp(action,"lut-reference-sample-0")||!strcmp(action,"lut-reference-sample-1")){
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        if(!nx_ui_pref_write("lut-reference-sample",action[21]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
+        feature_page(5);message("已保存");return 1;
+    }
     if(!strcmp(action,"lut-hud-motion-0")||!strcmp(action,"lut-hud-motion-1")){
         if(mfw_readonly)return 1;
         if(!nx_ui_pref_write("lut-hud-motion",action[15]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
         feature_page(5);
+        return 1;
+    }
+    if(!strcmp(action,"lut-hud-auto-hide-0")||!strcmp(action,"lut-hud-auto-hide-1")){
+        if(mfw_readonly)return 1;
+        if(!nx_ui_pref_write("lut-hud-auto-hide",action[18]=='1'?"1\n":"0\n")){message("保存失败");return 1;}
+        feature_page(5);
+        return 1;
+    }
+    if(!strcmp(action,"lut-panel-preview-0")||!strcmp(action,"lut-panel-preview-1")){
+        if(mfw_readonly)return 1;
+        if(!strcmp(action,"lut-panel-preview-1")){
+            if(!feature_panel_preview&&!start_mfw_action("preview-panel-configure"))message("预览设置未保存");
+        }else{
+            if(!nx_ui_pref_write("lut-panel-preview","0\n")){message("保存失败");return 1;}
+            feature_page(5);
+        }
         return 1;
     }
     if(!strcmp(action,"lut-hud-theme-0")||!strcmp(action,"lut-hud-theme-1")||!strcmp(action,"lut-hud-theme-2")){
@@ -679,6 +857,23 @@ static int feature_action(const char *action) {
         feature_page(7);
         message(next?next==1?"已保存 · 机顶无线键打开连接界面":"已保存 · 机顶无线键一键开关热点":
                            "已保存 · 机顶无线键恢复原厂无线");
+        return 1;
+    }
+    if(!strncmp(action,"panel-key-short-",16)||!strncmp(action,"panel-key-long-",15)||
+       !strncmp(action,"panel-key-double-",17)){
+        /* Only reached from the popup confirmation: MENU closes the popup in
+         * feature_popup_close() and writes nothing. The suffix is the row
+         * index the popup generated, never a token from the card. */
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        const char *name,*suffix;
+        if(!strncmp(action,"panel-key-short-",16)){name=NX_SHORTCUT_SHORT_STATE;suffix=action+16;}
+        else if(!strncmp(action,"panel-key-long-",15)){name=NX_SHORTCUT_LONG_STATE;suffix=action+15;}
+        else {name=NX_SHORTCUT_DOUBLE_STATE;suffix=action+17;}
+        if(suffix[0]<'0'||suffix[0]>'9'||suffix[1])return 1;
+        int row=suffix[0]-'0';
+        if(!feature_shortcut_save(name,row)){message("保存失败");return 1;}
+        feature_page(5);
+        message("已保存");
         return 1;
     }
     if(!strcmp(action,"hotspot-band-2g")||!strcmp(action,"hotspot-band-5g")||

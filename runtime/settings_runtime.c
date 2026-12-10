@@ -46,12 +46,28 @@ struct runtime_config {uint32_t magic,abi;volatile uint32_t bootstrapped;
     uint32_t select_slot,orig_select,wrapper_addr,pt_func;
     volatile uint32_t pt_state;uint32_t pt_deadline;
     uint32_t key_entry,orig_key_handler,custom_enabled,launch_action,last_launch;
-    char launch_cmd[128];char request_path[96];char bootstrap_marker[96];char seen[128];};
+    char launch_cmd[128];char request_path[96];char bootstrap_marker[96];char seen[128];
+    uint32_t menu_abi,menu_installed;};
 #define CFG(field) (region + BLOB_NX_SETTINGS_CONFIG + offsetof(struct runtime_config,field))
+/* power_only: install the Ecore select slot (which carries the UI_Set_Power_Timer
+ * request polling and its 45 s watchdog) but leave the Custom key slot exactly
+ * as stock found it and keep custom_enabled at zero, so nx-remote-controller's
+ * own key path is never shadowed. A later full install upgrades in place. */
 struct admitted {int mem;struct image libc,ecore;struct stat64 executable;
     unsigned long long start;uint32_t region;struct runtime_config config;int fixture;
-    int installed;
+    int installed,power_only;uint32_t handler_prot;
     char fixture_exe[256];unsigned fixture_slot,fixture_pt,fixture_key_entry,fixture_key_orig;};
+static uint32_t stock_handler_prot(void) {
+    for(unsigned i=0;i<nmaps;i++){
+        if(NX_MENU_HANDLER<maps[i].lo||NX_MENU_HANDLER>=maps[i].hi)continue;
+        const char *p=maps[i].perm;uint32_t prot=0;
+        if(p[0]=='r')prot|=1;
+        if(p[1]=='w')prot|=2;
+        if(p[2]=='x')prot|=4;
+        return prot?prot:5;
+    }
+    return 5;
+}
 static int match(int mem,uint32_t at,const void *data,unsigned size) {
     unsigned char buf[4096];const unsigned char *p=data;
     while(size){unsigned n=size>sizeof buf?sizeof buf:size;if(!read_exact(mem,buf,n,at)||memcmp(buf,p,n))return 0;at+=n;p+=n;size-=n;}return 1;
@@ -122,6 +138,7 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
     if(!task_identity(pid,pid,&id))return 0;
     admission_cache_begin(pid,id.start,t->fixture);
     if(!executable(pid,&t->executable,auth,t)||!load_maps(pid))return 0;
+    t->handler_prot=stock_handler_prot();
     t->start=id.start;
     snprintf(path,sizeof path,"/proc/%u/mem",pid);t->mem=open(path,O_RDONLY|O_CLOEXEC);if(t->mem<0)return 0;
     /* B1: libc must be opened and verified for remote_syscall's svc. The
@@ -177,9 +194,161 @@ static int cacheflush(struct stopped *thread,uint32_t svc,uint32_t address,unsig
     uint32_t args[6]={address,address+size,0,0,0,0},rc;
     return remote_syscall(thread,svc,0xf0002,args,&rc)&&!kernel_error(rc);
 }
-static int mutate(unsigned pid,unsigned mode) {
-    struct admitted t;memset(&t,0,sizeof t);t.mem=t.libc.fd=t.ecore.fd=-1;
-    int rc=3,patch_attempted=0;uint32_t region=0;struct stopped *main_thread=NULL;
+static int menu_mprotect(struct stopped *thread,uint32_t svc,uint32_t address,unsigned prot) {
+    uint32_t args[6]={address&~4095u,4096,prot,0,0,0},rc;
+    return remote_syscall(thread,svc,125,args,&rc)&&!kernel_error(rc);
+}
+static int menu_poke_data(unsigned pid,uint32_t address,uint32_t value) {
+    /* The Settings tables live in the stock writable .data segment. */
+    return poke(pid,address,&value,4);
+}
+#define MENU_TABLE_COUNT (sizeof nx_menu_tables/sizeof nx_menu_tables[0])
+#define MENU_STOCK 0
+#define MENU_PATCHED 1
+#define MENU_PARTIAL 2
+#define MENU_NO_ABI 3
+
+static int menu_state(const struct admitted *t,uint32_t region) {
+    if(!region)return MENU_STOCK;
+    unsigned char handler[8];
+    if(!read_exact(t->mem,handler,sizeof handler,NX_MENU_HANDLER))return MENU_PARTIAL;
+    int handler_stock=!memcmp(handler,stock_menu_prologue,sizeof handler);
+    int handler_patch=((uint32_t *)handler)[0]==0xe51ff004u&&
+        ((uint32_t *)handler)[1]==region+BLOB_NX_MENU_HANDLER;
+    uint32_t shadow=region+BLOB_NX_MENU_SHADOW;
+    int all_stock=1,all_patch=1;
+    for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+        uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
+        if(!read_exact(t->mem,&count,4,item+0x0c)||!read_exact(t->mem,&child,4,item+0x10))
+            return MENU_PARTIAL;
+        if(count!=23||child!=NX_MENU_CHILD)all_stock=0;
+        if(count!=24||child!=shadow)all_patch=0;
+    }
+    if(handler_stock&&all_stock)return MENU_STOCK;
+    if(handler_patch&&all_patch)return MENU_PATCHED;
+    return MENU_PARTIAL;
+}
+
+static int menu_set_installed(unsigned pid,const struct admitted *t,uint32_t region,unsigned value) {
+    uint32_t at=region+BLOB_NX_SETTINGS_CONFIG+offsetof(struct runtime_config,menu_installed);
+    return poke(pid,at,&value,4)&&match(t->mem,at,&value,4);
+}
+static int menu_restore_handler(unsigned pid,const struct admitted *t,struct stopped *thread) {
+    unsigned char handler[8];
+    if(!read_exact(t->mem,handler,sizeof handler,NX_MENU_HANDLER))return 0;
+    if(!memcmp(handler,stock_menu_prologue,sizeof handler))
+        return menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,
+                             t->handler_prot?t->handler_prot:5);
+    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,3))return 0;
+    int ok=poke(pid,NX_MENU_HANDLER,stock_menu_prologue,8);
+    if(ok)ok=cacheflush(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,8);
+    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,
+                       t->handler_prot?t->handler_prot:5))ok=0;
+    unsigned char check[8];
+    if(!read_exact(t->mem,check,sizeof check,NX_MENU_HANDLER)||
+       memcmp(check,stock_menu_prologue,sizeof check))ok=0;
+    return ok;
+}
+
+/* Restore both fields of every item that is not exactly stock, including a
+ * half-written count=24/child=stock row. Verify every readback. */
+static int menu_restore_tables(unsigned pid,const struct admitted *t) {
+    int ok=1;
+    for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+        uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
+        if(!read_exact(t->mem,&count,4,item+0x0c)||!read_exact(t->mem,&child,4,item+0x10)){
+            ok=0;continue;
+        }
+        if(count==23&&child==NX_MENU_CHILD)continue;
+        if(!menu_poke_data(pid,item+0x0c,23)||!menu_poke_data(pid,item+0x10,NX_MENU_CHILD)){
+            ok=0;continue;
+        }
+        uint32_t back_count=0,back_child=0;
+        if(!read_exact(t->mem,&back_count,4,item+0x0c)||back_count!=23||
+           !read_exact(t->mem,&back_child,4,item+0x10)||back_child!=NX_MENU_CHILD)
+            ok=0;
+    }
+    return ok;
+}
+
+static int menu_restore(unsigned pid,const struct admitted *t,struct stopped *thread,uint32_t region) {
+    int state=menu_state(t,region);
+    if(state==MENU_STOCK)return 1;
+    if(state==MENU_NO_ABI)return 0;
+    int handler_ok=menu_restore_handler(pid,t,thread);
+    int tables_ok=menu_restore_tables(pid,t);
+    return handler_ok&&tables_ok;
+}
+
+/* Record the exact pre-write values. A failed second field write must restore
+ * both fields; a failed handler write must restore the complete prologue and
+ * the original text permission. Return 1=installed, 0=clean refusal,
+ * -1=recovery failed (caller must poison the transaction). */
+static int menu_install(unsigned pid,struct admitted *t,struct stopped *thread,uint32_t region) {
+    uint32_t label=region+BLOB_NX_MENU_LABEL,dummy=region+BLOB_NX_MENU_DUMMY;
+    uint32_t shadow=region+BLOB_NX_MENU_SHADOW;
+    uint32_t orig_count[MENU_TABLE_COUNT],orig_child[MENU_TABLE_COUNT];
+    unsigned char touched[MENU_TABLE_COUNT],rows[24*32];
+    memset(touched,0,sizeof touched);
+    if(!match(t->mem,NX_MENU_HANDLER,stock_menu_prologue,8))return 0;
+    for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+        uint32_t item=nx_menu_tables[i]+3*32,w0=0,w1=0,w2=0;
+        if(!read_exact(t->mem,&w0,4,item+4)||!read_exact(t->mem,&w1,4,item+0x0c)||
+           !read_exact(t->mem,&w2,4,item+0x10))return 0;
+        if(w0!=0x0023315cu||w1!=23u||w2!=NX_MENU_CHILD)return 0;
+        orig_count[i]=w1;orig_child[i]=w2;
+    }
+    memcpy(rows,stock_menu_source,23*32);
+    memset(rows+23*32,0,32);
+    memcpy(rows+23*32,&label,4);
+    memcpy(rows+23*32+8,&(uint32_t){NX_MENU_ID},4);
+    memcpy(rows+23*32+0x10,&dummy,4);
+    if(!poke(pid,shadow,rows,sizeof rows))return 0;
+    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,3))return 0;
+    int handler_touched=1;
+    uint32_t patch[2]={0xe51ff004u,region+BLOB_NX_MENU_HANDLER};
+    int ok;
+    if(t->fixture&&getenv("NX_SETTINGS_RUNTIME_FAIL_MENU_HANDLER")){
+        /* Fixture-only half-write: publish the first word, then fail. */
+        ok=poke(pid,NX_MENU_HANDLER,&patch[0],4);ok=0;
+    }else{
+        ok=poke(pid,NX_MENU_HANDLER,patch,8)&&
+           match(t->mem,NX_MENU_HANDLER,patch,8)&&
+           cacheflush(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,8);
+    }
+    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,5))ok=0;
+    if(ok){
+        for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+            uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
+            touched[i]=1;
+            if(!menu_poke_data(pid,item+0x0c,24)||
+               (t->fixture&&getenv("NX_SETTINGS_RUNTIME_FAIL_MENU_CHILD")&&i==0)||
+               !menu_poke_data(pid,item+0x10,shadow)||
+               !read_exact(t->mem,&count,4,item+0x0c)||count!=24||
+               !read_exact(t->mem,&child,4,item+0x10)||child!=shadow){
+                ok=0;break;
+            }
+        }
+    }
+    if(ok)return 1;
+    int restored=1;
+    for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+        if(!touched[i])continue;
+        uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
+        if(!menu_poke_data(pid,item+0x0c,orig_count[i])||
+           !menu_poke_data(pid,item+0x10,orig_child[i])||
+           !read_exact(t->mem,&count,4,item+0x0c)||count!=orig_count[i]||
+           !read_exact(t->mem,&child,4,item+0x10)||child!=orig_child[i])
+            restored=0;
+    }
+    if(handler_touched&&!menu_restore_handler(pid,t,thread))restored=0;
+    return restored?0:-1;
+}
+/* install: 0 = uninstall, 1 = full install (key slot + select slot),
+ *          2 = power-only (select slot only, custom_enabled stays 0). */
+static int mutate(unsigned pid,unsigned install,int power_only,int menu) {
+    struct admitted t;memset(&t,0,sizeof t);t.mem=t.libc.fd=t.ecore.fd=-1;t.power_only=power_only;
+    int rc=3,patch_attempted=0,menu_patched=0;uint32_t region=0;struct stopped *main_thread=NULL;
     const char *stage="running-file-admission";
     if(!inspect(pid,&t,1))goto done;
     stage="all-thread-attach";if(!attach_all(pid))goto done;
@@ -198,27 +367,79 @@ static int mutate(unsigned pid,unsigned mode) {
     region=t.region;
     if(t.region){
         stage="existing-install";
-        if(!mode){
+        if(!install){
+            /* A menu installed by the explicit entry must be removed even
+             * when the caller runs the ordinary uninstall command. A failed
+             * readback never becomes a claimed success. Do not probe the
+             * fixed stock addresses unless this runtime owns a menu row. */
+            int menu_ok=1;
+            if(t.config.menu_installed){
+                menu_ok=menu_restore(pid,&t,main_thread,t.region);
+                if(menu_ok)menu_ok=menu_set_installed(pid,&t,t.region,0);
+            }
             unsigned orig_sel=t.config.orig_select,orig_key=t.config.orig_key_handler;
             if(!poke(pid,t.config.select_slot,&orig_sel,4)||!match(t.mem,t.config.select_slot,&orig_sel,4)){
-                fprintf(stderr,"FATAL: select slot restore failed.\n");rc=5;goto done;}
+                fprintf(stderr,"FATAL: select slot restore failed.\n");rc=5;}
             if(!poke(pid,t.config.key_entry,&orig_key,4)||!match(t.mem,t.config.key_entry,&orig_key,4)){
-                fprintf(stderr,"FATAL: key entry restore failed.\n");rc=5;goto done;}
+                fprintf(stderr,"FATAL: key entry restore failed.\n");rc=5;}
             /* Read both slots back through the live mapping, not the local
              * copy, so the restore is proven against target memory. */
             unsigned back_sel=0,back_key=0;
             if(!read_exact(t.mem,&back_sel,4,t.config.select_slot)||back_sel!=orig_sel){
-                fprintf(stderr,"FATAL: select slot readback %08x != %08x.\n",back_sel,orig_sel);rc=5;goto done;}
+                fprintf(stderr,"FATAL: select slot readback %08x != %08x.\n",back_sel,orig_sel);rc=5;}
             if(!read_exact(t.mem,&back_key,4,t.config.key_entry)||back_key!=orig_key){
-                fprintf(stderr,"FATAL: key entry readback %08x != %08x.\n",back_key,orig_key);rc=5;goto done;}
-            printf("restored select=%08x key=%08x\n",back_sel,back_key);
+                fprintf(stderr,"FATAL: key entry readback %08x != %08x.\n",back_key,orig_key);rc=5;}
+            if(!menu_ok){fprintf(stderr,"FATAL: menu restore incomplete.\n");rc=5;}
+            if(rc!=5)printf("restored select=%08x key=%08x\n",back_sel,back_key);
+            if(rc==5)goto done;
             rc=0;goto done;
         }
-        unsigned one=1;
+        if(menu){
+            /* Explicit menu entry: do not change custom_enabled or either key
+             * slot. The runtime was already published by power-only/full. */
+            if(t.config.menu_abi!=1){
+                fprintf(stderr,"Menu runtime ABI unavailable in the installed region.\n");rc=6;goto done;
+            }
+            int state=menu_state(&t,t.region);
+            if(state==MENU_PATCHED){
+                /* A fully patched table can belong to another module. Only
+                 * this runtime's marker proves ownership; never adopt it. */
+                if(!t.config.menu_installed){rc=6;goto done;}
+                if(!menu_set_installed(pid,&t,t.region,1)){
+                    if(!menu_restore(pid,&t,main_thread,t.region))transaction_poisoned=1;
+                    rc=5;goto done;
+                }
+                menu_patched=1;rc=0;goto done;
+            }
+            if(state==MENU_PARTIAL){
+                /* Only repair a partial state owned by this runtime. A bare
+                 * fixture/other module must not be overwritten. */
+                if(!t.config.menu_installed){rc=6;goto done;}
+                if(!menu_restore(pid,&t,main_thread,t.region)||
+                   !menu_set_installed(pid,&t,t.region,0)){
+                    transaction_poisoned=1;rc=5;goto done;
+                }
+            }
+            int mr=menu_install(pid,&t,main_thread,t.region);
+            if(mr!=1){if(mr<0)transaction_poisoned=1;rc=mr<0?5:6;goto done;}
+            if(!menu_set_installed(pid,&t,t.region,1)){
+                menu_restore(pid,&t,main_thread,t.region);
+                transaction_poisoned=1;rc=5;goto done;
+            }
+            menu_patched=1;rc=0;goto done;
+        }
+        unsigned one=power_only?0:1;
         if(!poke(pid,CFG(custom_enabled),&one,4))goto done;
+        if(t.power_only&&t.installed){
+            /* A power-only install already published the select wrapper; the
+             * key slot must still equal stock, so prove it rather than assume. */
+            unsigned key=0,orig=t.config.orig_key_handler;
+            if(!read_exact(t.mem,&key,4,t.config.key_entry)||key!=orig){
+                fprintf(stderr,"FATAL: power-only install found a patched key slot.\n");rc=5;goto done;}
+        }
         rc=0;goto done;
     }
-    if(!mode){rc=0;goto done;}
+    if(!install){rc=0;goto done;}
     {uint32_t args[6]={0,sizeof settings_blob,3,0x22,0xffffffff,0};
     stage="private-mmap";
     if(!remote_syscall(main_thread,t.libc.bias+STOCK_SVC,192,args,&region)||kernel_error(region)||region%4096)goto done;}
@@ -228,7 +449,8 @@ static int mutate(unsigned pid,unsigned mode) {
     {struct runtime_config cfg=t.config;
         cfg.magic=0x4e585352;cfg.abi=1;cfg.bootstrapped=0;
         cfg.wrapper_addr=region+BLOB_NX_ECORE_SELECT_WRAPPER;
-        cfg.custom_enabled=1;cfg.launch_action=1;cfg.last_launch=0;cfg.pt_state=0;cfg.pt_deadline=0;
+        cfg.custom_enabled=power_only?0u:1u;cfg.launch_action=power_only?0u:1u;
+        cfg.last_launch=0;cfg.pt_state=0;cfg.pt_deadline=0;cfg.menu_abi=1;cfg.menu_installed=0;
         if(t.fixture)snprintf(cfg.launch_cmd,sizeof cfg.launch_cmd,"echo ok >> /perf/custom-launch");
         else snprintf(cfg.launch_cmd,sizeof cfg.launch_cmd,"/mnt/mmc/nx300m-mod/panel.sh settings");
         snprintf(cfg.request_path,sizeof cfg.request_path,"/var/run/nx300m-settings-request");
@@ -239,6 +461,31 @@ static int mutate(unsigned pid,unsigned mode) {
     {if(!cacheflush(main_thread,t.libc.bias+STOCK_SVC,region,BLOB___DATA_START))goto done;
         {uint32_t rx[6]={region,BLOB___DATA_START,5,0,0,0},r0;
         if(!remote_syscall(main_thread,t.libc.bias+STOCK_SVC,125,rx,&r0)||kernel_error(r0))goto done;}}
+    if(menu){
+        stage="menu-patch";
+        int mr=menu_install(pid,&t,main_thread,region);
+        if(mr!=1){
+            if(mr<0)transaction_poisoned=1;
+            fprintf(stderr,mr<0?"NXMOD menu recovery incomplete.\n":
+                    "NXMOD menu patch refused; stock Settings unchanged.\n");
+            rc=mr<0?5:6;goto done;
+        }
+        if(!menu_set_installed(pid,&t,region,1)){
+            menu_restore(pid,&t,main_thread,region);
+            transaction_poisoned=1;rc=5;goto done;
+        }
+        menu_patched=1;
+        fprintf(stderr,"NXMOD menu row installed in the stock Settings table.\n");
+    }
+    if(power_only){
+        /* Power-only leaves the Custom key slot untouched: nx-remote-controller
+         * keeps its own passive key path and there is no second owner. */
+        stage="select-slot-patch";
+        {unsigned wrapper=region+BLOB_NX_ECORE_SELECT_WRAPPER;
+        if(!poke(pid,t.config.select_slot,&wrapper,4))goto done;
+        if(!match(t.mem,t.config.select_slot,&wrapper,4))goto done;}
+        t.region=region;rc=0;goto done;
+    }
     stage="key-table-patch";
     {patch_attempted=1;
         unsigned addr=key_entry_addr(&t);
@@ -260,6 +507,7 @@ static int mutate(unsigned pid,unsigned mode) {
         if(!match(t.mem,t.config.select_slot,&wrapper,4))goto done;}
     t.region=region;rc=0;
 done:
+    if(rc&&menu_patched&&!menu_restore(pid,&t,main_thread,region))transaction_poisoned=1;
     if(rc&&patch_attempted){
         unsigned orig_sel=t.config.orig_select,orig_key=t.config.orig_key_handler;
         if(!poke(pid,t.config.select_slot,&orig_sel,4)||!match(t.mem,t.config.select_slot,&orig_sel,4))
@@ -271,10 +519,43 @@ done:
     if(transaction_poisoned){fprintf(stderr,"FATAL: recovery incomplete; no success claimed.\n");return 5;}
     if(!detach_all())return 5;
     if(rc)fprintf(stderr,"Runtime settings refused at %s (errno=%d), exit=%d.\n",stage,errno,rc);
-    else printf("%u %u %u region=%08x key=%08x\n",pid,mode,region?1u:0u,region,key_entry_addr(&t));
+    else printf("%u %u %u region=%08x key=%08x power_only=%d menu=%d\n",
+                pid,install,region?1u:0u,region,key_entry_addr(&t),power_only,
+                menu_patched);
     return rc;
 }
-static int supervised(unsigned pid,unsigned mode) {
+static void menu_readback(unsigned target_pid,const struct admitted *t) {
+    printf("pid=%u start=%llu region=%08x menu_abi=%u menu_installed=%u\n",
+           target_pid,t->start,t->region,t->region?t->config.menu_abi:0u,
+           t->region?t->config.menu_installed:0u);
+    if(!t->region)printf("region=0 (runtime page no longer owned)\n");
+    unsigned char handler[8];
+    if(read_exact(t->mem,handler,sizeof handler,NX_MENU_HANDLER)){
+        printf("handler=");
+        for(unsigned i=0;i<sizeof handler;i++)printf("%02x",handler[i]);
+        printf("\n");
+    }else printf("handler=read-failed\n");
+    for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
+        uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
+        if(read_exact(t->mem,&count,4,item+0x0c)&&read_exact(t->mem,&child,4,item+0x10))
+            printf("table=%08x count=%u child=%08x\n",nx_menu_tables[i],count,child);
+        else printf("table=%08x read-failed\n",nx_menu_tables[i]);
+    }
+}
+static int scan_camera(const char *want_exe,unsigned *pid_out) {
+    DIR *d=opendir("/proc");if(!d)return 0;
+    struct dirent *e;unsigned found=0,pid=0;
+    while((e=readdir(d))){unsigned candidate;if(!decimal(e->d_name,&candidate))continue;
+        char path[64],exe[512];snprintf(path,sizeof path,"/proc/%u/exe",candidate);
+        ssize_t n=readlink(path,exe,sizeof exe-1);if(n<0)continue;exe[n]=0;
+        if(strcmp(exe,want_exe)){fprintf(stderr,"  skip %u %s\n",candidate,exe);continue;}
+        fprintf(stderr,"  match %u %s\n",candidate,exe);
+        pid=candidate;found++;}
+    closedir(d);
+    if(found!=1){fprintf(stderr,"scan: found=%u\n",found);return 0;}
+    *pid_out=pid;return 1;
+}
+static int supervised(unsigned pid,unsigned install,int power_only,int menu) {
     struct statfs fs;if(statfs("/var/run",&fs)||((unsigned long)fs.f_type!=0x01021994UL&&(unsigned long)fs.f_type!=0x858458f6UL))return 69;
     int guard=open("/var/run/nx300m-settings-runtime.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     struct stat64 st;
@@ -282,7 +563,7 @@ static int supervised(unsigned pid,unsigned mode) {
     pid_t child=fork();if(child<0){close(guard);return 3;}
     if(!child){
         signal(SIGUSR1,request_abort);signal(SIGTERM,request_abort);signal(SIGINT,request_abort);signal(SIGPIPE,SIG_IGN);
-        exit(mutate(pid,mode));
+        exit(mutate(pid,install,power_only,menu));
     }
     int status;unsigned long long deadline=now_ms()+20000;
     while(now_ms()<deadline){pid_t n=waitpid(child,&status,WNOHANG);if(n==child){close(guard);return WIFEXITED(status)?WEXITSTATUS(status):5;}
@@ -292,7 +573,7 @@ static int supervised(unsigned pid,unsigned mode) {
     fprintf(stderr,"Runtime-settings worker %u still owns guard; do not kill it.\n",(unsigned)child);return 5;
 }
 int main(int argc,char **argv) {
-    unsigned pid=0,mode;
+    unsigned pid=0,mode;int power_only=0,menu_install=0,menu_status=0,menu_read=0;
     /* Fixture mode must still select exactly one process: the manifest's exe.
      * A NULL filter (the earlier revision) counted every numeric /proc entry. */
     struct admitted fixture;memset(&fixture,0,sizeof fixture);
@@ -300,16 +581,49 @@ int main(int argc,char **argv) {
     if(!fixture_manifest(&fixture)){fprintf(stderr,"No fixture manifest (/perf/settings-fixture.json).\n");return 69;}
     const char *want_exe=fixture.fixture?fixture.fixture_exe:"/usr/bin/di-camera-app-nx300";
     fprintf(stderr,"scan: fixture=%d want=%s\n",fixture.fixture,want_exe);
+    for(int i=1;i<argc;){
+        if(!strcmp(argv[i],"--power-only")){
+            power_only=1;
+        }else if(!strcmp(argv[i],"--menu-install")){
+            menu_install=1;power_only=1;
+        }else if(!strcmp(argv[i],"--menu-status")){
+            menu_status=1;
+        }else if(!strcmp(argv[i],"--menu-readback")){
+            menu_read=1;
+        }else{i++;continue;}
+        for(int j=i;j<argc-1;j++)argv[j]=argv[j+1];
+        argc--;
+    }
+    if((menu_install&&menu_status)||(menu_install&&menu_read)||
+       (menu_status&&menu_read))return 64;
+    if((menu_status||menu_read)&&power_only)return 64;
+    if(menu_status){
+        if(argc!=1)return 64;
+        if(!scan_camera(want_exe,&pid))return 69;
+        struct admitted t;int ok=inspect(pid,&t,0);
+        if(!ok){fprintf(stderr,"menu status: process inspection failed.\n");close_target(&t);return 69;}
+        int state=MENU_STOCK;
+        if(t.region&&t.config.menu_installed)state=menu_state(&t,t.region);
+        if(t.region&&t.config.menu_installed&&t.config.menu_abi!=1)state=MENU_NO_ABI;
+        printf("pid=%u start=%llu menu=%d\n",pid,t.start,state);
+        close_target(&t);
+        return state==MENU_PATCHED?0:1;
+    }
+    if(menu_read){
+        if(argc!=1)return 64;
+        if(!scan_camera(want_exe,&pid))return 69;
+        struct admitted t;int ok=inspect(pid,&t,0);
+        if(!ok){fprintf(stderr,"menu readback: process inspection failed.\n");close_target(&t);return 69;}
+        menu_readback(pid,&t);
+        close_target(&t);return 0;
+    }
+    if(menu_install){
+        if(argc!=1)return 64;
+        if(!scan_camera(want_exe,&pid))return 69;
+        return supervised(pid,1,1,1);
+    }
     if(argc==2){
-        DIR *d=opendir("/proc");if(!d)return 69;
-        struct dirent *e;unsigned found=0;
-        while((e=readdir(d))){unsigned candidate;if(!decimal(e->d_name,&candidate))continue;
-            char path[64],exe[512];snprintf(path,sizeof path,"/proc/%u/exe",candidate);
-            ssize_t n=readlink(path,exe,sizeof exe-1);if(n<0)continue;exe[n]=0;
-            if(strcmp(exe,want_exe)){fprintf(stderr,"  skip %u %s\n",candidate,exe);continue;}
-            fprintf(stderr,"  match %u %s\n",candidate,exe);
-            pid=candidate;found++;}
-        closedir(d);if(found!=1){fprintf(stderr,"scan: found=%u\n",found);return 69;}
+        if(!scan_camera(want_exe,&pid))return 69;
     }else if(argc!=3||!decimal(argv[2],&pid))return 64;
     if(!strcmp(argv[1],"status")){
         struct admitted t;int ok=inspect(pid,&t,0);
@@ -317,5 +631,5 @@ int main(int argc,char **argv) {
         close_target(&t);return ok?0:69;
     }
     if(strlen(argv[1])!=1||argv[1][0]<'0'||argv[1][0]>'1')return 64;
-    mode=(unsigned)(argv[1][0]-'0');return supervised(pid,mode);
+    mode=(unsigned)(argv[1][0]-'0');return supervised(pid,mode,power_only,0);
 }

@@ -36,10 +36,17 @@ static int panel_shortcut_allowed(void) {
         access(panel_shortcut.disabled,F_OK) && access(panel_shortcut.no_shortcut,F_OK);
 }
 static void panel_launch_script(long long triggered_at,const char *script,int lut);
+/* Wi-Fi key mode 1: same launcher, one extra argument that makes panel.sh
+ * open the phone-connection guide. Kept separate so the Fn path keeps its
+ * argument-free exec. */
+static void panel_launch_connection(long long triggered_at);
 static void custom_key_launch_panel(long long triggered_at) { panel_launch_script(triggered_at,panel_shortcut.launcher,0); }
 static void custom_key_launch_lut_panel(long long triggered_at) {
     if (access(panel_shortcut.lut_launcher,R_OK)) { fn_log("lut panel skipped: launcher missing path=%s",panel_shortcut.lut_launcher); return; }
     panel_launch_script(triggered_at,panel_shortcut.lut_launcher,1);
+}
+static void panel_launch_connection(long long triggered_at) {
+    panel_launch_script(triggered_at,panel_shortcut.launcher,2);
 }
 static void panel_launch_script(long long triggered_at,const char *script,int lut) {
     if (media_paused || stopping) { fn_log("panel launch skipped: media_paused=%d stopping=%d",media_paused,stopping); return; }
@@ -95,7 +102,8 @@ static void panel_launch_script(long long triggered_at,const char *script,int lu
         fprintf(stderr,"NX_PANEL_EXEC pid=%ld trigger_ms=%lld fork_ms=%lld exec_ms=%lld elapsed_ms=%lld nice=%d script=%s\n",
                 (long)getpid(),triggered_at,fork_started,exec_at,exec_at-triggered_at,getpriority(PRIO_PROCESS,0),script);
         fn_log("panel exec pid=%ld elapsed_ms=%lld script=%s",(long)getpid(),exec_at-triggered_at,script);
-        execl("/bin/sh","sh",script,(char *)NULL);
+        if(lut==2) execl("/bin/sh","sh",script,"connection",(char *)NULL);
+        else execl("/bin/sh","sh",script,(char *)NULL);
         fprintf(stderr,"NX_PANEL_EXEC failed errno=%d\n",errno);
         fn_log("panel exec failed errno=%d script=%s",errno,script);
         _exit(127);

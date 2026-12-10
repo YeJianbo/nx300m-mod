@@ -10,7 +10,7 @@
 
 ## 二、源码与素材版权边界
 
-- **第三方开源组件**：仓库里集成的 Metol、NXConnect、jsmn、SESL、PySide6、LUT Previewer、CUBE to XMP 等代码各自保留原有的开源协议（GPL / AGPL / LGPL / MIT / Apache-2.0），详情与修改范围看根目录 [THIRD_PARTY.md](../THIRD_PARTY.md) 和各模块下的 `LICENSE` / `NOTICE`。
+- **第三方开源组件**：仓库里集成的 Metol、NXConnect、Quick Share（rquickshare）、jsmn、SESL、PySide6、LUT Previewer、CUBE to XMP 等代码各自保留原有的开源协议（GPL / AGPL / LGPL / MIT / Apache-2.0），详情与修改范围看根目录 [THIRD_PARTY.md](../THIRD_PARTY.md) 和各模块下的 `LICENSE` / `NOTICE`。
 - **界面参考样图**：机内 LUT 面板自带的三张小图来自 NASA、danielbuechele 和 SpaceX 的公开授权图片，详情在 `mod/metol/assets/README.md`。
 - **内置 LUT 与第三方风格**：软件随附的几款原创风格以 CC0 提供。三星原厂固件/字体/标定，以及相机厂商/博主/商业预设导出的 `.cube` / `.dcp` / `.xmp` 等文件，不会随本项目公开仓库和发布包分发——即使你用工具把它们转成相机 `.d4lut` 格式，也不代表原素材获得了公开转发授权，请仅导入自己有权使用的 LUT。
 - **原创部分声明**：本项目新增代码和文稿按仓库当前状态开源展示，引用或二改第三方组件时请同时遵守对应上游协议要求；文中出现的所有品牌和型号名称仅用来说明适配对象。

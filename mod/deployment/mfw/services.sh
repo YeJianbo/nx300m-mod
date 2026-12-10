@@ -2,8 +2,70 @@
 # Independent services only: no camera injection, restart, or Wi-Fi setup.
 . "${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}/common.sh"
 [ -e "$ROOT/DISABLED" ] && exit 0
+# A separate preference controls only the boot-time service start. DISABLED
+# remains the full-stop marker (no menu hook, no service, no watcher).
+data_root=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+self_start=1
+if [ -f "$data_root/.state/nxmod-autostart" ] && [ ! -L "$data_root/.state/nxmod-autostart" ]; then
+    IFS= read -r self_start < "$data_root/.state/nxmod-autostart" || self_start=1
+fi
+case $self_start in 0|1) ;; *) self_start=1 ;; esac
+# The menu path is a review candidate until the independent option is
+# authorized. Without this explicit marker, auto-start=0 is ignored and the
+# ordinary full boot runs, so a 0 preference cannot strand the camera.
+menu_candidate=0
+[ "${NXMOD_MENU_CANDIDATE:-0}" = 1 ] && menu_candidate=1
+if [ -f "$data_root/MENU_CANDIDATE" ] && [ ! -L "$data_root/MENU_CANDIDATE" ]; then
+    menu_candidate=1
+fi
+if [ "$menu_candidate" = 0 ]; then
+    if [ "$self_start" = 0 ]; then
+        fn_note 'services: menu candidate disabled; ignoring nxmod-autostart=0'
+        self_start=1
+    fi
+    unset NXMOD_MENU_ONLY
+fi
+# MENU_ONLY is set by the connected front entry; on-demand must win so the
+# explicit request still runs the original full service chain.
+[ "${NXMOD_MENU_ONLY:-0}" = 1 ] && self_start=0
+[ "${NXMOD_ONDEMAND:-0}" = 1 ] && self_start=1
+start_menu_loader() {
+    [ -f "$ROOT/nxmod-menu-loader.sh" ] && [ ! -L "$ROOT/nxmod-menu-loader.sh" ] || return 0
+    /bin/sh "$ROOT/nxmod-menu-loader.sh" </dev/null >>"$STATE/nxmod-menu-loader.log" 2>&1 7>&- &
+}
+if [ "$self_start" = 0 ]; then
+    unset NXMOD_MENU_ONLY
+    # Run the registration synchronously here. If the pure-RAM loader cannot
+    # attach, open the existing settings page directly: the user can restore
+    # auto-start, and no WiFi/remote/LUT service is started. This avoids the
+    # ordinary "off" preference becoming an in-machine dead end.
+    menu_ok=0
+    if [ -f "$ROOT/nxmod-menu-loader.sh" ] && [ ! -L "$ROOT/nxmod-menu-loader.sh" ]; then
+        /bin/sh "$ROOT/nxmod-menu-loader.sh" </dev/null >>"$STATE/nxmod-menu-loader.log" 2>&1 7>&-
+        if [ -f "$STATE/nxmod-menu-status" ] && grep -q 'menu=1$' "$STATE/nxmod-menu-status" 2>/dev/null; then
+            menu_ok=1
+        fi
+    fi
+    if [ "$menu_ok" = 0 ] && [ -x "$ROOT/bin/nxui.arm" ] && [ -f "$ROOT/mfw-panel.sh" ]; then
+        NX300M_MOD_ROOT="$ROOT" NX_STATE_DIR="$data_root/.state" \
+            NX300M_MOD_SOURCE_ROOT="$data_root" DISPLAY="${DISPLAY:-:0}" \
+            LD_PRELOAD= LD_AUDIT= /bin/sh "$ROOT/mfw-panel.sh" settings \
+            </dev/null >>"$STATE/nxmod-fallback-panel.log" 2>&1 7>&- &
+        fn_note 'services: menu loader unavailable; opened settings fallback'
+    fi
+    # Keep the stock-menu watcher alive so selecting NXMOD can start the same
+    # MFW entry later. No diagnostics, hotspot, LUT or remote service starts.
+    if [ -f "$ROOT/nxmod-ondemand.sh" ] && [ ! -L "$ROOT/nxmod-ondemand.sh" ]; then
+        /bin/sh "$ROOT/nxmod-ondemand.sh" </dev/null >>"$STATE/nxmod-ondemand.log" 2>&1 7>&- &
+    fi
+    fn_note 'services: nxmod-autostart=0; watcher only'
+    printf 'NXMOD boot auto-start is off; stock menu watcher only.\n'
+    exit 0
+fi
+unset NXMOD_MENU_ONLY
 exec 7>"$STATE/mfw-entry.lock" || exit 1
 flock -n 7 || { fn_note 'services exit: entry lock busy'; exit 0; }
+[ "$menu_candidate" = 1 ] && start_menu_loader
 diag_base=$STATE/diagnostics-$BOOT_ID-$$
 DIAG=$diag_base
 diag_suffix=0
@@ -81,6 +143,15 @@ fi
 result=$?
 fn_note "services: start exit=$result"
 printf 'start_exit=%s\n' "$result"
+# Keep the stock-menu request consumer resident even when the first boot
+# start failed: selecting NXMOD is the explicit retry path and must not need
+# a reboot. It is also resident after a normal boot so selecting NXMOD while
+# the service is already running opens its settings.
+if [ "$menu_candidate" = 1 ] && [ -f "$ROOT/nxmod-ondemand.sh" ] &&
+   [ ! -L "$ROOT/nxmod-ondemand.sh" ]; then
+    /bin/sh "$ROOT/nxmod-ondemand.sh" </dev/null >>"$STATE/nxmod-ondemand.log" 2>&1 7>&- &
+    fn_note 'services: nxmod watcher started'
+fi
 if [ "$result" -ne 0 ]; then
     printf 'Startup failed; inspect remote.log and supervisor.log. No camera restart attempted.\n'
     exit "$result"

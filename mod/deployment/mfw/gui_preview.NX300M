@@ -1,7 +1,5 @@
-button|S2 原样 · 不处理 LUT|preview-s2-enable
-button|单位表单帧 · 灯灭勿拍照／自动存证|preview-probe-once
+button|开启取景预览（实验）|preview-s2-enable
+button|关闭取景预览|preview-restore
 button|预览状态|preview-status
-button|导出现有诊断 · 严格空闲门禁|preview-diag-export
-button|软停预览 · 不强拆恢复|preview-restore
 button|返回|back
 button|关闭面板|close

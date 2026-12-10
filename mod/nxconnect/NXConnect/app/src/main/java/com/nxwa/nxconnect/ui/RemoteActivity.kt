@@ -169,6 +169,7 @@ class RemoteActivity : AppCompatActivity() {
     private var osdStatusText = "等待首帧"
 
     private var previewNotice: String? = null
+    private var videoSourceNotice: String? = null
     private var overlayGeometryOk = true
     private var osdRequestStartedAt: Long? = null
     private var burstUntil = 0L
@@ -370,11 +371,16 @@ class RemoteActivity : AppCompatActivity() {
             renderPreviewStatus()
         }
         b.liveView.onStatus = { text ->
+            if (b.liveView.hasFrame) videoSourceNotice = null
             liveStatusText = text
             renderPreviewStatus()
         }
         b.liveView.onStopped = { reason ->
-            liveStatusText = "$reason（最后画面已保留）"
+            liveStatusText = if (b.liveView.hasFrame) {
+                "$reason（最后画面已保留）"
+            } else {
+                "$reason（没有收到取景画面）"
+            }
             if (previewMode == PreviewMode.LIVE) previewMode = PreviewMode.OFF
             // OSD 可以继续显示菜单；底图故障不连带清空 OSD 或增量哈希。
             updatePreviewUi()
@@ -391,8 +397,9 @@ class RemoteActivity : AppCompatActivity() {
             }
             configureLiveView()
             // MJPEG 的 downsample 在连接建立时固定；切换画质必须重开取景流。
+            // 不能用 selectPreview：它只会在“未运行”时 start，正在运行的流不会重开。
             if (profile.hasModLiveview && b.liveView.isRunning && previewMode != PreviewMode.OFF) {
-                selectPreview(previewMode)
+                b.liveView.restartStream()
             }
             updatePreviewUi()
             NxApp.log("取景画质切换为 " + if (lowQuality) "低画质" else "高画质")
@@ -425,6 +432,7 @@ class RemoteActivity : AppCompatActivity() {
         }
 
         loadStatus()
+        probeVideoSource()
         if (profile.keepAlive) startKeepAlive()
         if (savedInstanceState == null && (profile.hasModLiveview || profile.sensorLiveview) &&
             profile.screenMirroring) {
@@ -799,16 +807,21 @@ class RemoteActivity : AppCompatActivity() {
     private fun renderPreviewStatus() {
         if (!::osdView.isInitialized) return
         b.liveStatus.visibility = View.VISIBLE
-        b.liveStatus.text = when {
+        val base = when {
             stockRvfSession != null && ::stockVideo.isInitialized && stockVideo.visibility == View.VISIBLE -> stockVideoStatus
             profile.screenOnly && previewMode == PreviewMode.OFF && previewNotice == null -> "屏幕镜像未开启"
             profile.screenOnly && previewMode == PreviewMode.OVERLAY -> screenSourceText
-            previewMode == PreviewMode.OVERLAY && !overlayGeometryOk ->
-                "$liveStatusText\n取景比例非 3:2，叠加暂不可用"
-            previewMode == PreviewMode.OVERLAY -> liveStatusText
+            previewMode == PreviewMode.OVERLAY -> buildString {
+                append(liveStatusText)
+                if (!overlayGeometryOk) {
+                    append("\n取景比例与相机屏幕不一致，叠加暂不可用")
+                }
+                previewNotice?.let { append('\n').append(it) }
+            }
             previewNotice != null -> "$liveStatusText\n$previewNotice"
             else -> liveStatusText
         }
+        b.liveStatus.text = videoSourceNotice?.let { "$base\n$it" } ?: base
         b.liveStatus.contentDescription = "${b.liveStatus.text}；OSD $osdStatusText"
     }
 
@@ -831,15 +844,21 @@ class RemoteActivity : AppCompatActivity() {
         updatePreviewUi()
         previewSwitchJob = lifecycleScope.launch {
             try {
-                if (target == PreviewMode.OFF) b.liveView.stopAndJoin()
+                if (target == PreviewMode.OFF) {
+                    b.liveView.stopAndJoin()
+                } else if (profile.sensorLiveview || profile.hasModLiveview) {
+                    // Start the base image before waiting for a previous OSD request.
+                    // Otherwise OSD is already visible while the video stream has not
+                    // even been opened yet, which looks exactly like a black viewfinder.
+                    coroutineContext.ensureActive()
+                    if (generation != previewGeneration) return@launch
+                    if (!b.liveView.isRunning) liveStatusText = "取景启动中…"
+                    b.liveView.start() // 正在运行时直接返回，内部保证旧取景请求先退出。
+                }
                 previousOsd?.join()
                 coroutineContext.ensureActive()
                 if (generation != previewGeneration) return@launch
                 if (osdJob === previousOsd) osdJob = null
-                if (target != PreviewMode.OFF && (profile.sensorLiveview || profile.hasModLiveview)) {
-                    if (!b.liveView.isRunning) liveStatusText = "取景启动中…"
-                    b.liveView.start() // 正在运行时直接返回，内部保证旧取景请求先退出。
-                }
                 when (target) {
                     PreviewMode.OVERLAY -> {
                         val cam = NxApp.camera ?: error("相机未连接")
@@ -927,6 +946,10 @@ class RemoteActivity : AppCompatActivity() {
                     osdView.submitPrepared(prepared)
                     val submitMs = SystemClock.elapsedRealtime() - submitStart
                     val count = prepared.changedBlockCount
+                    if (pureOverlay && osdView.lastFrameFullyOpaque && b.liveView.hasFrame &&
+                        previewNotice == null) {
+                        previewNotice = "相机屏幕层整帧不透明，可能遮住实时画面；如取景全黑请关闭“屏幕”叠层"
+                    }
                     // ★ 诊断用：把三段耗时都显示出来，定位 App 侧瓶颈。
                     //   net = HTTP 往返（相机端实测中位约 200ms）
                     //   prep = 键控 + 块拷贝（在 Dispatchers.Default）
@@ -1924,7 +1947,7 @@ class RemoteActivity : AppCompatActivity() {
 
     /** 退出清理是否仍属于当前连接；连接已更换时旧会话的松键/恢复不再发送。 */
     private fun isExitConnectionCurrent(cam: NxCamera): Boolean =
-        NxApp.camera === cam
+        NxApp.camera === cam && cam.isCurrentConnection()
 
     private fun loadStatus() {
         lifecycleScope.launch {
@@ -1940,6 +1963,32 @@ class RemoteActivity : AppCompatActivity() {
                     s.batteryPercent, s.batteryLevel, s.charging)
             } catch (e: Exception) {
                 NxApp.log("读取状态失败：${e.message}")
+            }
+        }
+    }
+
+    /**
+     * 读取相机端自己报告的 `video_source`。`/liveview.mjpg` 只读 LCD 视频层，
+     * 它缺失时 OSD（X11）仍能显示，界面就只剩“相机 UI + 黑底”。先把原因
+     * 写进状态栏，不再让用户面对一块没有解释的黑屏。
+     */
+    private fun probeVideoSource() {
+        if (!profile.hasModLiveview) return
+        lifecycleScope.launch {
+            val cam = NxApp.camera ?: return@launch
+            val source = try {
+                withContext(Dispatchers.IO) { cam.screenVideoSource() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (NxApp.camera !== cam) return@launch
+            if (source == "none" && videoSourceNotice == null && !b.liveView.hasFrame) {
+                videoSourceNotice = "相机端未提供 LCD 视频层（video_source=none）；取景流会没有画面。" +
+                    "请确认已部署 lcd-capture.so，或改用工具栏「原厂遥控（备用）」"
+                toast("相机端未提供 LCD 视频层，实时取景将没有画面")
+                renderPreviewStatus()
             }
         }
     }

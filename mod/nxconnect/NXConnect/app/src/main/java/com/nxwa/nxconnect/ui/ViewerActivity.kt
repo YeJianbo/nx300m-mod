@@ -3,13 +3,16 @@ package com.nxwa.nxconnect.ui
 
 import android.animation.ValueAnimator
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -17,7 +20,10 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -33,6 +39,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.nxwa.nxconnect.NxApp
 import com.nxwa.nxconnect.R
 import com.nxwa.nxconnect.data.MediaEntry
@@ -40,7 +48,8 @@ import com.nxwa.nxconnect.data.MediaGroup
 import com.nxwa.nxconnect.databinding.ActivityViewerBinding
 import com.nxwa.nxconnect.net.CameraSync
 import com.nxwa.nxconnect.net.NxCamera
-import com.nxwa.nxconnect.transfer.DownloadService
+import com.nxwa.nxconnect.transfer.DownloadQueueSnapshot
+import com.nxwa.nxconnect.transfer.DownloadQueueState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -102,6 +111,15 @@ class ViewerActivity : AppCompatActivity() {
     private val finishExit = Runnable { if (leaving && !isDestroyed) finish() }
     private val canvasColor: Int get() = ContextCompat.getColor(this, R.color.oneui_viewer_background)
     private val filmstrip = Filmstrip()
+    private lateinit var btnQueueBadge: ImageButton
+    private lateinit var queueBadgeCount: TextView
+    private lateinit var downloadMiniCard: MaterialCardView
+    private lateinit var downloadMiniIcon: ImageView
+    private lateinit var downloadMiniTitle: TextView
+    private lateinit var downloadMiniSubtitle: TextView
+    private lateinit var downloadMiniPercent: TextView
+    private lateinit var btnDismissDownloadMini: ImageView
+    private lateinit var downloadMiniProgress: LinearProgressIndicator
     private val current: MediaGroup? get() = images.getOrNull(b.pager.currentItem)
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -112,7 +130,12 @@ class ViewerActivity : AppCompatActivity() {
         if (requireBrowsingCamera() == null) return
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                NxApp.connection.collect { if (it !== browsingCamera) finish() }
+                launch {
+                    NxApp.connection.collect { if (it !== browsingCamera) finish() }
+                }
+                launch {
+                    DownloadQueueState.snapshot.collect { renderDownloadStatus(it) }
+                }
             }
         }
         overridePendingTransition(0, 0)
@@ -137,6 +160,7 @@ class ViewerActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = light
         }
         configurePanels()
+        setupDownloadViews()
 
         ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -251,6 +275,7 @@ class ViewerActivity : AppCompatActivity() {
         b.btnShare.setOnClickListener { share() }
         b.btnMore.setOnClickListener {
             val actions = mutableListOf<Pair<String, () -> Unit>>(
+                "下载队列" to { DownloadManagerSheet.show(this) },
                 "详细信息" to { showDetails(true) },
                 "相机设置" to { openCameraSettings() },
                 "编辑镜头信息" to { edit() },
@@ -336,6 +361,238 @@ class ViewerActivity : AppCompatActivity() {
         val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
         b.btnBack.background = RippleDrawable(android.content.res.ColorStateList.valueOf(
             ContextCompat.getColor(this, R.color.gallery_ripple)), b.btnBack.background, mask).mutate()
+    }
+
+    private fun setupDownloadViews() {
+        // 顶部右上角玻璃胶囊内增加下载队列徽标按钮
+        val badgeHolder = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+        btnQueueBadge = ImageButton(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundResource(R.drawable.bg_oneui_action_touch)
+            setImageResource(R.drawable.ic_download)
+            imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@ViewerActivity, R.color.nx_on_surface))
+            contentDescription = "下载队列"
+            GalleryChrome.press(this)
+            setOnClickListener { DownloadManagerSheet.show(this@ViewerActivity) }
+        }
+        queueBadgeCount = TextView(this).apply {
+            minWidth = dp(16)
+            height = dp(16)
+            setPadding(dp(4), 0, dp(4), 0)
+            gravity = Gravity.CENTER
+            textSize = 9.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            visibility = View.GONE
+        }
+        badgeHolder.addView(btnQueueBadge)
+        badgeHolder.addView(queueBadgeCount, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(16),
+            Gravity.TOP or Gravity.END,
+        ).apply {
+            topMargin = dp(6)
+            marginEnd = dp(4)
+        })
+        b.upperActions.addView(badgeHolder, 0)
+
+        // 底部胶片条上方增加实时迷你传输进度条
+        downloadMiniCard = MaterialCardView(this).apply {
+            radius = dp(20).toFloat()
+            cardElevation = dp(3).toFloat()
+            strokeWidth = dp(1).coerceAtLeast(1)
+            setStrokeColor(ColorStateList.valueOf(ContextCompat.getColor(this@ViewerActivity, R.color.oneui_floating_edge)))
+            setCardBackgroundColor(ContextCompat.getColor(this@ViewerActivity, R.color.oneui_floating_surface))
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            GalleryChrome.press(this)
+            setOnClickListener { DownloadManagerSheet.show(this@ViewerActivity) }
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        downloadMiniIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_download)
+            imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@ViewerActivity, R.color.nx_primary))
+        }
+        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        downloadMiniTitle = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_on_surface))
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        downloadMiniSubtitle = TextView(this).apply {
+            textSize = 11f
+            setTextColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_on_surface_variant))
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(downloadMiniTitle)
+        textCol.addView(downloadMiniSubtitle, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(1) })
+
+        downloadMiniPercent = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_primary))
+        }
+        btnDismissDownloadMini = ImageView(this).apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setBackgroundResource(R.drawable.bg_oneui_action_touch)
+            setImageResource(R.drawable.ic_gallery_close)
+            imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this@ViewerActivity, R.color.nx_on_surface_variant))
+            contentDescription = "清除已完成记录"
+            visibility = View.GONE
+            setOnClickListener { DownloadQueueState.clearFinished() }
+        }
+        row.addView(downloadMiniIcon, LinearLayout.LayoutParams(dp(20), dp(20)))
+        row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(10)
+        })
+        row.addView(downloadMiniPercent, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(8) })
+        row.addView(btnDismissDownloadMini, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+            marginStart = dp(4)
+        })
+        box.addView(row)
+
+        downloadMiniProgress = LinearProgressIndicator(this).apply {
+            max = 1000
+            trackThickness = dp(4)
+            trackCornerRadius = dp(2)
+            setIndicatorColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_primary))
+            trackColor = ContextCompat.getColor(this@ViewerActivity, R.color.nx_surface_container_highest)
+        }
+        box.addView(downloadMiniProgress, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) })
+        downloadMiniCard.addView(box)
+
+        b.bottomChrome.addView(downloadMiniCard, 0, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            marginStart = dp(12)
+            marginEnd = dp(12)
+            bottomMargin = dp(6)
+        })
+    }
+
+    private fun renderDownloadStatus(snap: DownloadQueueSnapshot) {
+        if (!::queueBadgeCount.isInitialized) return
+        when {
+            snap.hasActive -> {
+                queueBadgeCount.visibility = View.VISIBLE
+                queueBadgeCount.text = snap.activeCount.toString()
+                queueBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_primary))
+                queueBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_primary))
+                }
+            }
+            snap.failedCount > 0 -> {
+                queueBadgeCount.visibility = View.VISIBLE
+                queueBadgeCount.text = snap.failedCount.toString()
+                queueBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_error))
+                queueBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_error))
+                }
+            }
+            snap.completedCount > 0 -> {
+                queueBadgeCount.visibility = View.VISIBLE
+                queueBadgeCount.text = "✓"
+                queueBadgeCount.setTextColor(ContextCompat.getColor(this, R.color.nx_on_primary))
+                queueBadgeCount.background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(ContextCompat.getColor(this@ViewerActivity, R.color.nx_ok))
+                }
+            }
+            else -> queueBadgeCount.visibility = View.GONE
+        }
+
+        if (snap.tasks.isEmpty()) {
+            downloadMiniCard.visibility = View.GONE
+            return
+        }
+        downloadMiniCard.visibility = View.VISIBLE
+        when {
+            snap.hasActive -> {
+                btnDismissDownloadMini.visibility = View.GONE
+                downloadMiniProgress.visibility = View.VISIBLE
+                downloadMiniIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_primary))
+                downloadMiniPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_primary))
+                val current = snap.currentTask
+                if (current != null) {
+                    downloadMiniTitle.text = if (snap.batchTotalCount > 1) {
+                        "正在下载 ${(snap.batchFinishedCount + 1).coerceAtMost(snap.batchTotalCount)}/${snap.batchTotalCount} · ${current.displayName}"
+                    } else {
+                        "正在下载 · ${current.displayName}"
+                    }
+                    val bytesPart = if (current.totalBytes > 0L) {
+                        "${DownloadQueueState.formatBytes(current.bytesRead)} / ${DownloadQueueState.formatBytes(current.totalBytes)}"
+                    } else {
+                        "已收 ${DownloadQueueState.formatBytes(current.bytesRead)}"
+                    }
+                    val speedPart = if (snap.currentSpeedBytesPerSec > 0L) {
+                        " · ${DownloadQueueState.formatSpeed(snap.currentSpeedBytesPerSec)}"
+                    } else ""
+                    downloadMiniSubtitle.text = "$bytesPart$speedPart · 点击展开队列"
+                    downloadMiniPercent.text = if (current.totalBytes > 0L) {
+                        DownloadQueueState.formatPercent(current.progressPercent)
+                    } else {
+                        "传输中"
+                    }
+                } else {
+                    downloadMiniTitle.text = "准备下载 ${snap.pendingCount} 项"
+                    downloadMiniSubtitle.text = "点击展开下载队列"
+                    downloadMiniPercent.text = "等待中"
+                }
+                if (snap.overallIndeterminate || snap.currentTask == null) {
+                    if (!downloadMiniProgress.isIndeterminate) downloadMiniProgress.isIndeterminate = true
+                } else {
+                    if (downloadMiniProgress.isIndeterminate) downloadMiniProgress.isIndeterminate = false
+                    downloadMiniProgress.progress = snap.overallPermille.coerceIn(0, 1000)
+                }
+            }
+            snap.failedCount > 0 -> {
+                btnDismissDownloadMini.visibility = View.GONE
+                downloadMiniProgress.visibility = View.GONE
+                downloadMiniIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_error))
+                downloadMiniTitle.text = "有 ${snap.failedCount} 项下载失败"
+                downloadMiniSubtitle.text = snap.firstError ?: "点击展开队列重试"
+                downloadMiniPercent.text = "重试"
+                downloadMiniPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_error))
+            }
+            else -> {
+                btnDismissDownloadMini.visibility = View.VISIBLE
+                downloadMiniProgress.visibility = View.GONE
+                downloadMiniIcon.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.nx_ok))
+                downloadMiniTitle.text = if (snap.completedCount > 0) {
+                    "已完成 ${snap.completedCount} 项下载"
+                } else {
+                    "已取消 ${snap.cancelledCount} 项下载"
+                }
+                downloadMiniSubtitle.text = "点击查看下载记录与详情"
+                downloadMiniPercent.text = "队列"
+                downloadMiniPercent.setTextColor(ContextCompat.getColor(this, R.color.nx_primary))
+            }
+        }
     }
 
     private fun positionFilmstrip(position: Int) {
@@ -552,7 +809,7 @@ class ViewerActivity : AppCompatActivity() {
                 else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         val interactive = alpha > .1f && progress < .01f && !leaving
-        listOf(b.btnBack, b.btnFavorite, b.btnInfo, b.btnDownload, b.btnMore, b.btnCameraSettings).forEach { it.isEnabled = interactive }
+        listOf(b.btnBack, b.btnFavorite, b.btnInfo, b.btnDownload, b.btnMore, b.btnCameraSettings, btnQueueBadge, downloadMiniCard, btnDismissDownloadMini).forEach { it.isEnabled = interactive }
         b.btnEdit.isEnabled = interactive && current?.files?.any(PhotoEdits::supports) == true
         b.btnShare.isEnabled = interactive && !sharing
         b.filmstrip.isEnabled = interactive
@@ -926,7 +1183,7 @@ class ViewerActivity : AppCompatActivity() {
         val image = current ?: return
         MediaDownloads.choose(this, listOf(image)) { files, metadata ->
             if (requireBrowsingCamera() !== camera) return@choose
-            DownloadService.start(this, camera.ip, files, metadata)
+            MediaDownloads.startDownload(this, camera, files, metadata, listOf(image))
             toast("已加入下载队列")
         }
     }
@@ -943,10 +1200,16 @@ class ViewerActivity : AppCompatActivity() {
             try {
                 val target = withContext(Dispatchers.IO) {
                     val dir = File(cacheDir, "shared").apply { mkdirs() }
+                    val expiredBefore = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+                    dir.listFiles()?.forEach { cached ->
+                        if (cached.isFile && cached.name.startsWith("share-") && cached.lastModified() < expiredBefore) {
+                            cached.delete()
+                        }
+                    }
                     val out = File.createTempFile("share-", ".${file.name.substringAfterLast('.')}", dir)
                     try {
                         out.outputStream().use { stream ->
-                            camera.downloadMedia(file, { _, _ -> }, { bytes, n -> stream.write(bytes, 0, n) })
+                            camera.downloadMedia(file, { _, _ -> }, onChunk = { bytes, n -> stream.write(bytes, 0, n) })
                         }
                         if (metadata != null) {
                             if (file.ext == "srw") {

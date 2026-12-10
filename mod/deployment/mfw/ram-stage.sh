@@ -47,7 +47,7 @@ unset LD_PRELOAD LD_AUDIT
 [ ! -L "$STATE/control-receipts" ] || fail 'RAM marker receipts are a symbolic link'
 mkdir -p "$STATE/control-receipts"
 
-marker_identity() { stat -c '%d:%i:%s:%Y' "$SOURCE/$1"; }
+marker_identity() { stat -c '%s:%Y' "$SOURCE/$1"; }
 marker_new() {
     [ -e "$SOURCE/$1" ] || return 1
     [ -f "$SOURCE/$1" ] && [ ! -L "$SOURCE/$1" ] || fail 'source control marker is not a regular file'
@@ -363,13 +363,13 @@ while IFS= read -r relative; do
     validate_relative "$relative" || fail 'invalid runtime file list entry'
     set -- "$@" "$SOURCE/$relative"
 done < "$file_list"
-printf 'manifest source_id=%s\n' "$SOURCE_ID" > "$manifest_now" || fail 'cannot record manifest snapshot'
+printf 'manifest root=%s\n' "$SOURCE" > "$manifest_now" || fail 'cannot record manifest snapshot'
 if [ "$#" -gt 0 ]; then
-    stat -c '%n:%s:%Y:%i' "$@" >> "$manifest_now" || fail 'cannot stat manifest files'
+    stat -c '%n:%s:%Y' "$@" >> "$manifest_now" || fail 'cannot stat manifest files'
 fi
 file_list=$core_list
 if [ -d "$ROOT" ] && [ -f "$STATE/verify.snapshot" ] && [ -r "$ROOT/common.sh" ] &&
-   [ ! -e "$SOURCE/RESTART_SERVICE" ] &&
+   ! marker_new RESTART_SERVICE &&
    cmp -s "$manifest_now" "$STATE/verify.snapshot" &&
    ( NX300M_MOD_ROOT=$ROOT NX_STATE_DIR=$STATE . "$ROOT/common.sh" && record_alive ); then
     same=1
@@ -458,7 +458,7 @@ owned_remote_process() {
     # alone cannot establish ownership of another SD or stale service instance.
     helper_start=$(process_start "$1") || return 1
     IFS= read -r helper_comm < "/proc/$1/comm" || return 1
-    case $helper_comm in nx-x11-worker|nx-custom-key|nx-menu-key|nx-usb-worker) ;; *) return 1 ;; esac
+    case $helper_comm in nx-x11-worker|nx-custom-key|nx-wifi-key|nx-menu-key|nx-usb-worker) ;; *) return 1 ;; esac
     IFS= read -r helper_stat < "/proc/$1/stat" || return 1
     helper_fields=${helper_stat##*) }
     set -- "$1" $helper_fields

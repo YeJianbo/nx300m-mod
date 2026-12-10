@@ -263,10 +263,19 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
     if(nx_write_ram_file(NX_HUD_RAM_TABLE,tuned,sizeof tuned)<0) {
         fputs("PREVIEW-HOT RAM table write failed\n",stderr);return 4;
     }
-    char look_line[256];
+    char look_line[256],current_look[256];
     int line_len=snprintf(look_line,sizeof look_line,"%s\n",look);
-    if(line_len<=0||line_len>=(int)sizeof look_line||
-       nx_write_ram_file(NX_HUD_RAM_LOOK,look_line,(size_t)line_len)<0)return 4;
+    if(line_len<=0||line_len>=(int)sizeof look_line)return 4;
+    int look_same=0;
+    {
+        int lfd=open(NX_HUD_RAM_LOOK,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        if(lfd>=0){
+            ssize_t ln=read(lfd,current_look,sizeof current_look);
+            close(lfd);
+            if(ln==line_len&&!memcmp(current_look,look_line,(size_t)line_len))look_same=1;
+        }
+    }
+    if(!look_same&&nx_write_ram_file(NX_HUD_RAM_LOOK,look_line,(size_t)line_len)<0)return 4;
     unsigned int generation=0;
     if(nx_publish_hud_ram_selection(&generation,NX_HUD_RAM_TABLE,strength)) return 4;
     int result=service_control("smartfilter-preview.sh","sync-ram",0);

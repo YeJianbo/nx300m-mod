@@ -59,12 +59,59 @@ struct settings_config {
     char request_path[96];
     char bootstrap_marker[96];
     char seen[128];
+    unsigned menu_abi;
+    unsigned menu_installed;
 };
 
 __attribute__((visibility("hidden")))
-struct settings_config nx_settings_config={0x4e585352,1,0,0,0,0,0,0,0,0,0,0,0,0,{0},{0},{0},{0}};
+struct settings_config nx_settings_config={0x4e585352,1,0,0,0,0,0,0,0,0,0,0,0,0,{0},{0},{0},{0},1,0};
 
 struct nx_tv { int sec, usec; };
+
+/* Stock Settings integration. The loader fills the 24th shadow row and
+ * patches the stock confirmation handler to this blob's entry point. The
+ * callback only publishes a one-shot intent file; it never starts services. */
+__attribute__((used, aligned(16)))
+static unsigned char nx_menu_shadow[24 * 32];
+__attribute__((used, aligned(16)))
+static unsigned char nx_menu_dummy[64];
+__attribute__((used))
+static const char nx_menu_label[] = "NXMOD";
+static const char nx_menu_request_path[] = "/var/run/nx300m-nxmod-request";
+static const char nx_menu_request_fallback[] = "/tmp/nx300m-nxmod-request";
+
+/* Resume the stock handler after its copied prologue. The stock function
+ * starts with push {r4,fp,lr}; add fp,sp,#8, so reproduce those two
+ * instructions and jump to +8. The original epilogue returns to the caller
+ * of this thunk, which is nx_menu_handler. */
+__asm__(
+    ".syntax unified\n"
+    ".text\n"
+    ".global nx_menu_orig\n"
+    ".type nx_menu_orig,%function\n"
+    "nx_menu_orig:\n"
+    " push {r4, fp, lr}\n"
+    " add fp, sp, #8\n"
+    " ldr pc, =0x10600c\n"
+    ".size nx_menu_orig, .-nx_menu_orig\n"
+);
+extern int nx_menu_orig(void *self, void *event);
+
+__attribute__((visibility("hidden")))
+int nx_menu_handler(void *self, void *event) {
+    int type = -1;
+    if (event) {
+        void **vt = *(void ***)event;
+        if (vt) type = ((int (*)(void *))vt[0])(event);
+    }
+    if (type == 0x3ed && ((int (*)(void))0xa7e3c)() == 0x3b6) {
+        int fd = sl_open(nx_menu_request_path, 1 | 0100 | 0200);
+        if (fd < 0) fd = sl_open(nx_menu_request_fallback, 1 | 0100 | 0200);
+        if (fd >= 0) { sl_write(fd, "start\n", 6); sl_close(fd); }
+        return 0;
+    }
+    return nx_menu_orig(self, event);
+}
 
 int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *timeout) {
     struct settings_config *c = &nx_settings_config;

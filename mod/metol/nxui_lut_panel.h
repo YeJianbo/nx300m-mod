@@ -8,6 +8,7 @@ static void lut_hud_step(int delta);
 static void lut_hud_group(int delta);
 static void lut_hud_group_pick(int group,int direction);
 static void lut_hud_value_changed(void);
+static void lut_full_key(KeySym key);
 static void lut_prefetch_schedule(void);
 static void lut_prefetch_cancel(void);
 static void lut_prefetch_tick(long long now);
@@ -98,7 +99,7 @@ static void lut_request_leave(int target) {
         lut_hud_request_menu_restore();
         mfw_return_requested=dirty=1;
     }else{
-        if(lut_hud&&lut_hud_preview_used&&!child)lut_hud_start_restore();
+        if(lut_live_panel()&&lut_hud_preview_used&&!child)lut_hud_start_restore();
         queue.close_requested=1;
     }
 }
@@ -303,6 +304,16 @@ static void lut_toolbar_activate(int index) {
     fprintf(stderr,"LUT_TOOLBAR action=%d\n",index);
     if(index==0){choose(0);confirm_lut(1);}
     else if(index==1&&live){
+        if(lut_panel_preview){
+            if(lut_panel_preview_fd>=0||lut_panel_preview_requested){
+                lut_panel_preview_requested=0;
+                lut_hud_preview_due=lut_hud_preview_again=lut_hud_preview_used=0;
+                lut_hud_last_sent_valid=0;
+                lut_panel_preview_shutdown();
+            }else lut_panel_preview_requested=1;
+            dirty=1;
+            return;
+        }
         if(nx_preview_state(root)==NX_PREVIEW_BUSY){message("正在恢复预览 · 请稍候");dirty=1;return;}
         /* Submit the displayed intent, never a backend toggle whose meaning
          * can reverse when the boot worker finishes between draw and click.
@@ -312,11 +323,16 @@ static void lut_toolbar_activate(int index) {
     }
     else if(index==2)lut_request_leave(mfw_menu_root?2:1);
     else if(index==3)confirm_lut(1);
+    else if(index==4){
+        char launcher[NXUI_PATH];
+        if(mfw_menu_root||mfw_menu_launch_path(launcher,sizeof launcher))lut_request_leave(2);
+        else message("MOD 菜单未打开");
+    }
 }
 static int lut_hud_group_cursor=-1,lut_hud_scroll;
 static int lut_hud_group_pick_memory[NX_LUT_CATEGORY_COUNT];
 static int lut_hud_immersive,lut_hud_leaving,lut_hud_hide_on_exit;
-static int lut_hud_motion_enabled,lut_hud_motion_quality,lut_hud_overruns;
+static int lut_hud_motion_enabled,lut_hud_auto_hide,lut_hud_motion_quality,lut_hud_overruns;
 static long long lut_hud_idle_due,lut_hud_last_step,lut_hud_star_until;
 static int lut_hud_star_index;
 struct lut_hud_tween { float from,to; long long since; int duration; };
@@ -340,7 +356,8 @@ static void lut_hud_animate(struct lut_hud_tween *t,float to,long long now,int d
 }
 static void lut_hud_enter(void) {
     memset(lut_hud_group_pick_memory,0xff,sizeof lut_hud_group_pick_memory);
-    lut_hud_motion_enabled=nx_ui_pref_read_hud_motion();
+    lut_hud_motion_enabled=nx_ui_pref_read_switch("lut-hud-motion",1);
+    lut_hud_auto_hide=nx_ui_pref_read_switch("lut-hud-auto-hide",1);
     lut_hud_motion_quality=lut_hud_overruns=0;
     lut_hud_immersive=lut_hud_compact=lut_hud_peek=lut_hud_leaving=lut_hud_hide_on_exit=0;
     lut_hud_last_step=lut_hud_star_until=0;
@@ -388,7 +405,7 @@ static void lut_hud_begin_exit(int applying) {
     if(applying&&!lut_hud_leaving)nx_panel_input_hide(&panel_input);
 }
 static int lut_hud_can_idle(void) {
-    return !lut_hud_drawer&&!lut_hud_group_menu&&!lut_leave_dialog&&!lut_submit_failed&&
+    return lut_hud_auto_hide&&!lut_hud_drawer&&!lut_hud_group_menu&&!lut_leave_dialog&&!lut_submit_failed&&
         !lut_favorite_notice&&!lut_hud_leaving&&!lut_hud_immersive&&!queue.close_requested&&
         !queue.commit_requested&&(!child||busy_kind==6||busy_kind==7)&&!touch_active;
 }
@@ -455,10 +472,26 @@ static void lut_hud_reset_tune(void) {
 }
 static void lut_key(KeySym key) {
     int left=key==XK_Left||key==XK_KP_Left||key==XF86XK_ScrollDown;
+    if(lut_full_minimal){
+        /* The fullscreen minimal pages own this map. The shared leave dialog
+         * still uses the same three choices and never writes by itself. */
+        int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
+        int ok=key==XK_Return||key==XK_KP_Enter||key==XK_KP_Delete;
+        if(lut_leave_dialog){
+            if(left||right)lut_leave_option=(lut_leave_option+(right?1:2))%3;
+            if(ok)lut_leave_pick(lut_leave_option);
+            if(key==XK_Menu||key==XK_Escape)lut_leave_dialog=0;
+            dirty=1;return;
+        }
+        if(queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7)){
+            if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
+            return;
+        }
+        lut_full_key(key);return;
+    }
     int right=key==XK_Right||key==XK_KP_Right||key==XF86XK_ScrollUp;
     int up=key==XK_Up||key==XK_KP_Up,down=key==XK_Down||key==XK_KP_Down;
-    int ok=key==XK_Return||key==XK_KP_Enter;
-    int custom=key==XK_KP_Delete;
+    int ok=key==XK_Return||key==XK_KP_Enter||key==XK_KP_Delete;
     /* HUD: Fn toggles the tune drawer, ▲▼ switch groups (or fields while the
      * drawer is open), ◄►/wheel step cards (or values). Browsing is purely
      * local: nothing is submitted until OK, so the preview-off contract holds
@@ -468,7 +501,7 @@ static void lut_key(KeySym key) {
          * ignored by the whole HUD map, so returning without dirty leaves the
          * previous frame exact instead of rebuilding an identical command
          * stream (the F5 case: 58 commands, zero damage). */
-        int hud_key=key==XF86XK_HomePage||key==XK_Menu||key==XK_Escape||left||right||up||down||ok||custom;
+        int hud_key=key==XF86XK_HomePage||key==XK_Menu||key==XK_Escape||left||right||up||down||ok;
         if(!hud_key)return;
         if(key==XF86XK_HomePage&&!lut_leave_dialog&&(!child||
            (lut_carousel==NX_HUD_THEME_SLIM&&(busy_kind==6||busy_kind==7)))){
@@ -494,9 +527,6 @@ static void lut_key(KeySym key) {
              * 基础 tab crosses into the 色彩 page without a detour. */
             if(up||down){int step=up?7:1;for(int i=0;i<8;i++){lut_field=(lut_field+step)%8;if(lut_field_supported(lut_field))break;}}
             if(left||right){lut_adjust(right?1:-1);lut_hud_value_changed();}
-            /* CUSTOM zeroes the draft and pushes it to the running preview;
-             * nothing is committed until OK. */
-            if(key==XK_KP_Delete)lut_hud_reset_tune();
             if(ok)confirm_lut(1);
         }else if(lut_hud_group_menu){
             int groups[NX_LUT_CATEGORY_COUNT],ng=0,pos=0;
@@ -519,8 +549,6 @@ static void lut_key(KeySym key) {
             if(up){lut_hud_group_menu=1;lut_hud_drawer=0;lut_hud_group_cursor=-1;resize_panel();}
             if(down)lut_hud_group(1);
             if(left||right)lut_hud_step(right?1:-1);
-            /* CUSTOM is the one-key preview switch on the card strip. */
-            if(key==XK_KP_Delete)lut_toolbar_activate(1);
             if(ok)confirm_lut(1);
         }
         /* MENU mirrors the footer cell: closes group popup or tune drawer
@@ -617,6 +645,9 @@ static void lut_toggle_favorite(void) {
     }
 }
 static void lut_update_reference(void) {
+    /* Minimal never builds the static sample. Classic with the sample switched
+     * off also skips the decode/table work entirely, not just the draw. */
+    if(lut_full_minimal||!lut_reference_sample)return;
     if(!lut_reference_dirty)return;
     lut_reference_dirty=0;
     if(lut_reference_index!=selected) {
@@ -941,11 +972,9 @@ static void lut_prefetch_postpone(void) {
 }
 static void lut_prefetch_load(const char *key,const char *name) {
     char path[NXUI_PATH];
-    uint16_t table[2190];
     int length=snprintf(path,sizeof path,"%s/looks/%s/%s",root,key,name);
     if(length<0||length>=(int)sizeof path)return;
-    if(nx_table_cache_load(path,table,sizeof table)==0&&!nx_table_cache_bytes_valid(table,sizeof table))
-        nx_table_cache_invalidate(path);
+    nx_table_cache_prefetch(path);
 }
 static void lut_prefetch_tick(long long now) {
     if(lut_prefetch_worker>0){
@@ -996,10 +1025,13 @@ static void lut_prefetch_tick(long long now) {
         for(int i=first;i<last;i++){
             if(i==center)continue;
             const char *key=recipes[lut_filtered[i]].key;
+            unsigned int reads_before=nx_table_cache_reads;
             lut_prefetch_load(key,"table.d4lut");
             lut_prefetch_load(key,"table-stock3d.d4lut");
-            const struct timespec pause={0,20*1000*1000};
-            nanosleep(&pause,NULL);
+            if(nx_table_cache_reads!=reads_before){
+                const struct timespec pause={0,20*1000*1000};
+                nanosleep(&pause,NULL);
+            }
         }
         _exit(0);
     }
@@ -1037,12 +1069,16 @@ static void lut_hud_toggle_drawer(void) {
 static float lut_text_width(const struct nk_user_font *font,const char *text,int length) {
     return font->width(font->userdata,font->height,text,length);
 }
+/* Trace-only: label fitting and card name splitting are the two O(n^2) prefix
+ * measurement paths; count the fitting path separately. */
+static unsigned long long nx_ui_fit_calls, nx_ui_fit_us;
 /* Fit a UTF-8 label into a pixel budget by dropping whole runes from the end
  * and appending an ellipsis. Look labels are unbounded ("松下 Color Harmony"),
  * so an unclipped label would overflow the neighbouring card. */
 static void lut_label_fit(char *text,size_t capacity,int budget,const struct nk_user_font *font) {
+    long long probe = nx_cpu_timing ? nx_cpu_us() : 0;
     int length=(int)strlen(text);
-    if(lut_text_width(font,text,length)<=budget)return;
+    if(lut_text_width(font,text,length)<=budget){if(nx_cpu_timing){nx_ui_fit_calls++;nx_ui_fit_us+=nx_cpu_us()-probe;}return;}
     const char ellipsis[]="\xe2\x80\xa6";
     float tail=lut_text_width(font,ellipsis,3);
     for(int cut=length;cut>0;){
@@ -1050,10 +1086,12 @@ static void lut_label_fit(char *text,size_t capacity,int budget,const struct nk_
         while(cut>0&&((unsigned char)text[cut]&0xc0)==0x80)cut--;
         if((size_t)cut+sizeof ellipsis<=capacity&&lut_text_width(font,text,cut)+tail<=budget){
             memcpy(text+cut,ellipsis,sizeof ellipsis);
+            if(nx_cpu_timing){nx_ui_fit_calls++;nx_ui_fit_us+=nx_cpu_us()-probe;}
             return;
         }
     }
     text[0]=0;
+    if(nx_cpu_timing){nx_ui_fit_calls++;nx_ui_fit_us+=nx_cpu_us()-probe;}
 }
 /* Split a UTF-8 label into up to two readable lines inside a wide HUD card,
  * keeping whole runes and preferring space boundaries before ellipsizing row 2. */
@@ -1755,9 +1793,8 @@ static void draw_lut_hud(void) {
             }
             lut_place(edge+12,271,right-edge-24,18);
             nk_label_colored(ctx,"◀ ▶ 调节参数     ▲ ▼ 切换项目",NK_TEXT_CENTERED,nk_rgb(142,158,176));
-            /* Three-cell footer: MENU 返回 / OK 保存 / CUSTOM 重置. */
             float cell_w=((right-edge)-2*8)/3;
-            const char *foot_labels[3]={"MENU 返回","OK 保存","CUSTOM 重置"};
+            const char *foot_labels[3]={"MENU 返回","OK 保存","重置"};
             for(int cell=0;cell<3;cell++){
                 lut_place(edge+cell*(cell_w+8),(float)height-52,cell_w,52);
                 struct nk_style_button foot=ctx->style.button;
@@ -1973,20 +2010,20 @@ static void draw_lut_hud(void) {
                 }
                 if(!total){lut_place(edge,96,right-edge,24);nk_label_colored(ctx,"暂无风格",NK_TEXT_CENTERED,text_dim);}
             }
-            /* Clean three-cell action bar anchored to the bottom of the window
-             * (y=174..220 in 224 px cards, y=294..340 in 344 px group menu). */
             float foot_y=(float)height-50.0f;
             struct nk_rect foot_bg=nk_layout_space_rect_to_screen(ctx,nk_rect(edge,foot_y,right-edge,46));
             nk_fill_rect(canvas,foot_bg,8,bar);
             nk_stroke_rect(canvas,foot_bg,8,1,edge_line);
-            float cell_w=((right-edge)-2*2)/3;
+            int cells=lut_hud_group_menu?3:4;
+            float cell_w=((right-edge)-(cells-1)*2)/cells;
             int can_tune=(selected>0&&lut_in_group(selected));
-            const char *foot_labels[3]={
+            const char *foot_labels[]={
                 lut_hud_group_menu?"[MENU] 返回卡片":"[MENU] 返回",
                 lut_hud_group_menu?"[OK] 确认分组":"[OK] 应用保存",
-                lut_hud_group_menu?"[▲▼◀▶] 选分组":(can_tune?"[Fn] 微调":"[Fn] 无微调")
+                lut_hud_group_menu?"[▲▼◀▶] 选分组":(can_tune?"[Fn] 微调":"[Fn] 无微调"),
+                "MOD 菜单"
             };
-            for(int cell=0;cell<3;cell++){
+            for(int cell=0;cell<cells;cell++){
                 float cxp=edge+cell*(cell_w+2);
                 if(cell)nk_fill_rect(canvas,nk_layout_space_rect_to_screen(
                     ctx,nk_rect(cxp-1,foot_y+8,1,30)),0,nk_rgba(120,132,148,110));
@@ -2013,6 +2050,7 @@ static void draw_lut_hud(void) {
                         dirty=1;
                     }else if(cell==0)lut_toolbar_activate(2);
                     else if(cell==1)lut_toolbar_activate(3);
+                    else if(cell==3)lut_toolbar_activate(4);
                     else if(selected>0&&lut_in_group(selected)){lut_hud_group_menu=0;lut_hud_toggle_drawer();}
                     else message("原厂直出无微调项");
                 }
@@ -2043,6 +2081,9 @@ static void draw_lut_hud(void) {
     nk_xlib_render(window,nk_rgba(0,0,0,0));nx_cpu_flush(display);
 }
 static void draw_lut_hud_carousel(void) {
+    long long probe_preset = nx_cpu_timing ? nx_cpu_us() : 0, probe_begin = 0, probe_gradient = 0,
+              probe_toolbar = 0, probe_cards = 0, probe_footer = 0, probe_tail = 0;
+    int probe_commands = 0;
     /* Only a real submit/apply or non-preview job covers the HUD; background
      * RAM hot-preview (6) and shutter restore (7) keep cards visible and live. */
     if(!lut_hud_leaving&&(queue.commit_requested||(child&&busy_kind!=6&&busy_kind!=7))){
@@ -2103,6 +2144,7 @@ static void draw_lut_hud_carousel(void) {
         struct nk_command_buffer *canvas=nk_window_get_canvas(ctx);
         int disabled=lut_leave_dialog||lut_hud_leaving||lut_hud_immersive;
         if(disabled)nk_widget_disable_begin(ctx);
+        if(nx_cpu_timing)probe_begin=nx_cpu_us();
         nk_layout_space_begin(ctx,NK_STATIC,(float)height,144);
         if(lut_carousel&&opacity>0&&!lut_hud_drawer&&!lut_hud_group_menu){
             struct nk_color top=nk_rgba(25,33,36,0);
@@ -2112,6 +2154,7 @@ static void draw_lut_hud_carousel(void) {
             nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,first,width,split-first)),top,top,mid,mid);
             nk_fill_rect_multi_color(canvas,lut_hud_rect(nk_rect(0,split,width,height-split)),mid,mid,bottom,bottom);
         }
+        if(nx_cpu_timing)probe_gradient=nx_cpu_us();
         if(opacity>0&&lut_hud_peek){
             const float y=8, h=42;
             struct nk_rect peek=lut_hud_rect(nk_rect(edge,y,right-edge,h));
@@ -2271,7 +2314,7 @@ static void draw_lut_hud_carousel(void) {
                 nk_label_colored(ctx,"◀ ▶ 调节参数     ▲ ▼ 切换项目",NK_TEXT_CENTERED,nk_rgb(142,158,176));
             }
             float cell_w=((right-edge)-2*8)/3;
-            const char *foot_labels[3]={"MENU 返回","OK 保存",slim?"Fn 收起":"CUSTOM 重置"};
+            const char *foot_labels[3]={"MENU 返回","OK 保存",slim?"Fn 收起":"重置"};
             for(int cell=0;cell<3;cell++){
                 lut_hud_place(edge+cell*(cell_w+8),(float)height-52,cell_w,52);
                 struct nk_style_button foot=ctx->style.button;
@@ -2409,6 +2452,7 @@ static void draw_lut_hud_carousel(void) {
                 if(nk_button_label(ctx,action_labels[2]))lut_toolbar_activate(0);
                 ctx->style.button=original;
             }
+            if(nx_cpu_timing)probe_toolbar=nx_cpu_us();
             if(lut_hud_group_menu){
                 /* Expanded 344 px translucent group grid supporting >20 groups cleanly
                  * with candidate-confirm focus semantics (move cursor vs applied). */
@@ -2528,6 +2572,7 @@ static void draw_lut_hud_carousel(void) {
                 }
                 if(!total){lut_place(edge,96,right-edge,24);nk_label_colored(ctx,"暂无风格",NK_TEXT_CENTERED,text_dim);}
             }
+            if(nx_cpu_timing)probe_cards=nx_cpu_us();
             float foot_y=(float)height-(slim?39.0f:lut_carousel?HUD_FOOT_INSET:50.0f);
             if(!lut_carousel){
                 struct nk_rect foot_bg=lut_hud_rect(nk_rect(edge,foot_y,right-edge,46));
@@ -2536,23 +2581,26 @@ static void draw_lut_hud_carousel(void) {
             }
             float cell_w=((right-edge)-2*2)/3;
             int can_tune=(selected>0&&lut_in_group(selected));
-            const char *foot_labels[3]={
+            const char *foot_labels[]={
                 lut_hud_group_menu?(lut_carousel?"MENU 返回":"[MENU] 返回卡片"):
                     (lut_carousel?"MENU 返回":"[MENU] 返回"),
                 lut_hud_group_menu?(lut_carousel?"OK 确认":"[OK] 确认分组"):
                     (lut_carousel?"OK 应用":"[OK] 应用保存"),
                 lut_hud_group_menu?(lut_carousel?"":"[▲▼◀▶] 选分组"):
-                    (lut_carousel?(can_tune?"Fn 微调":""):(can_tune?"[Fn] 微调":"[Fn] 无微调"))
+                    (lut_carousel?(can_tune?"Fn 微调":""):(can_tune?"[Fn] 微调":"[Fn] 无微调")),
+                "MOD 菜单"
             };
-            const float pill_w[]={132.0f,122.0f,107.0f};
-            for(int cell=0;cell<3;cell++){
+            const float pill_w[]={132.0f,122.0f,107.0f,112.0f};
+            int cells=lut_hud_group_menu?3:4;
+            for(int cell=0;cell<cells;cell++){
                 float cxp=edge+cell*(cell_w+2);
                 if(cell&&!lut_carousel)nk_fill_rect(canvas,lut_hud_rect(nk_rect(cxp-1,foot_y+8,1,30)),0,nk_rgba(120,132,148,110));
                 if(lut_carousel&&!foot_labels[cell][0])continue;
                 struct nk_style_button foot=ctx->style.button;
                 struct nk_rect chip={0};
                 if(lut_carousel){
-                    float chip_x=cell==0?edge:cell==2?right-pill_w[cell]:(width-pill_w[cell])*.5f;
+                    float chip_x=cell==0?edge:cell==2?right-pill_w[cell]:
+                        (width*(cell==3?.75f:.5f)-pill_w[cell]*.5f);
                     chip=lut_hud_rect(nk_rect(chip_x,foot_y,pill_w[cell],29));
                     nk_fill_rect(canvas,chip,14,bar);
                     nk_stroke_rect(canvas,chip,14,1,lut_hud_fade(nk_rgba(226,235,235,101),opacity));
@@ -2563,7 +2611,8 @@ static void draw_lut_hud_carousel(void) {
                 ctx->style.button.text_normal=ctx->style.button.text_hover=ctx->style.button.text_active=
                     lut_carousel?nk_rgba(0,0,0,0):(!lut_hud_group_menu&&cell==2&&!can_tune?text_dim:nk_rgb(236,242,250));
                 int hit=nk_button_label(ctx,foot_labels[cell]);
-                if(lut_carousel)lut_hud_key_label(canvas,chip,foot_labels[cell],hint_font,opacity);
+                if(cell==3)lut_hud_center_ink(canvas,chip,foot_labels[cell],hint_font,text);
+                else if(lut_carousel)lut_hud_key_label(canvas,chip,foot_labels[cell],hint_font,opacity);
                 ctx->style.button=foot;
                 if(hit){
                     if(lut_hud_group_menu){
@@ -2579,10 +2628,12 @@ static void draw_lut_hud_carousel(void) {
                         dirty=1;
                     }else if(cell==0)lut_toolbar_activate(2);
                     else if(cell==1)lut_toolbar_activate(3);
+                    else if(cell==3)lut_toolbar_activate(4);
                     else if(selected>0&&lut_in_group(selected)){lut_hud_group_menu=0;lut_hud_toggle_drawer();}
                     else message("原厂直出无微调项");
                 }
             }
+            if(nx_cpu_timing)probe_footer=nx_cpu_us();
         }
         if(badge_alpha>0){
             const char *name=lut_hud_carousel_name(selected);
@@ -2628,12 +2679,29 @@ static void draw_lut_hud_carousel(void) {
     nk_style_set_font(ctx,saved_font);
     ctx->style.window.padding=saved_padding;
     ctx->style.window.group_padding=saved_group_padding;
+    if(nx_cpu_timing){
+        probe_tail=nx_cpu_us();
+        {
+            const struct nk_command *probe_cmd;
+            nk_foreach(probe_cmd,&xlib.ctx)probe_commands++;
+        }
+        fprintf(stderr,"PANEL_UI total_us=%llu preset_us=%llu gradient_us=%llu toolbar_us=%llu "
+            "cards_us=%llu footer_us=%llu tail_us=%llu measure_calls=%llu commands=%d glyph_raster=%llu glyph_us=%llu runes=%llu fit_calls=%llu fit_us=%llu\n",
+            probe_tail-probe_preset,probe_begin-probe_preset,probe_gradient-probe_begin,
+            probe_toolbar-probe_gradient,probe_cards-probe_toolbar,probe_footer-probe_cards,
+            probe_tail-probe_footer,nx_cpu_measure_calls,probe_commands,
+            nx_cpu_glyph_rasterized,nx_cpu_glyph_us,nx_cpu_measure_runes,nx_ui_fit_calls,nx_ui_fit_us);
+        nx_cpu_measure_calls=nx_cpu_glyph_rasterized=nx_cpu_glyph_us=0;
+        nx_cpu_measure_runes=nx_ui_fit_calls=nx_ui_fit_us=0;
+    }
     /* The HUD is the translucent surface: clear to premultiplied transparent
      * so every damage box drops the old frame instead of stacking another
      * layer of blended black on it. */
     nx_cpu_render(window,nk_rgba(0,0,0,0),lut_carousel);nx_cpu_flush(display);
 }
+#include "nxui_lut_fullpage.h"
 static void draw_lut_panel(void) {
+    if(lut_full_minimal){draw_lut_full_minimal();return;}
     if(lut_hud){
         if(lut_carousel)draw_lut_hud_carousel();
         else draw_lut_hud();
@@ -2689,6 +2757,46 @@ static void draw_lut_panel(void) {
             ctx->style.button=category_button;
         }
         lut_place(right-40,50,40,38);if(nk_button_label(ctx,"›")){lut_tab_start+=visible;if(lut_tab_start>ng-visible)lut_tab_start=ng-visible;dirty=1;}
+        if(!lut_reference_sample){
+            /* Classic fullscreen with the sample switched off: the sample is
+             * neither decoded nor drawn, and the list/tune area owns the full
+             * usable width. The header and group tabs are unchanged. */
+            lut_ensure_filtered();int total=lut_filtered_count;
+            if(lut_list_open){
+                if(lut_list_cursor>=total)lut_list_cursor=total?total-1:0;
+                int first=lut_list_cursor-3;if(first<0)first=0;if(first>total-6)first=total>6?total-6:0;
+                for(int j=0;j<6&&first+j<total;j++){
+                    int index=lut_filtered[first+j];
+                    snprintf(line,sizeof line,"%s%s",lut_favorite[index]?"★ ":"",recipes[index].label);
+                    lut_place(24,100+j*46,right-24,42);
+                    if(lut_button(line,selected==index)){lut_toolbar_focus=-1;lut_category_focus=0;lut_list_cursor=first+j;choose(index);dirty=1;}
+                }
+                if(!total){lut_place(24,120,right-24,44);nk_label_colored(ctx,"暂无风格",NK_TEXT_LEFT,nk_rgb(162,174,190));}
+            }else{
+                float col_w=(right-36)/2;
+                for(int field=0;field<8;field++){
+                    int col=field/4,row=field%4;
+                    lut_slider_row(field,24+col*(col_w+12),100+row*50,col_w);
+                }
+            }
+            lut_place(24,398,104,40);if(nk_button_label(ctx,"上一款"))lut_step(-1);
+            lut_place(136,398,104,40);
+            if(lut_button(lut_list_open?"微调":"列表",lut_list_open))lut_toggle_view();
+            lut_place(248,398,104,40);if(nk_button_label(ctx,"下一款"))lut_step(1);
+            lut_place(360,398,104,40);
+            if(nk_button_label(ctx,selected?(lut_favorite[selected]?"已收藏":"收藏"):"原厂拍摄"))lut_toggle_favorite();
+            lut_place(472,398,104,40);
+            if(nk_button_label(ctx,"重置当前")&&!child&&!queue.commit_requested&&selected){memset(&lut_tune,0,sizeof lut_tune);lut_strength=100;lut_draft=1;lut_reference_dirty=dirty=1;}
+            const struct nk_user_font *main_font=ctx->style.font;
+            nk_style_set_font(ctx,panel_hint_font());
+            if(lut_submit_failed||lut_favorite_notice){
+                lut_place(24,444,right-170,22);
+                nk_label_colored(ctx,status,NK_TEXT_LEFT,nk_rgb(158,171,188));
+            }
+            lut_place(right-120,398,120,30);
+            if(nk_button_label(ctx,"MOD 菜单"))lut_toolbar_activate(4);
+            nk_style_set_font(ctx,main_font);
+        }else{
         lut_place(0,100,308,180);
         nk_image(ctx,nk_image_ptr(&lut_reference));
         lut_place(0,284,308,46);nk_label_wrap(ctx,selected?recipes[selected].label:"LUT 已关闭 · 原厂拍摄");
@@ -2715,14 +2823,17 @@ static void draw_lut_panel(void) {
         }
         const struct nk_user_font *main_font=ctx->style.font;
         nk_style_set_font(ctx,panel_hint_font());
-        lut_place(338,444,right-338,30);
+        lut_place(338,444,right-472,30);
         /* Favorite feedback uses its own notice flag so a card-write problem
          * is visible without being misread as a LUT submission failure. */
         nk_label_colored(ctx,(lut_submit_failed||lut_favorite_notice)?status:lut_toolbar_focus>=0?"左右／转盘选择  OK操作  ↓分组":lut_category_focus?"左右切组  ↑开关  ↓回列表":lut_list_open?(lut_list_cursor?"↑↓选风格  OK应用  Fn微调":"↑选分组  再↑开关  Fn微调"):"↑↓选项  转盘调整  Fn保存回列表",NK_TEXT_LEFT,nk_rgb(158,171,188));
         static const char *scenes[]={"人像","街景","风景"};
         snprintf(line,sizeof line,"%s·%s  点按切图／按住原图",lut_reference_original?"原图":"参考",scenes[lut_reference_scene]);
         lut_place(0,436,308,32);nk_label_wrap(ctx,line);
+        lut_place(right-120,437,120,32);
+        if(nk_button_label(ctx,"MOD 菜单"))lut_toolbar_activate(4);
         nk_style_set_font(ctx,main_font);
+        }
         nk_layout_space_end(ctx);
         if(lut_leave_dialog||child)nk_widget_disable_end(ctx);
     }

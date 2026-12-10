@@ -1,9 +1,7 @@
-button|预览状态|preview-status
+button|机身服务状态|status
 button|开启/关闭 Telnet|telnet-toggle
 button|显示 Telnet 密码|telnet-password
-button|同步当前 LUT|preview-sync
-button|保存预览诊断|preview-diag-export
-button|关闭预览并保存诊断|preview-restore
-button|机身服务状态|status
-button|停用下次自动启动|disable-autostart
-button|恢复下次自动启动|enable-autostart
+button|导出诊断日志|preview-diag-export
+button|关闭取景预览|preview-restore
+button|停用下次开机启动|disable-autostart
+button|恢复下次开机启动|enable-autostart

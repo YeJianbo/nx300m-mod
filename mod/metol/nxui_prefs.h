@@ -3,9 +3,10 @@ static const char *nx_ui_data_root(void) {
     const char *data=getenv("NX300M_MOD_SOURCE_ROOT");return data&&*data?data:root;
 }
 /* LUT panel layout preference: 0 = classic full panel (default), 1 = the
- * experimental floating horizontal-card HUD. A missing file, a symlink, a
- * non-regular file or any value other than exactly "0\n"/"1\n" reads as 0:
- * a damaged record must never silently enlarge the panel into HUD mode. */
+ * floating horizontal-card HUD, 2 = the fullscreen live carousel. A missing
+ * file, a symlink, a non-regular file or any value other than exactly
+ * "0\n"/"1\n"/"2\n" reads as 0: a damaged record must never silently change
+ * the panel into a live/translucent mode. */
 static int nx_ui_pref_read_layout(void) {
     char path[NXUI_PATH];
     const char *data=nx_ui_data_root();
@@ -24,19 +25,20 @@ static int nx_ui_pref_read_layout(void) {
         used+=(size_t)n;
     }
     close(fd);
-    if(used==2&&bytes[0]=='1'&&bytes[1]=='\n')return 1;
+    if(used==2&&bytes[1]=='\n'&&(bytes[0]=='0'||bytes[0]=='1'||bytes[0]=='2'))return bytes[0]-'0';
     return 0;
 }
-static int nx_ui_pref_read_hud_motion(void) {
+static int nx_ui_pref_read_switch(const char *name,int fallback) {
     char path[NXUI_PATH], value[3];
-    if(snprintf(path,sizeof path,"%s/.state/lut-hud-motion",nx_ui_data_root())>=(int)sizeof path)return 1;
+    if(snprintf(path,sizeof path,"%s/.state/%s",nx_ui_data_root(),name)>=(int)sizeof path)return fallback;
     int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
-    if(fd<0)return 1;
+    if(fd<0)return fallback;
     struct stat64 st;
     ssize_t n=0;
     if(!__fxstat64(3,fd,&st)&&S_ISREG(st.st_mode))n=read(fd,value,sizeof value);
     close(fd);
-    return !(n==2&&value[0]=='0'&&value[1]=='\n');
+    if(n==2&&value[1]=='\n'&&(value[0]=='0'||value[0]=='1'))return value[0]=='1';
+    return fallback;
 }
 static enum nx_hud_theme nx_ui_pref_read_hud_theme(void) {
     char path[NXUI_PATH], value[3];

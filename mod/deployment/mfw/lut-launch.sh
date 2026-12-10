@@ -18,6 +18,7 @@ operation=${1:-inspect}
 case $operation in inspect|launch) ;; *) fail 'use inspect or launch' ;; esac
 ROOT=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 MODULE=$ROOT/lib/lut_port.so
+LCD_CAPTURE=$ROOT/lib/lcd-capture.so
 ENGINE=$ROOT/bin/lut_engine.arm
 APP=/usr/bin/di-camera-app-nx300
 
@@ -111,6 +112,12 @@ cp "$MODULE" "$runtime/lut_port.so" && cmp -s "$MODULE" "$runtime/lut_port.so" |
 cp "$ENGINE" "$runtime/lut_engine.arm" && cmp -s "$ENGINE" "$runtime/lut_engine.arm" || fail 'RAM engine copy differs'
 chmod 400 "$runtime/lut_port.so"
 chmod 500 "$runtime/lut_engine.arm"
+preload_libs=$runtime/lut_port.so
+if [ -s "$LCD_CAPTURE" ] && [ ! -L "$LCD_CAPTURE" ]; then
+    cp "$LCD_CAPTURE" "$runtime/lcd-capture.so" && cmp -s "$LCD_CAPTURE" "$runtime/lcd-capture.so" || fail 'RAM LCD observer copy differs'
+    chmod 400 "$runtime/lcd-capture.so"
+    preload_libs="$preload_libs:$runtime/lcd-capture.so"
+fi
 app_inode=$(stat -L -c '%d:%i' "$APP") || fail 'cannot inspect original executable'
 module_inode=$(stat -c '%i' "$runtime/lut_port.so") || fail 'cannot inspect RAM adapter'
 [ -z "$(camera_processes)" ] || fail 'camera appeared; launch cancelled'
@@ -122,7 +129,7 @@ deadline=$((started_at+20))
 (
     exec 8>&-
     unset HIB LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH NX300M_MOD_SOURCE_ROOT NX300M_MOD_SOURCE_ID
-    export DISPLAY=${DISPLAY:-:0} NX300M_MOD_ROOT="$ROOT" LD_PRELOAD="$runtime/lut_port.so"
+    export DISPLAY=${DISPLAY:-:0} NX300M_MOD_ROOT="$ROOT" LD_PRELOAD="$preload_libs"
     cd "$runtime" || exit 1
     exec "$APP" </dev/null >"$runtime/camera.log" 2>&1
 ) &

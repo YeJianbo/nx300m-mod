@@ -22,9 +22,27 @@ export NX300M_MOD_SOURCE_ROOT NX300M_MOD_SOURCE_ID
 feedback() {
     text=$1
     note "lut cycle feedback: $text"
+    lifetime=${2:-650}
+    # Prefer the launcher beside this script: from the RAM stage the panel
+    # binaries are hard-linked instead of copied and compared from SD.
+    panel_script=$ROOT/lut-panel.sh
+    script_dir=
+    case $0 in
+        */*) script_dir=$(CDPATH= cd -P "${0%/*}" 2>/dev/null && pwd -P) || script_dir= ;;
+    esac
+    if [ -n "$script_dir" ] && [ -f "$script_dir/lut-panel.sh" ]; then
+        panel_script=$script_dir/lut-panel.sh
+        case $script_dir in
+            */runtime)
+                if [ -z "${NX300M_MFW_RAM_BASE:-}" ]; then
+                    NX300M_MFW_RAM_BASE=${script_dir%/runtime}
+                    export NX300M_MFW_RAM_BASE
+                fi
+                ;;
+        esac
+    fi
     # Feedback is read-only: do not reload the hook or overwrite panel backup.
-    if ! NXUI_LOCK_TAG=-flash NXUI_LUT_NOTICE="$text" NX300M_MOD_SOURCE_ROOT="$ROOT" \
-        /bin/sh "$ROOT/lut-panel.sh" --dry-run --lifetime-ms 650; then
+    if ! NXUI_LOCK_TAG=-flash NXUI_LUT_NOTICE="$text" NX300M_MOD_SOURCE_ROOT="$ROOT" /bin/sh "$panel_script" --dry-run --lifetime-ms "$lifetime"; then
         note 'lut cycle: feedback panel unavailable'
         printf 'NX300M LUT: %s (feedback panel unavailable)\n' "$text" >&2
     fi
@@ -61,6 +79,15 @@ catalogue=$ROOT/looks.txt
 [ ! -r "$ROOT/looks-cycle.txt" ] || catalogue=$ROOT/looks-cycle.txt
 favorites=$ROOT/.state/lut-favorites
 if [ -s "$favorites" ] && [ ! -L "$favorites" ]; then catalogue=$ROOT/looks.txt; fi
+cache_keys=/var/run/nx300m-lut-cycle-keys
+cache_sig=/var/run/nx300m-lut-cycle-keys.sig
+sig="$catalogue $(stat -c '%s:%Y' "$catalogue" 2>/dev/null) $(stat -c '%s:%Y' "$favorites" 2>/dev/null) $(stat -c '%d:%i:%Y' "$ROOT/looks" 2>/dev/null)"
+use_cache=0
+if [ -s "$cache_keys" ] && [ "$(cat "$cache_sig" 2>/dev/null)" = "$sig" ]; then
+    use_cache=1
+    cp "$cache_keys" "$keys"
+fi
+if [ "$use_cache" = 0 ]; then
 {
     while IFS= read -r line; do
         key=${line%%|*}
@@ -74,6 +101,9 @@ if [ -s "$favorites" ] && [ ! -L "$favorites" ]; then
     awk 'NR==FNR { fav[$1]=1; next } fav[$1]' "$favorites" "$keys" > "$keys.favorites"
     if [ -s "$keys.favorites" ]; then mv "$keys.favorites" "$keys"; else rm -f "$keys.favorites"; fi
 fi
+    cp "$keys" "$cache_keys" 2>/dev/null || :
+    echo "$sig" > "$cache_sig" 2>/dev/null || :
+fi
 next=$(awk -v cur="$current" '
     { keys[NR] = $1 }
     END {
@@ -85,6 +115,12 @@ rm -f "$keys"
 [ -n "$next" ] || { note 'lut cycle: catalogue is empty'; exit 1; }
 # The engine loads a real look on demand. Off must never preload the adapter.
 note "lut cycle: $current -> $next strength=$strength"
+label=$(awk -F'|' -v k="$next" '$1==k{print $2; exit}' "$ROOT/looks.txt" 2>/dev/null || :)
+[ -n "$label" ] || label=$next
+# Show the target look at once with a neutral label while the engine
+# applies it. The result feedback below stays synchronous for the
+# warning/failure outcomes this flash must not claim.
+( feedback "$label" 400 ) &
 result=0
 output=$(NX300M_MOD_ROOT="$ROOT" "$engine" apply "$next" "$strength" 2>&1) || result=$?
 printf '%s\n' "$output"
@@ -97,15 +133,14 @@ case $result in
 esac
 # Show which look is active: flash the panel over the viewfinder briefly.
 # It highlights the current selection and closes itself; best effort only.
-label=$(awk -F'|' -v k="$next" '$1==k{print $2; exit}' "$ROOT/looks.txt" 2>/dev/null || :)
-[ -n "$label" ] || label=$next
 note "lut cycle flash: $label"
 case $output in
     *PERSIST-WARNING*) feedback "$label · 未保存到卡，仅本次有效" ;;
     *LUT_DISABLED*) feedback 'LUT 已关闭 · 原厂拍摄' ;;
-    *) feedback "$label · 已保存，等待原厂 LUT 重载" ;;
+    *) : ;;
 esac
 # rc 6 means the look is staged and the preview sync was deferred to the
 # boot worker: from the user's perspective the cycle succeeded.
 [ "$result" -eq 6 ] && result=0
 exit "$result"
+

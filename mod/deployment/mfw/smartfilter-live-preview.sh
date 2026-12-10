@@ -10,9 +10,33 @@ command=${1:-status}
 [ "$#" -le 1 ] || fail 'unexpected arguments'
 case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
+    panel-session|panel-enable|panel-pause) ;;
     probe-once|test-identity) command=probe-once ;;
     enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, stock, status, stop, restore, diag-export or probe-once' ;;
+esac
+panel_scope=
+panel_owner=/var/run/nx300m-panel-preview-owner
+case $command in
+    panel-session)
+        NX300M_SF_PANEL_LEASE=$$
+        export NX300M_SF_PANEL_LEASE
+        rc=0
+        /bin/sh "$0" panel-enable </dev/null || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            # EOF also handles an abrupt UI exit.
+            IFS= read -r unused || :
+        fi
+        for attempt in 1 2 3; do
+            /bin/sh "$0" panel-pause </dev/null && exit "$rc"
+            [ "$attempt" = 3 ] || sleep 1
+        done
+        fail '面板预览未恢复' ;;
+    panel-enable|panel-pause)
+        case ${NX300M_SF_PANEL_LEASE:-} in ''|*[!0-9]*) fail 'panel preview lease required' ;; esac
+        if [ "$command" = panel-enable ]; then panel_scope=start; command=enable-s2
+        else panel_scope=stop; command=pause
+        fi ;;
 esac
 # Native sync fast path: one ARM process owns the source/backend/selection
 # checks, reusable RAM job, table copy, camera identity and loader watchdog.
@@ -125,13 +149,18 @@ backend_value() {
     fi
 }
 backend_value
+panel_owns_preview() {
+    [ -f "$panel_owner" ] && [ ! -L "$panel_owner" ] &&
+        IFS= read -r owned_by < "$panel_owner" && [ "$owned_by" = "${NX300M_SF_PANEL_LEASE:-}" ]
+}
+[ "$panel_scope" != stop ] || panel_owns_preview || exit 0
 # Pause is often called when preview is already stopped (for example the LUT
 # engine's disable path after a previous pause, or a repeated panel toggle).
 # Starting the identity scan, private job and loader would ptrace-stop every
 # camera thread for a no-op (about 235 ms). Serialize this decision with enable
 # through the same preview lock, then return without touching the target. A
 # backend marker or unresolved guard still takes the full stop path.
-if [ "$command" = pause ] && [ -z "$value" ] &&
+if [ "$command" = pause ] && [ "$panel_scope" != stop ] && [ -z "$value" ] &&
    [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
     [ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
     exec 9>/tmp/nx300m-smartfilter-preview.lock
@@ -217,7 +246,10 @@ if [ -e "$fps_pref" ]; then
 fi
 # Before the preview lock: the engine owns the selection lock, and its normal
 # sync callback acquires the preview lock in that order. Do not recurse here.
-if [ "$command" = enable-s2 ]; then
+if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ]; then
+    if [ -f "$source_root/.state/lut-panel-preview" ] &&
+       IFS= read -r panel_only < "$source_root/.state/lut-panel-preview" &&
+       [ "$panel_only" = 1 ]; then fail '已启用仅面板内预览'; fi
     engine=$HERE/bin/lut_engine.arm
     [ -f "$engine" ] && [ ! -L "$engine" ] && [ -x "$engine" ] || fail 'LUT selection backend unavailable'
     activate_rc=0
@@ -235,6 +267,20 @@ if [ -e "$guard" ] || [ -L "$guard" ]; then
     case $open_diagnostic:$command in 1:restore|1:stop|1:pause) ;; *) fail 'previous operation is unresolved' ;; esac
 fi
 backend_value
+case $panel_scope in
+    start)
+        [ -z "$value" ] && [ ! -e "$panel_owner" ] && [ ! -L "$panel_owner" ] ||
+            fail '已有取景预览'
+        # Own partial startup too, so this session can restore on failure.
+        (set -C; printf '%s\n' "$NX300M_SF_PANEL_LEASE" > "$panel_owner") ||
+            fail 'cannot register panel preview' ;;
+    stop) panel_owns_preview || exit 0 ;;
+    *)
+        case $command in
+            enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|stock)
+                [ ! -e "$panel_owner" ] && [ ! -L "$panel_owner" ] || fail '面板预览正在使用' ;;
+        esac ;;
+esac
 if [ "$command" = sync ]; then
     [ "$value" = smartfilter ] || fail 'continuous S2 was stopped before sync'
 fi
@@ -407,7 +453,7 @@ if [ "$rc" -eq 76 ]; then
     # synced preview that never happened (2026-11-19 acceptance A2/A3). Pass
     # the honest 76 through only to the engine; ordinary controls keep the
     # original success exit for the BUSY_PENDING panel message.
-    [ "${NX300M_SF_ENGINE_SYNC:-}" != 1 ] || exit 76
+    [ "${NX300M_SF_ENGINE_SYNC:-}" != 1 ] && [ -z "$panel_scope" ] || exit 76
     exit 0
 fi
 if [ "$rc" -ne 0 ]; then
@@ -482,6 +528,7 @@ case $command in
         # user preview change: stop the hardware path but keep the saved
         # preference untouched so re-applying a LUT restores it.
         [ "$value" != smartfilter ] || rm -f "$backend"
+        [ "$panel_scope" != stop ] || rm -f "$panel_owner"
         printf '预览已随 LUT 关闭暂停；预览偏好保留。\n' ;;
     stock|enable-s2-stock) printf 'S2 原样请求已提交；没有应用非零 LUT。\n' ;;
 esac
@@ -490,9 +537,15 @@ case $command in
     stop|restore) preference=0 ;;
     *) preference= ;;
 esac
-if [ -n "$preference" ]; then
+if [ -n "$preference" ] && [ -z "$panel_scope" ]; then
     "$HERE/bin/lut_engine.arm" save-preview "$preference" ||
         printf 'PERSIST-WARNING 预览已切换，但开机偏好未保存。\n' >&2
+fi
+if [ -n "$panel_scope" ]; then
+    # These calls finish synchronously and run on every panel visit.
+    rm -f "$job/launcher" "$job/loader.arm" "$job/blob.bin" "$job/collector.sh" \
+          "$job/table.d4lut" "$job/control.json" "$job/control.stderr"
+    rmdir "$job" 2>/dev/null || :
 fi
 if [ "$open_diagnostic:$command" = 1:test-monochrome-timing ]; then
     # Publish the backend before transferring the wrapper's preview lease.
