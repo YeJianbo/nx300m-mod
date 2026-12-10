@@ -184,3 +184,4 @@ tools/recipe_style.py
 tools/wsl_paths.py
 tools/chroma_style.py
 tools/session_stock.py
+tools/build_hook_modules.py
