@@ -32,10 +32,15 @@ struct nx_sf_ipcs {
     struct nx_sf_ipcs_api api;
     struct nx_sf_bridge *bridge;
     unsigned held, opened, touched;
+    unsigned tex_frames, tex_failures;
     unsigned char saved_switch[NX_SF_ADE_SWITCHES];
     unsigned transactions, uploads, operations, reloads, busy, failures;
     int last_error;
     struct nx_sft_record *(*trace_current)(void);
+#ifdef NX_SFR_SESSION
+    unsigned tex_width, tex_height, tex_stride, tex_done_us, tex_publishes;
+    unsigned tex_compute_us, tex_compute_max_us, tex_publish_us, tex_publish_max_us;
+#endif
 };
 
 int nx_sf_ipcs_init(struct nx_sf_ipcs *, const struct nx_sf_ipcs_api *, struct nx_sf_bridge *);
@@ -43,5 +48,5 @@ int nx_sf_ipcs_begin(void *);
 int nx_sf_ipcs_render(void *, void *, const unsigned short *);
 int nx_sf_ipcs_restore(void *);
 void nx_sf_ipcs_end(void *);
-int nx_sf_ipcs_passthrough(void *, void *);
+int nx_sf_ipcs_passthrough(void *, void *, unsigned fx);
 #endif

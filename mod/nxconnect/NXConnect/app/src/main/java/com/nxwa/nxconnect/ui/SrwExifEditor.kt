@@ -61,8 +61,11 @@ internal object SrwExifEditor {
             String(value(file, it, order), Charsets.US_ASCII).trimEnd('\u0000', ' ')
         }.orEmpty()
         val model = text(0x110).uppercase().replace(Regex("[^A-Z0-9]"), "")
-        require(text(0x10f).uppercase().startsWith("SAMSUNG") && model in setOf("NX300", "NX300M", "SAMSUNGNX300", "SAMSUNGNX300M")) {
-            "当前仅支持 NX300／NX300M 的 SRW 镜头信息写入"
+        require(text(0x10f).uppercase().startsWith("SAMSUNG") && model in setOf(
+            "NX300", "NX300M", "SAMSUNGNX300", "SAMSUNGNX300M",
+            "NX500", "NX500M", "SAMSUNGNX500", "SAMSUNGNX500M",
+        )) {
+            "当前仅支持 NX300／NX300M／NX500／NX500M 的 SRW 镜头信息写入"
         }
         val index = root.indexOfFirst { it.tag == 0x8769 }
         require(index >= 0 && root[index].type == 4 && root[index].count == 1L) { "SRW 缺少有效 EXIF 目录" }

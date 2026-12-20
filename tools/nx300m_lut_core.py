@@ -135,6 +135,8 @@ def _parse_vlt_text(text: str) -> Lut3D:
         values.append(tuple(float(value) for value in tokens))
     if size is None or len(values) != size ** 3:
         raise LutError('incomplete VLT 3D LUT')
+    if any(not math.isfinite(value) for row in values for value in row):
+        raise LutError('VLT LUT contains a non-finite value')
     maximum = max(abs(value) for row in values for value in row)
     if maximum <= 1.0001:
         divisor = 1.0
@@ -183,7 +185,7 @@ def _zip_lut_entries(archive: zipfile.ZipFile):
         base = unquote(name.rsplit('/', 1)[-1])
         if entry.is_dir() or base.startswith('._') or '__MACOSX/' in name:
             continue
-        if base.casefold().endswith(('.cube', '.vlt')) and entry.file_size >= 1000:
+        if base.casefold().endswith(('.cube', '.vlt')) and entry.file_size > 0:
             yield entry, base
 
 
@@ -213,6 +215,8 @@ def native_table_to_lut(path: Path, *, title: str = '', style: str | None = None
     words = struct.unpack('<2190H', data)
     if any(words[i] for i in (729, 1459, 2189)):
         raise LutError('NX300M native table pad word is nonzero')
+    if any(word > 1023 for word in words):
+        raise LutError('NX300M native table sample exceeds 10 bits')
     table = np.empty((9, 9, 9, 3), dtype=np.float32)
     for r in range(9):
         for g in range(9):

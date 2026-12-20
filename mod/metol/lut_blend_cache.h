@@ -92,6 +92,57 @@ static void nx_blend_compose(const uint16_t *m,const uint16_t *factory,uint16_t 
     out[729]=out[1459]=out[2189]=0;
 }
 
+static int nx_blend_read_full(int fd,void *buffer,size_t size) {
+    unsigned char *out=buffer;size_t got=0;
+    while(got<size) {
+        ssize_t n=read(fd,out+got,size-got);
+        if(n>0)got+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else return 0;
+    }
+    unsigned char extra;
+    for(;;) {
+        ssize_t n=read(fd,&extra,1);
+        if(n==0)return 1;
+        if(n<0&&errno==EINTR)continue;
+        return 0;
+    }
+}
+static int nx_blend_write_full(int fd,const void *data,size_t size) {
+    const unsigned char *p=data;size_t put=0;
+    while(put<size) {
+        ssize_t n=write(fd,p+put,size-put);
+        if(n>0)put+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else return 0;
+    }
+    return 1;
+}
+/* Remove only generator-owned files from a corrupt cache directory, then the
+ * directory itself. Foreign content is preserved and reported as failure. */
+static int nx_blend_remove_corrupt(const char *directory) {
+    static const char *const owned[]={"blend.txt","table.d4lut","table-stock3d.d4lut"};
+    int fd=open(directory,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);if(fd<0)return 0;
+    DIR *inside=fdopendir(fd);
+    if(!inside){close(fd);return 0;}
+    int ok=1;
+    struct dirent *file;
+    while((file=readdir(inside))) {
+        if(!strcmp(file->d_name,".")||!strcmp(file->d_name,".."))continue;
+        int known=0;
+        for(unsigned k=0;k<sizeof owned/sizeof *owned;k++)if(!strcmp(file->d_name,owned[k]))known=1;
+        if(!known){ok=0;break;}
+    }
+    if(ok) {
+        rewinddir(inside);
+        while((file=readdir(inside))) {
+            if(!strcmp(file->d_name,".")||!strcmp(file->d_name,".."))continue;
+            if(unlinkat(dirfd(inside),file->d_name,0)&&errno!=ENOENT){ok=0;break;}
+        }
+    }
+    closedir(inside);
+    return ok&&!rmdir(directory);
+}
 static int nx_blend_cache_name_valid(const char *name) {
     if(strlen(name)!=25||strncmp(name,"nx-blend-",9))return 0;
     for(int i=9;i<25;i++)if(!((name[i]>='0'&&name[i]<='9')||(name[i]>='a'&&name[i]<='f')))return 0;
@@ -305,26 +356,32 @@ static inline int nx_blend_cache(const char *id_a,const char *id_b,unsigned perc
          * content: a hash collision, a truncated write or foreign content
          * fails instead of aliasing another recipe. */
         const uint16_t *expected[2]={m,c};
-        for(int k=0;k<2;k++) {
+        int hit=1;
+        for(int k=0;k<2&&hit;k++) {
             snprintf(file,sizeof file,"%s/%s",directory,k?"table-stock3d.d4lut":"table.d4lut");
-            int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0)return 5;
+            int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0){hit=0;break;}
             uint16_t check[2190];
-            int ok=read(fd,check,4380)==4380 && read(fd,&st,1)==0 && !memcmp(check,expected[k],4380);
-            close(fd);if(!ok)return 5;
+            hit=nx_blend_read_full(fd,check,4380)&&!memcmp(check,expected[k],4380);
+            close(fd);
         }
-        snprintf(file,sizeof file,"%s/blend.txt",directory);
-        int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0)return 5;
-        char check[sizeof recipe];
-        size_t got=0;
-        while(got<recipe_size) {
-            ssize_t n=read(fd,check+got,recipe_size-got);
-            if(n<=0)break;
-            got+=(size_t)n;
+        if(hit) {
+            snprintf(file,sizeof file,"%s/blend.txt",directory);
+            int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0)hit=0;
+            else {
+                char check[sizeof recipe];
+                hit=nx_blend_read_full(fd,check,recipe_size)&&!memcmp(check,recipe,recipe_size);
+                close(fd);
+            }
         }
-        int ok=got==recipe_size && read(fd,check,1)==0 && !memcmp(check,recipe,recipe_size);
-        close(fd);if(!ok)return 5;
+        if(!hit) {
+            /* A truncated or colliding cache directory used to fail this
+             * recipe forever. Remove only our own files and recompose. */
+            if(!nx_blend_remove_corrupt(directory))return 5;
+            goto compose;
+        }
     } else {
-        if(errno!=ENOENT)return 4;
+compose:
+        if(nx_blend_lstat(directory,&st)||errno!=ENOENT)return 4;
         snprintf(temp,sizeof temp,"%s/looks/.nx-blend-%ld",root,(long)getpid());
         if(mkdir(temp,0700))return 4;
         int ok=1;
@@ -332,7 +389,7 @@ static inline int nx_blend_cache(const char *id_a,const char *id_b,unsigned perc
             snprintf(file,sizeof file,"%s/%s",temp,k?"table-stock3d.d4lut":"table.d4lut");
             int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
             if(fd<0){ok=0;break;}
-            if(write(fd,k?(void *)c:(void *)m,4380)!=4380||fsync(fd))ok=0;
+            if(!nx_blend_write_full(fd,k?(void *)c:(void *)m,4380)||fsync(fd))ok=0;
             if(close(fd))ok=0;
         }
         if(ok) {
@@ -340,7 +397,7 @@ static inline int nx_blend_cache(const char *id_a,const char *id_b,unsigned perc
             int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
             if(fd<0)ok=0;
             else {
-                if(write(fd,recipe,recipe_size)!=((ssize_t)recipe_size)||fsync(fd))ok=0;
+                if(!nx_blend_write_full(fd,recipe,recipe_size)||fsync(fd))ok=0;
                 if(close(fd))ok=0;
             }
         }

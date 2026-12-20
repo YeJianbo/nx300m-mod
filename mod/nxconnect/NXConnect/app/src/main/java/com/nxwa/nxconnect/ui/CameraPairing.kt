@@ -188,10 +188,23 @@ class CameraPairing(private val activity: AppCompatActivity,
                     WifiScanSecurity.PERSONAL -> {
                         awaitingInput=true
                         val input=EditText(activity).apply { hint="相机显示的 WLAN 密码";inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD;setSingleLine() }
-                        NxDialogBuilder(activity).setTitle(wifi.SSID).setIcon(R.drawable.ic_wifi).setView(input)
-                            .setPositiveButton("连接") { _,_-> awaitingInput=false;join(wifi.SSID,input.text.toString(),isWpa3Only(wifi.capabilities)) }
+                        val dialog=NxDialogBuilder(activity).setTitle(wifi.SSID).setIcon(R.drawable.ic_wifi).setView(input)
+                            .setPositiveButton("连接", null)
                             .setNegativeButton("取消") { _,_-> awaitingInput=false;failed();status("已取消 WLAN 连接") }
-                            .setOnCancelListener { awaitingInput=false;failed();status("已取消 WLAN 连接") }.show()
+                            .setOnCancelListener { awaitingInput=false;failed();status("已取消 WLAN 连接") }.create()
+                        dialog.setOnShowListener {
+                            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                                val password=input.text.toString()
+                                if(!isValidWpaPassphrase(password)) {
+                                    input.error="请输入 8–63 位非空白密码"
+                                    return@setOnClickListener
+                                }
+                                awaitingInput=false
+                                dialog.dismiss()
+                                join(wifi.SSID,password,isWpa3Only(wifi.capabilities))
+                            }
+                        }
+                        dialog.show()
                     }
                     WifiScanSecurity.OPEN -> join(wifi.SSID,"",false)
                     WifiScanSecurity.UNSUPPORTED -> {
@@ -223,7 +236,14 @@ class CameraPairing(private val activity: AppCompatActivity,
         val manager=activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         if(!manager.isWifiEnabled) {
             NxDialogBuilder(activity).setTitle("开启 WLAN").setMessage("开启 WLAN 后即可查找相机。")
-                .setPositiveButton("开启") { _,_-> activity.startActivity(Intent(android.provider.Settings.Panel.ACTION_WIFI)) }.setNegativeButton("取消",null).show()
+                .setPositiveButton("开启") { _,_->
+                    val action = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        "android.settings.panel.action.WIFI"
+                    } else {
+                        android.provider.Settings.ACTION_WIFI_SETTINGS
+                    }
+                    activity.startActivity(Intent(action))
+                }.setNegativeButton("取消",null).show()
             failed()
             return
         }

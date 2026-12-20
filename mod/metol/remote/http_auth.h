@@ -117,7 +117,7 @@ static int nx_auth_configure(const char *operation) {
         if(snprintf(path,sizeof path,"%s/remote-auth.enabled",directory)>=(int)sizeof path)return 1;
         struct stat target;
         if(!lstat(path,&target)&&!S_ISREG(target.st_mode))return 1;
-        int saved=nx_atomic_text_write(directory,"remote-auth.enabled",mode,2);
+        int saved=nx_atomic_text_write_card(directory,"remote-auth.enabled",mode,2);
         if(saved==0)return 1;
         /* -1 means the new content is already live but directory durability
          * is unconfirmed: keep going and let the runtime confirmation via
@@ -137,10 +137,30 @@ static int nx_auth_configure(const char *operation) {
 }
 static void nx_auth_hup(int number) {(void)number;nx_http_auth_reload=1;}
 static int nx_auth_public(const struct http_message *h) {
-    return !mg_vcmp(&h->method,"GET")&&(!mg_vcmp(&h->uri,"/api/v1/health")||!mg_vcmp(&h->uri,"/api/v1/camera/info"));
+    return !mg_vcmp(&h->method,"GET")&&(!mg_vcmp(&h->uri,"/api/v1/health")||
+        !mg_vcmp(&h->uri,"/api/v1/camera/info")||!mg_vcmp(&h->uri,"/api/v1/auth/status"));
+}
+/* Endpoints that stay protected even when the global HTTP-auth switch is
+ * off: the wireless look import, its card baseline table and clock sync.
+ * The handler routes on the URL-decoded URI, so the gate must decode too;
+ * an encoded spelling (looks%2fimport) is the same route there. A decoded
+ * buffer of 128 bytes only has to cover encodings of these short URIs.
+ * Every other route keeps the legacy switch semantics unchanged. */
+static int nx_auth_forced_uri(const struct http_message *h) {
+    if(!mg_vcmp(&h->uri,"/api/v1/looks/baseline")||!mg_vcmp(&h->uri,"/api/v1/looks/import")||
+       !mg_vcmp(&h->uri,"/api/v1/system/time"))return 1;
+    char decoded[128];
+    if(mg_url_decode(h->uri.p,(int)h->uri.len,decoded,sizeof decoded,0)<0)return 0;
+    return !strcmp(decoded,"/api/v1/looks/baseline")||!strcmp(decoded,"/api/v1/looks/import")||
+        !strcmp(decoded,"/api/v1/system/time");
 }
 static int nx_auth_request(struct mg_connection *c,struct http_message *h) {
-    if(!nx_http_auth_enabled||nx_auth_public(h))return 1;
+    if(!nx_http_auth_enabled) {
+        if(!nx_auth_forced_uri(h))return 1;
+        const char *body="{\"error\":\"auth_required\"}";
+        mg_send_head(c,403,strlen(body),"Content-Type: application/json\r\nCache-Control: no-store");mg_send(c,body,strlen(body));return 0;
+    }
+    if(nx_auth_public(h))return 1;
     struct mg_str *given=mg_get_http_header(h,"Authorization");
     size_t length=strlen(nx_http_auth_expected);unsigned difference=0;
     if(given&&length&&given->len==length) {

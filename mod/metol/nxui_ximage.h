@@ -10,6 +10,7 @@
 #include <X11/keysym.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_SIZES_H
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,14 +66,8 @@ struct nx_cpu_glyph {
     unsigned char *coverage;
 };
 typedef struct XFont {
-    FT_Library library;
-    FT_Face ft;
+    FT_Size ft, latin;
     unsigned serial;
-    void *mapping;
-    size_t mapping_size;
-    FT_Face latin;
-    void *latin_mapping;
-    size_t latin_mapping_size;
     int ascent, height;
     struct nk_user_font handle;
     /* Four-way bounded cache plus direct O(1) ASCII slot table. */
@@ -80,54 +75,75 @@ typedef struct XFont {
     struct nx_cpu_glyph *ascii[128];
     struct nx_cpu_glyph glyphs[256][4];
 } XFont;
-/* Faces and glyph caches keep their own sizes; the UI thread shares the
- * FreeType library and the read-only font file mapping across sizes so opening
- * both panel and hint fonts does not mmap the TTF twice. */
+/* The panel is single-threaded. Share the parsed face and file mapping,
+ * but keep a FreeType size and bitmap cache for each UI font. */
 static FT_Library nx_cpu_library;
-static unsigned nx_cpu_library_users;
-static struct {
-    char *path;
+static struct nx_cpu_face {
+    struct nx_cpu_face *next;
+    FT_Face face;
     void *mapping;
-    size_t size;
+    size_t bytes;
     unsigned users;
-} nx_cpu_font_file;
-static int nx_cpu_font_acquire_file(const char *path, void **mapping, size_t *size) {
-    if (nx_cpu_font_file.mapping && nx_cpu_font_file.path && !strcmp(nx_cpu_font_file.path, path)) {
-        nx_cpu_font_file.users++;
-        *mapping = nx_cpu_font_file.mapping;
-        *size = nx_cpu_font_file.size;
-        return 0;
+    char path[];
+} *nx_cpu_faces;
+
+static void nx_cpu_release_size(FT_Size size) {
+    if (!size) return;
+    struct nx_cpu_face **link = &nx_cpu_faces;
+    while ((*link)->face != size->face) link = &(*link)->next;
+    struct nx_cpu_face *file = *link;
+    if (--file->users) {
+        FT_Done_Size(size);
+        return;
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    off_t bytes = lseek(fd, 0, SEEK_END);
-    if (bytes <= 0 || bytes > LONG_MAX) { close(fd); return -1; }
-    void *addr = mmap(NULL, (size_t)bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (addr == MAP_FAILED) return -1;
-    if (!nx_cpu_font_file.mapping) {
-        char *copy = strdup(path);
-        if (copy) {
-            nx_cpu_font_file.path = copy;
-            nx_cpu_font_file.mapping = addr;
-            nx_cpu_font_file.size = (size_t)bytes;
-            nx_cpu_font_file.users = 1;
-        }
+    *link = file->next;
+    FT_Done_Face(file->face);
+    munmap(file->mapping, file->bytes);
+    free(file);
+    if (!nx_cpu_faces) {
+        FT_Done_FreeType(nx_cpu_library);
+        nx_cpu_library = NULL;
     }
-    *mapping = addr;
-    *size = (size_t)bytes;
-    return 0;
 }
-static void nx_cpu_font_release_file(void *mapping, size_t size) {
-    if (!mapping) return;
-    if (mapping == nx_cpu_font_file.mapping) {
-        if (--nx_cpu_font_file.users) return;
-        free(nx_cpu_font_file.path);
-        nx_cpu_font_file.path = NULL;
-        nx_cpu_font_file.mapping = NULL;
-        nx_cpu_font_file.size = 0;
+static FT_Size nx_cpu_acquire_size(const char *path, unsigned pixels) {
+    struct nx_cpu_face *file = nx_cpu_faces;
+    while (file && strcmp(file->path, path)) file = file->next;
+    FT_Size size;
+    if (file) {
+        if (FT_New_Size(file->face, &size)) return NULL;
+    } else {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return NULL;
+        off_t bytes = lseek(fd, 0, SEEK_END);
+        if (bytes <= 0 || bytes > LONG_MAX) { close(fd); return NULL; }
+        void *addr = mmap(NULL, (size_t)bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (addr == MAP_FAILED) return NULL;
+        size_t len = strlen(path) + 1;
+        file = calloc(1, sizeof *file + len);
+        if (!file || (!nx_cpu_library && FT_Init_FreeType(&nx_cpu_library)) ||
+            FT_New_Memory_Face(nx_cpu_library, addr, (FT_Long)bytes, 0, &file->face)) {
+            if (nx_cpu_library && !nx_cpu_faces) {
+                FT_Done_FreeType(nx_cpu_library);
+                nx_cpu_library = NULL;
+            }
+            munmap(addr, (size_t)bytes);
+            free(file);
+            return NULL;
+        }
+        memcpy(file->path, path, len);
+        file->mapping = addr;
+        file->bytes = (size_t)bytes;
+        file->next = nx_cpu_faces;
+        nx_cpu_faces = file;
+        size = file->face->size;
     }
-    munmap(mapping, size);
+    ++file->users;
+    if (FT_Activate_Size(size) || FT_Set_Pixel_Sizes(file->face, 0, pixels)) {
+        nx_cpu_release_size(size);
+        return NULL;
+    }
+    return size;
 }
 struct nx_cpu_box { int left,top,right,bottom; };
 enum { NX_CPU_MAX_DAMAGE = 8 };
@@ -197,10 +213,14 @@ static struct nx_cpu_glyph *nx_cpu_get_glyph(XFont *font, nk_rune rune) {
     unsigned long long glyph_probe=nx_cpu_timing?nx_cpu_us():0;
     if(rune<128u)font->ascii[rune]=slot;
     const FT_Int32 flags=FT_LOAD_RENDER|FT_LOAD_TARGET_NORMAL;
-    FT_Face face=font->ft;
-    FT_UInt latin_index=font->latin&&rune<0x0370?FT_Get_Char_Index(font->latin,rune):0;
-    if(latin_index&&!FT_Load_Glyph(font->latin,latin_index,flags))face=font->latin;
-    else if(FT_Load_Char(face,rune,flags))return slot;
+    /* A cache hit needs no face switch. On a miss, activate the exact
+     * size before loading either the Latin glyph or its SDIC fallback. */
+    FT_Face face=font->ft->face;
+    FT_Size latin=font->latin;
+    FT_UInt latin_index=latin&&rune<0x0370?FT_Get_Char_Index(latin->face,rune):0;
+    if(latin_index&&(latin->face->size==latin||!FT_Activate_Size(latin))&&
+       !FT_Load_Glyph(latin->face,latin_index,flags))face=latin->face;
+    else if((face->size!=font->ft&&FT_Activate_Size(font->ft))||FT_Load_Char(face,rune,flags))return slot;
     FT_GlyphSlot glyph=face->glyph;FT_Bitmap *bitmap=&glyph->bitmap;
     slot->advance=glyph->advance.x>>6;slot->left=glyph->bitmap_left;slot->top=glyph->bitmap_top;
     slot->w=bitmap->width;slot->h=bitmap->rows;
@@ -247,24 +267,10 @@ static float nx_cpu_text_width(nk_handle handle, float height, const char *text,
 static XFont *nx_cpu_font_sized(const char *path, unsigned pixels) {
     XFont *font = calloc(1, sizeof *font);
     if (!font) return NULL;
-    if (nx_cpu_font_acquire_file(path, &font->mapping, &font->mapping_size)) {
-        free(font); return NULL;
-    }
-    if (!nx_cpu_library && FT_Init_FreeType(&nx_cpu_library)) {
-        nx_cpu_font_release_file(font->mapping, font->mapping_size);
-        free(font); return NULL;
-    }
-    font->library=nx_cpu_library;
-    ++nx_cpu_library_users;
-    if (FT_New_Memory_Face(font->library, font->mapping, (FT_Long)font->mapping_size, 0, &font->ft) ||
-        FT_Set_Pixel_Sizes(font->ft, 0, pixels)) {
-        if (font->ft) FT_Done_Face(font->ft);
-        nx_cpu_font_release_file(font->mapping, font->mapping_size);
-        if (!--nx_cpu_library_users) { FT_Done_FreeType(nx_cpu_library);nx_cpu_library=NULL; }
-        free(font); return NULL;
-    }
-    font->ascent = (font->ft->size->metrics.ascender + 63) >> 6;
-    font->height = (font->ft->size->metrics.height + 63) >> 6;
+    font->ft = nx_cpu_acquire_size(path, pixels);
+    if (!font->ft) { free(font); return NULL; }
+    font->ascent = (font->ft->metrics.ascender + 63) >> 6;
+    font->height = (font->ft->metrics.height + 63) >> 6;
     font->handle.userdata = nk_handle_ptr(font);
     font->handle.height = (float)font->height;
     font->handle.width = nx_cpu_text_width;
@@ -273,15 +279,7 @@ static XFont *nx_cpu_font_sized(const char *path, unsigned pixels) {
 static XFont *nx_cpu_font_with_latin(const char *path,unsigned pixels,const char *latin_path) {
     XFont *font=nx_cpu_font_sized(path,pixels);
     if(!font)return NULL;
-    if(nx_cpu_font_acquire_file(latin_path,&font->latin_mapping,&font->latin_mapping_size))return font;
-    if(FT_New_Memory_Face(font->library,font->latin_mapping,(FT_Long)font->latin_mapping_size,0,&font->latin)||
-       FT_Set_Pixel_Sizes(font->latin,0,pixels)){
-        if(font->latin)FT_Done_Face(font->latin);
-        nx_cpu_font_release_file(font->latin_mapping,font->latin_mapping_size);
-        font->latin=NULL;
-        font->latin_mapping=NULL;
-        font->latin_mapping_size=0;
-    }
+    font->latin=nx_cpu_acquire_size(latin_path,pixels);
     return font;
 }
 static XFont *nx_cpu_font(const char *path) {return nx_cpu_font_sized(path,28);}
@@ -293,11 +291,8 @@ static void nk_xfont_del(Display *dpy, XFont *font) {
     (void)dpy;
     if (!font) return;
     for(unsigned i=0;i<256;i++)for(unsigned j=0;j<4;j++)free(font->glyphs[i][j].coverage);
-    if(font->latin)FT_Done_Face(font->latin);
-    nx_cpu_font_release_file(font->latin_mapping,font->latin_mapping_size);
-    FT_Done_Face(font->ft);
-    nx_cpu_font_release_file(font->mapping,font->mapping_size);
-    if (!--nx_cpu_library_users) { FT_Done_FreeType(nx_cpu_library);nx_cpu_library=NULL; }
+    nx_cpu_release_size(font->latin);
+    nx_cpu_release_size(font->ft);
     free(font);
 }
 static void nk_xsurf_free_image(XSurface *s) {
@@ -324,10 +319,14 @@ static int nk_xsurf_shm_attach(XSurface *s, unsigned int w, unsigned int h) {
 static void nk_xsurf_resize(XSurface *s, unsigned int w, unsigned int h) {
     if (s->w == w && s->h == h && s->image) return;
     if (!w || !h || w > 800 || h > 800) { s->present_failed = 1; return; }
+    /* Retain capacity for the drawer, but pack the visible rotated rows at
+     * their own stride. A size change always invalidates the entire image. */
+    int visible_bpl = (int)((h * 4u + 63u) & ~63u);
     if (s->image && w <= s->alloc_w && h <= s->alloc_h && !s->present_failed) {
         s->w = w; s->h = h;
         s->image->width = (int)h;
         s->image->height = (int)w;
+        s->image->bytes_per_line = visible_bpl;
         s->rotated_ready = s->image_valid = 0;
         s->left = s->top = 0; s->right = (int)w; s->bottom = (int)h;
         return;
@@ -338,14 +337,14 @@ static void nk_xsurf_resize(XSurface *s, unsigned int w, unsigned int h) {
     unsigned int aligned_bpl = ((alloc_h * 4u) + 63u) & ~63u;
     size_t px_bytes = (size_t)alloc_w * alloc_h * sizeof *s->pixels;
     size_t img_bytes = (size_t)alloc_w * aligned_bpl;
-    s->pixels_raw = malloc(px_bytes + 63u);
-    s->image_raw = malloc(img_bytes + 63u);
+    /* Keep the unused part of the drawer reserve demand-zero on first open. */
+    s->pixels_raw = calloc(1, px_bytes + 63u);
+    s->image_raw = calloc(1, img_bytes + 63u);
     if (!s->pixels_raw || !s->image_raw) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
     s->pixels = (uint32_t *)(((uintptr_t)s->pixels_raw + 63u) & ~(uintptr_t)63u);
-    memset(s->pixels, 0, px_bytes);
     if (!nk_xsurf_shm_attach(s, w, h)) {
         s->image = XCreateImage(s->dpy, DefaultVisual(s->dpy, s->screen),
-            DefaultDepth(s->dpy, s->screen), ZPixmap, 0, NULL, h, w, 32, (int)aligned_bpl);
+            DefaultDepth(s->dpy, s->screen), ZPixmap, 0, NULL, h, w, 32, visible_bpl);
         if (!s->image) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
         /* Verified camera layout; reject other storage instead of uploading a
          * misencoded frame. Xvfb also uses this format in the ARM checks. */
@@ -353,7 +352,6 @@ static void nk_xsurf_resize(XSurface *s, unsigned int w, unsigned int h) {
             s->image->red_mask != 0xff0000 || s->image->green_mask != 0xff00 || s->image->blue_mask != 0xff ||
             s->image->bytes_per_line < (int)h * 4) { nk_xsurf_free_image(s); s->present_failed = 1; return; }
         s->image->data = (char *)(((uintptr_t)s->image_raw + 63u) & ~(uintptr_t)63u);
-        memset(s->image->data, 0, img_bytes);
     }
     s->w = w; s->h = h;
     s->alloc_w = alloc_w; s->alloc_h = alloc_h; s->alloc_bpl = aligned_bpl;
@@ -639,6 +637,38 @@ static inline uint32_t nx_cpu_bg_word(int translucent, struct nk_color clear) {
     unsigned b = nx_div255_round((unsigned)clear.b * a);
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
+static int nx_cpu_record_equal(const struct nx_cpu_record *a,const struct nx_cpu_record *b) {
+    return a->bytes==b->bytes && !memcmp(a,b,sizeof *a+a->bytes);
+}
+/* A slider leaving zero inserts a fill before the thumb. Match one record
+ * ahead on either side so a local edit doesn't invalidate the whole footer.
+ * Changed or unmatched records still contribute all their visible bounds. */
+static void nx_cpu_diff_frames(XSurface *s,const struct nx_cpu_frame *old,
+                               const struct nx_cpu_frame *frame) {
+    size_t i=0,j=0;
+    while(i<old->size || j<frame->size) {
+        const struct nx_cpu_record *a=i<old->size?(const void *)(old->data+i):NULL;
+        const struct nx_cpu_record *b=j<frame->size?(const void *)(frame->data+j):NULL;
+        if(a && b && nx_cpu_record_equal(a,b)) {
+            i+=a->span;j+=b->span;
+            continue;
+        }
+        if(a && b && i+a->span<old->size &&
+           nx_cpu_record_equal((const void *)(old->data+i+a->span),b)) {
+            nx_cpu_damage_push(s->damage_rects,&s->damage_count,a->bounds);
+            i+=a->span;
+            continue;
+        }
+        if(a && b && j+b->span<frame->size &&
+           nx_cpu_record_equal(a,(const void *)(frame->data+j+b->span))) {
+            nx_cpu_damage_push(s->damage_rects,&s->damage_count,b->bounds);
+            j+=b->span;
+            continue;
+        }
+        if(b){nx_cpu_damage_push(s->damage_rects,&s->damage_count,b->bounds);j+=b->span;}
+        if(a){nx_cpu_damage_push(s->damage_rects,&s->damage_count,a->bounds);i+=a->span;}
+    }
+}
 /* Keep owned copies: Nuklear reuses its command storage after nk_clear().
  * Compare command payloads and effective clips exactly, without pixel hashes.
  * Repainting non-overlapping damage boxes through intersecting commands preserves
@@ -739,22 +769,10 @@ text_cached:
         }
         unsigned char *data=frame->data+frame->size;
         memcpy(data,&record,sizeof record);memcpy(data+sizeof record,cmd+1,record.bytes);
-        if(!complete) {
-            if(!before||before->bytes!=record.bytes||memcmp(before,&record,sizeof record)||
-               memcmp((const unsigned char *)before+sizeof record,cmd+1,record.bytes)) {
-                nx_cpu_damage_push(s->damage_rects,&s->damage_count,record.bounds);
-                if(before)nx_cpu_damage_push(s->damage_rects,&s->damage_count,before->bounds);
-            }
-        }
         if(before)previous+=before->span;
         frame->size+=record.span;
     }
-    if(!complete) {
-        while(previous<old->size) {
-            const struct nx_cpu_record *before=(const void *)(old->data+previous);
-            nx_cpu_damage_push(s->damage_rects,&s->damage_count,before->bounds);previous+=before->span;
-        }
-    }
+    if(!complete)nx_cpu_diff_frames(s,old,frame);
     struct nx_cpu_frame swap=*old;*old=*frame;*frame=swap;
     if(complete){s->damage_rects[0]=full;s->damage_count=1;}
 }
@@ -774,25 +792,22 @@ static void nx_cpu_upload(Drawable target, XSurface *s, unsigned int w, unsigned
             if (s->shm_ready && s->shm_pending_sync) { XSync(s->dpy, False); s->shm_pending_sync = 0; }
             int stride=s->image->bytes_per_line;
             char *base=s->image->data;
-            /* 8x8 tiled stack transpose keeps both src row reads and rotated
-             * XImage writes sequential along 32B cache lines on ARMv7. */
-            for (unsigned by=0;by<h;by+=8) {
-                unsigned by_end=NK_MIN(by+8,h);
-                unsigned rx0=h-by_end,bh=by_end-by;
-                for (unsigned bx=0;bx<w;bx+=8) {
-                    unsigned bx_end=NK_MIN(bx+8,w),bw=bx_end-bx;
-                    uint32_t tile[8][8];
-                    for (unsigned y=by;y<by_end;y++) {
-                        const uint32_t *src=s->pixels+(size_t)y*w+bx;
-                        unsigned ry=by_end-1-y;
-                        for (unsigned dx=0;dx<bw;dx++) tile[dx][ry]=src[dx];
-                    }
-                    for (unsigned dx=0;dx<bw;dx++) {
-                        uint32_t *dst=(uint32_t *)(base+(size_t)(bx+dx)*stride)+rx0;
-                        for (unsigned ry=0;ry<bh;ry++) dst[ry]=tile[dx][ry];
-                    }
+            /* Walk eight source rows together and write a complete 32-byte
+             * span directly to the rotated XImage, including padded strides. */
+            unsigned by=0;
+            for (;by+8<=h;by+=8) {
+                const uint32_t *src=s->pixels+(size_t)by*w;
+                for (unsigned x=0;x<w;x++,src++) {
+                    uint32_t *dst=(uint32_t *)(base+(size_t)x*stride)+(h-by-8);
+                    dst[0]=src[7*w];dst[1]=src[6*w];
+                    dst[2]=src[5*w];dst[3]=src[4*w];
+                    dst[4]=src[3*w];dst[5]=src[2*w];
+                    dst[6]=src[w];  dst[7]=src[0];
                 }
             }
+            for (;by<h;by++)
+                for (unsigned x=0;x<w;x++)
+                    ((uint32_t *)(base+(size_t)x*stride))[h-by-1]=s->pixels[(size_t)by*w+x];
             s->rotated_ready=1;
         }
         rotated=nx_cpu_timing?nx_cpu_us():0;
@@ -876,11 +891,12 @@ static void nk_xsurf_blit(Drawable target, XSurface *s, unsigned int w, unsigned
     nx_cpu_upload(target,s,w,h,0);
 }
 static struct nk_context *nk_xlib_init(XFont *font, Display *dpy, int screen, Window window,
-    Visual *visual, Colormap colormap, unsigned w, unsigned h) {
+    Visual *visual, Colormap colormap, unsigned w, unsigned h, int translucent) {
     (void)visual;(void)colormap;
     xlib.dpy=dpy; xlib.surf=calloc(1,sizeof *xlib.surf);
     if (!xlib.surf) return NULL;
     xlib.surf->dpy=dpy; xlib.surf->screen=screen;
+    xlib.surf->translucent=translucent;
     xlib.surf->gc=XCreateGC(dpy,window,0,NULL);
     nk_xsurf_resize(xlib.surf,w,h);
     if (xlib.surf->present_failed) return NULL;
@@ -957,12 +973,20 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
     s->raster_pixels+=s->last_raster_pixels;
     for(int k=0;k<s->damage_count;k++) {
         struct nx_cpu_box dmg=s->damage_rects[k];
-        /* The box was just filled with the background word and no command has
-         * touched it yet, so the first full-width translucent fill in it can
-         * compute the blend once per row instead of per pixel. */
-        int fresh=1;
+        /* Consecutive backdrop ramps can share the row-fill path below
+         * the last painted row. Overlaps still need destination blending. */
+        int fresh_top=dmg.top;
+        /* A multi-box diff has a complete retained list in drawing order.
+         * Use the measured ink bounds to avoid decoding off-box text again. */
+        size_t record_offset=0;
         s->left=dmg.left;s->top=dmg.top;s->right=dmg.right;s->bottom=dmg.bottom;
         nk_foreach(cmd,&xlib.ctx) {
+        if(s->damage_count>1 && cmd->type!=NK_COMMAND_NOP && cmd->type!=NK_COMMAND_SCISSOR) {
+            const struct nx_cpu_record *rec=(const void *)(s->previous.data+record_offset);
+            record_offset+=rec->span;
+            if(cmd->type==NK_COMMAND_TEXT && (rec->bounds.right<=dmg.left||rec->bounds.left>=dmg.right||
+               rec->bounds.bottom<=dmg.top||rec->bounds.top>=dmg.bottom))continue;
+        }
         switch(cmd->type) {
         case NK_COMMAND_NOP: break;
         case NK_COMMAND_SCISSOR: {
@@ -982,15 +1006,13 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
             struct nk_color tint=c->left;
             int top=NK_MAX(s->top,c->y),bottom=NK_MIN(s->bottom,c->y+c->h);
             int first=NK_MAX(s->left,c->x),last=NK_MIN(s->right,c->x+c->w);
-            if(fresh&&first<last) {
-                for(int j=top;j<bottom;j++){
-                    tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
-                    nx_cpu_row_fill(s,j,first,last,tint,background);
-                }
-            } else for(int j=top;j<bottom;j++){
+            if(first>=last||top>=bottom)break;
+            for(int j=top;j<bottom;j++){
                 tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
-                nx_cpu_rect(s,c->x,j,c->w,1,0,tint);
+                if(j>=fresh_top)nx_cpu_row_fill(s,j,first,last,tint,background);
+                else nx_cpu_rect(s,c->x,j,c->w,1,0,tint);
             }
+            fresh_top=NK_MAX(fresh_top,bottom);
         } break;
         case NK_COMMAND_RECT: {
             const struct nk_command_rect *c=(const void *)cmd;
@@ -1033,7 +1055,8 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         default:
             fprintf(stderr,"PANEL_PRESENT unsupported_command=%d\n",cmd->type);s->present_failed=1;break;
         }
-        if(cmd->type!=NK_COMMAND_NOP&&cmd->type!=NK_COMMAND_SCISSOR&&!nx_cpu_invisible(cmd))fresh=0;
+        if(cmd->type!=NK_COMMAND_NOP&&cmd->type!=NK_COMMAND_SCISSOR&&
+           cmd->type!=NK_COMMAND_RECT_MULTI_COLOR&&!nx_cpu_invisible(cmd))fresh_top=dmg.bottom;
         }
     }
     nk_clear(&xlib.ctx);

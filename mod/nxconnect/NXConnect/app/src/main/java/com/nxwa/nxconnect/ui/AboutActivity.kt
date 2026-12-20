@@ -14,11 +14,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.nxwa.nxconnect.BuildConfig
 import com.nxwa.nxconnect.NxApp
+import com.nxwa.nxconnect.data.CameraOverview
 import com.nxwa.nxconnect.R
-import com.nxwa.nxconnect.net.NxShell
+import com.nxwa.nxconnect.net.NxCamera
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
@@ -28,8 +31,13 @@ class AboutActivity : OneUiInfoActivity() {
     private lateinit var cameraRows: LinearLayout
     private lateinit var notes: TextView
     private lateinit var syncTime: MaterialButton
+    private lateinit var autoSyncTime: MaterialSwitch
+    private lateinit var refreshTemperature: MaterialButton
     private lateinit var copyDiagnostics: MaterialButton
     private lateinit var statusCard: LinearLayout
+    private var counterJob: Job? = null
+    private var connectionSeen = false
+    private var lastConnection: NxCamera? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +58,17 @@ class AboutActivity : OneUiInfoActivity() {
             setOnClickListener { copyServiceDiagnostics() }
         }
         deviceCard.addView(copyDiagnostics)
+        refreshTemperature = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "刷新温度"
+            isAllCaps = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.END
+                topMargin = page.dp(4)
+            }
+            setOnClickListener { refreshCameraTemperature() }
+        }
+        deviceCard.addView(refreshTemperature)
         notes = page.text("正在读取相机信息…", 13f, secondary = true)
         statusCard = page.card()
         statusCard.addView(notes)
@@ -59,6 +78,16 @@ class AboutActivity : OneUiInfoActivity() {
             setOnClickListener { syncCameraTime() }
         }
         statusCard.addView(syncTime)
+        autoSyncTime = MaterialSwitch(this).apply {
+            text = "连接时自动校时"
+            isChecked = NxApp.autoTimeSyncEnabled()
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = page.dp(12) }
+            setOnCheckedChangeListener { _, checked -> NxApp.setAutoTimeSyncEnabled(checked) }
+        }
+        statusCard.addView(autoSyncTime)
         val app = page.card("应用信息")
         page.row(app, "应用名称", getString(R.string.app_name))
         page.row(app, "版本", BuildConfig.VERSION_NAME)
@@ -67,7 +96,21 @@ class AboutActivity : OneUiInfoActivity() {
         loadCameraInfo()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                NxApp.connection.collect { updateDiagnosticsVisibility() }
+                NxApp.connection.collect { current ->
+                    updateDiagnosticsVisibility()
+                    // A camera switch/disconnect stops the old count wait
+                    // immediately and reloads, clearing stale rows instead
+                    // of letting the previous camera's values linger (or
+                    // land on the new camera). First emission is the state
+                    // loadCameraInfo already handled above.
+                    if (connectionSeen && current !== lastConnection) {
+                        counterJob?.cancel()
+                        counterJob = null
+                        loadCameraInfo()
+                    }
+                    connectionSeen = true
+                    lastConnection = current
+                }
             }
         }
     }
@@ -77,6 +120,8 @@ class AboutActivity : OneUiInfoActivity() {
     }
 
     private fun loadCameraInfo() {
+        counterJob?.cancel()
+        counterJob = null
         cameraRows.removeAllViews()
         updateDiagnosticsVisibility()
         val camera = NxApp.camera
@@ -87,6 +132,8 @@ class AboutActivity : OneUiInfoActivity() {
             saved.getString("model", null)?.let { page.row(cameraRows, "已保存型号", it) }
             notes.text = "连接相机后可查看型号、固件与设备信息。"
             syncTime.visibility = View.GONE
+            autoSyncTime.visibility = View.GONE
+            refreshTemperature.visibility = View.GONE
             return
         }
         page.row(cameraRows, "连接状态", "已连接")
@@ -96,20 +143,81 @@ class AboutActivity : OneUiInfoActivity() {
                 notes.text = "相机连接已改变，请返回后重新打开。"
                 return@launch
             }
-            cameraRows.removeAllViews()
-            heading.text = overview.model ?: "相机"
-            page.row(cameraRows, "型号", overview.model ?: "未读取")
-            page.row(cameraRows, "固件版本", overview.firmware ?: "未读取")
-            overview.mac?.let { page.row(cameraRows, "MAC 地址", it) }
-            page.row(cameraRows, "相机地址", ip)
-            overview.cameraTime?.let { page.row(cameraRows, "相机时间", it) }
-            overview.uptime?.let { page.row(cameraRows, "运行时间", it) }
+            renderDeviceRows(overview, ip)
+            // First frame shows everything already known; a pending count
+            // sample settles in the background (bounded by the camera's
+            // own sampler timeout) and only repaints the rows.
+            if (overview.countersPending && camera.profile.bodyStatus) {
+                counterJob = lifecycleScope.launch {
+                    val settled = camera.awaitBodyCounters() ?: return@launch
+                    if (NxApp.camera !== camera || NxApp.cameraIp != ip) return@launch
+                    renderDeviceRows(overview.copy(
+                        batteryLevel = settled.batteryLevel,
+                        batteryPercent = settled.batteryPercent,
+                        charging = settled.charging,
+                        shutterCount = settled.shutterCount,
+                        captureReleaseCount = settled.captureReleaseCount,
+                        batteryCapacityRaw = settled.batteryCapacityRaw,
+                        temperatureC = settled.temperatureC,
+                        dspTemperatureC = settled.dspTemperatureC,
+                        voltageMv = settled.voltageMv,
+                    ), ip)
+                }
+            }
+            refreshTemperature.visibility = if (camera.profile.bodyStatus) View.VISIBLE else View.GONE
             notes.text = overview.notes.joinToString("\n")
             notes.visibility = if (overview.notes.isEmpty()) View.GONE else View.VISIBLE
             syncTime.visibility = if (camera.profile.timeSync) View.VISIBLE else View.GONE
+            autoSyncTime.visibility = if (camera.profile.timeSync) View.VISIBLE else View.GONE
             (statusCard.parent as View).visibility = if (overview.notes.isNotEmpty() || camera.profile.timeSync) View.VISIBLE else View.GONE
             syncTime.text = overview.timeDriftText?.let { "同步相机时间 · $it" } ?: getString(R.string.sync_time)
             updateDiagnosticsVisibility()
+        }
+    }
+
+    /** Repaint the device rows from already-fetched data only (no network). */
+    private fun renderDeviceRows(overview: CameraOverview, ip: String) {
+        cameraRows.removeAllViews()
+        heading.text = overview.model ?: "相机"
+        page.row(cameraRows, "型号", overview.model ?: "未读取")
+        page.row(cameraRows, "固件版本", overview.firmware ?: "未读取")
+        overview.mac?.let { page.row(cameraRows, "MAC 地址", it) }
+        page.row(cameraRows, "相机地址", ip)
+        overview.cameraTime?.let { page.row(cameraRows, "相机时间", it) }
+        overview.uptime?.let { page.row(cameraRows, "运行时间", it) }
+        if (overview.batteryLevel != null || overview.batteryPercent != null) {
+            page.row(cameraRows, "电量", overview.batteryText)
+        }
+        overview.chargingText.takeIf { it.isNotEmpty() }?.let { page.row(cameraRows, "充电状态", it) }
+        overview.voltageMv?.let { page.row(cameraRows, "电池电压", "$it mV") }
+        overview.shutterCount?.let { page.row(cameraRows, "快门次数", it.toString()) }
+        overview.captureReleaseCount?.let { page.row(cameraRows, "拍摄次数", it.toString()) }
+        overview.batteryCapacityRaw?.let { page.row(cameraRows, "电池容量原始值", it.toString()) }
+        overview.temperatureC?.let { page.row(cameraRows, "传感器温度", "$it℃") }
+        overview.dspTemperatureC?.let { page.row(cameraRows, "DSP 温度", "$it℃") }
+    }
+
+    private fun refreshCameraTemperature() {
+        val camera = NxApp.camera ?: return
+        val ip = NxApp.cameraIp ?: return
+        if (!camera.profile.bodyStatus || !refreshTemperature.isEnabled) return
+        refreshTemperature.isEnabled = false
+        refreshTemperature.text = "刷新中…"
+        lifecycleScope.launch {
+            try {
+                camera.refreshBodyTemperature()
+                if (NxApp.camera !== camera || NxApp.cameraIp != ip) return@launch
+                loadCameraInfo()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Toast.makeText(this@AboutActivity, "刷新温度失败：${error.message?.take(100) ?: "请重试"}", Toast.LENGTH_LONG).show()
+            } finally {
+                if (!isDestroyed) {
+                    refreshTemperature.text = "刷新温度"
+                    refreshTemperature.isEnabled = true
+                }
+            }
         }
     }
 
@@ -147,11 +255,36 @@ class AboutActivity : OneUiInfoActivity() {
         if (!camera.profile.timeSync) return
         syncTime.isEnabled = false
         lifecycleScope.launch {
-            val (ok, message) = NxShell.setTime(ip)
+            if (NxApp.camera !== camera || NxApp.cameraIp != ip) {
+                syncTime.isEnabled = true
+                return@launch
+            }
+            val outcome = try {
+                camera.syncHttpTime()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                NxCamera.TimeSyncOutcome(NxCamera.TimeSyncOutcome.Status.FAILED,
+                    detail = error.message)
+            }
             if (NxApp.camera !== camera || NxApp.cameraIp != ip) return@launch
             syncTime.isEnabled = true
-            Toast.makeText(this@AboutActivity, if (ok) "相机时间已同步为 $message" else "同步失败：$message", Toast.LENGTH_LONG).show()
-            if (ok) loadCameraInfo()
+            val text = when (outcome.status) {
+                NxCamera.TimeSyncOutcome.Status.OK ->
+                    "相机时间已同步为 ${outcome.wallclock ?: "手机时间"}"
+                NxCamera.TimeSyncOutcome.Status.UNSUPPORTED ->
+                    "同步失败：当前相机固件不支持 HTTP 校时，请更新相机端服务"
+                NxCamera.TimeSyncOutcome.Status.AUTH_REQUIRED ->
+                    "同步失败：相机未开启 HTTP 鉴权，请在相机端开启连接鉴权后重试"
+                NxCamera.TimeSyncOutcome.Status.UNAUTHORIZED ->
+                    "同步失败：相机鉴权未通过，请重新输入连接密钥"
+                NxCamera.TimeSyncOutcome.Status.BUSY ->
+                    "同步失败：相机正忙，请稍后重试"
+                NxCamera.TimeSyncOutcome.Status.FAILED ->
+                    "同步失败：${outcome.detail ?: "请重试"}"
+            }
+            Toast.makeText(this@AboutActivity, text, Toast.LENGTH_LONG).show()
+            if (outcome.ok) loadCameraInfo()
         }
     }
 }

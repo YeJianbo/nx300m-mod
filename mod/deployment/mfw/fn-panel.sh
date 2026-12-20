@@ -7,7 +7,7 @@ fail() { printf 'NX_FN_PANEL: %s\n' "$*" >&2; exit 1; }
 ui_mode=
 case $# in
     0) ;;
-    1) case $1 in connection|settings) ui_mode=$1 ;; *) exit 64 ;; esac ;;
+    1) case $1 in connection|settings|srw) ui_mode=$1 ;; *) exit 64 ;; esac ;;
     *) exit 64 ;;
 esac
 ROOT=$(CDPATH= cd -P "${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}" && pwd -P)
@@ -28,7 +28,13 @@ fi
 STATE=${NX_STATE_DIR:-$ROOT/.state}
 case $ROOT:$STATE in *[!A-Za-z0-9_./:-]*) exit 64 ;; esac
 mode=--mfw-services
-if [ -f "$ROOT/PREVIEW_QUICK_PANEL" ]; then
+# The SRW direct page always runs in services mode (never quick preview):
+# quick mode keeps the shooting graph selected, which is wrong for a
+# playback-origin develop page. The override happens before the quick
+# menu-file check below, so `srw` never requires the quick menu.
+if [ "$ui_mode" = srw ]; then
+    mode=--mfw-services
+elif [ -f "$ROOT/PREVIEW_QUICK_PANEL" ]; then
     # Keep the running graph and its selected LUT while using the menu.
     # An automatic background restore raced the next LUT load and removed
     # the backend marker needed by selection sync. Stop is an explicit action.
@@ -58,6 +64,12 @@ if [ "$ui_mode" = connection ]; then
 fi
 if [ "$ui_mode" = settings ]; then
     exec "$ROOT/bin/nxui.arm" "$mode" --settings --root "$PANEL" \
+        --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf
+fi
+if [ "$ui_mode" = srw ]; then
+    # Literal --mfw-services (not $mode): see the override note above. The
+    # data-root export earlier in this script is shared by every branch.
+    exec "$ROOT/bin/nxui.arm" --mfw-services --srw --root "$PANEL" \
         --font-file /usr/share/fonts/SDIC_GP_US_20120720.ttf
 fi
 exec "$ROOT/bin/nxui.arm" "$mode" --root "$PANEL" \

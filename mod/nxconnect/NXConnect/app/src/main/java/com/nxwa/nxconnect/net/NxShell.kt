@@ -11,7 +11,6 @@
  */
 package com.nxwa.nxconnect.net
 
-import com.nxwa.nxconnect.NxApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
@@ -25,7 +24,7 @@ import java.net.Socket
  * 为什么需要它：daemon 是个用户态程序，很多信息它给不了 ——
  *  - `/api/v1/camera/status` 的 `battery_percent` 恒为 -1（硬件不暴露百分比）
  *  - 8080 的 `capdtm-api` 在真机上全部返回空字符串
- *  - 无法设置相机时间
+ *  - 系统时间设置（已改走鉴权 HTTP，见 NxCamera.syncHttpTime）
  *
  * 而相机端 nx-remote-controller-mod 装机时会**无条件拉起 telnetd**（23 端口，root 免密），
  * 这是它的"远程排查通路"（见 `scripts/onboard.sh`）。App 借此拿到真实系统信息。
@@ -70,11 +69,17 @@ object NxShell {
      * 连上相机跑一批 shell 命令。
      * 失败时返回 ok=false 且带上可读原因，绝不抛异常给调用方。
      */
-    suspend fun run(ip: String, commands: List<String>, timeoutMs: Long = TOTAL_TIMEOUT_MS.toLong()): ShellResult =
+    suspend fun run(
+        ip: String,
+        commands: List<String>,
+        timeoutMs: Long = TOTAL_TIMEOUT_MS.toLong(),
+        binder: HttpBinder = HttpBinder.None,
+    ): ShellResult =
         withContext(Dispatchers.IO) {
             var socket: Socket? = null
             try {
                 socket = Socket().apply {
+                    binder.bindSocket(this)
                     connect(InetSocketAddress(ip, PORT), CONNECT_TIMEOUT_MS)
                     soTimeout = SO_TIMEOUT_MS
                 }
@@ -237,68 +242,6 @@ object NxShell {
         out.flush()
     }
 
-    /**
-     * 设置相机时间。
-     *
-     * ★ 用**墙上时间字符串**，不用 `@epoch`（真机踩过的坑，用户实测报过）：
-     * `date -s @<epoch>` 设的是绝对时间（UTC），显示时要经相机时区换算。
-     * 而相机时区实测是 **KST(UTC+9)**，用户实际在 UTC+8 —— 结果相机比手机**快 1 小时**。
-     * 改成 `date -s "YYYY-MM-DD HH:MM:SS"` 后，相机按自己时区解释该字符串，
-     * **显示时间就等于传入的字符串**，与手机一致（真机验证：设置后读回完全一致）。
-     *
-     * 传 null 表示用手机当前本地时间。
-     *
-     * @return (是否成功, 说明)
-     */
-    suspend fun setTime(ip: String, epochSeconds: Long? = null): Pair<Boolean, String> {
-        // 手机本地墙上时间（用户看到的那个时间）
-        val wall = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            .format(java.util.Date(epochSeconds?.times(1000) ?: System.currentTimeMillis()))
-
-        val res = run(
-            ip,
-            listOf(
-                // 双引号包住，避免空格被当成多个参数
-                "date -s \"$wall\"; echo SET_RC=\$?",
-                "date '+%Y-%m-%d %H:%M:%S'",
-            ),
-        )
-        if (!res.ok) return false to (res.error ?: "shell 不可用")
-        val rc = res.output.lines()
-            .firstOrNull { it.trim().startsWith("SET_RC=") }
-            ?.substringAfter('=')
-            ?.trim()
-        if (rc != "0") {
-            return false to "date -s 失败（rc=${rc ?: "无输出"}）"
-        }
-        val readBack = res.output.lines()
-            .firstOrNull { it.matches(Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}""")) }
-            ?.trim()
-        NxApp.log("相机时间已同步：目标 $wall，读回 $readBack")
-        return true to (readBack ?: wall)
-    }
-
-    /**
-     * 读相机当前时间与**手机本地时间**的偏差（秒）。
-     *
-     * 注意比较的是"墙上时间"而不是 UTC 绝对时间 —— 用户关心的是相机显示的时间
-     * 是否与手机一致，而不是底层 epoch 是否相同（相机时区可能设错）。
-     */
-    suspend fun wallClockDriftSeconds(ip: String): Long? {
-        val res = run(ip, listOf("date '+%Y-%m-%d %H:%M:%S'"))
-        if (!res.ok) return null
-        val line = res.output.lines()
-            .firstOrNull { it.matches(Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}""")) }
-            ?.trim()
-            ?: return null
-        return try {
-            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            val cam = fmt.parse(line) ?: return null
-            // 手机本地"墙上时间"对应的 epoch
-            val phoneWall = fmt.parse(fmt.format(java.util.Date()))!!
-            (cam.time - phoneWall.time) / 1000
-        } catch (e: Exception) {
-            null
-        }
-    }
+    // 相机校时已改为鉴权 HTTP（POST /api/v1/system/time，见 NxCamera.syncHttpTime）；
+    // 这里不再通过 telnet 执行 date -s 设置系统时间。telnet 通道仅保留只读信息查询。
 }

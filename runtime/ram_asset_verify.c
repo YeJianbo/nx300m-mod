@@ -59,7 +59,7 @@ static int relative(const char *name) {
     }
 }
 static int copy_file(int source,int staged,const char *from,const char *to,mode_t mode,
-                     int size_checked,unsigned long long expected) {
+                     int size_checked,unsigned long long expected,int verify_now) {
     int a=openat(source,from,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC),b=-1;
     int ok=regular(a),created=0;
     struct stat64 info;
@@ -82,10 +82,10 @@ static int copy_file(int source,int staged,const char *from,const char *to,mode_
         }
     }
     if (a>=0) close(a);
-    /* Reopen the source path: a replacement/link between copy and readback
-     * must receive the same rejection as the former cp + cmp sequence. */
+    /* Private jobs read back immediately. Boot staging reopens both paths
+     * in a complete second pass after the last asset has been copied. */
     a=-1;
-    if (ok) {
+    if (ok && verify_now) {
         a=openat(source,from,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
         ok=regular(a) && lseek64(b,0,SEEK_SET)==0 && equal_fds(a,b);
     }
@@ -127,10 +127,39 @@ static int copy_files(int argc,char **argv) {
             }
         }
         if (ok) ok=relative(argv[i+2]) && relative(argv[i+3]) &&
-            copy_file(source,staged,argv[i+2],argv[i+3],mode,size_checked,expected);
+            copy_file(source,staged,argv[i+2],argv[i+3],mode,size_checked,expected,1);
     }
     close(source);close(staged);
     return ok?0:1;
+}
+static int stage_asset(int source,int staged,char *name,size_t length) {
+    /* The shell already copied and compared the bootstrap executable and
+     * the manifest. Neither may be overwritten by the running verifier. */
+    if (!strcmp(name,"bin/ram_asset_verify.arm")) return 1;
+    if (!strcmp(name,"runtime-files.list")) {
+        int fd=openat(staged,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        int ok=regular(fd) && fchmod(fd,0400)==0;
+        if (fd>=0) close(fd);
+        return ok;
+    }
+    int dir=staged;
+    char *leaf=name,*slash;
+    mode_t mode=(!strncmp(name,"bin/",4) || !strncmp(name,"fn-panel/bin/",13) ||
+                 (length>=3 && !strcmp(name+length-3,".sh")))?0500:0400;
+    while ((slash=strchr(leaf,'/'))) {
+        *slash=0;
+        int child=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (child<0 && errno==ENOENT && mkdirat(dir,leaf,0700)==0)
+            child=openat(dir,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        *slash='/';
+        if (dir!=staged) close(dir);
+        if (child<0) return 0;
+        dir=child;
+        leaf=slash+1;
+    }
+    int ok=copy_file(source,dir,name,leaf,mode,0,0,0);
+    if (dir!=staged) close(dir);
+    return ok;
 }
 static int service_shell(const char *pid,const char *source) {
     char path[PATH_MAX],targets[3][PATH_MAX];
@@ -185,6 +214,8 @@ static int process_scan(int argc,char **argv) {
 int main(int argc, char **argv) {
     if (argc>1 && !strcmp(argv[1],"--process-scan")) return process_scan(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--copy")) return copy_files(argc,argv);
+    int stage=argc>1 && !strcmp(argv[1],"--stage");
+    if (stage) {argc--;argv++;}
     if (argc != 4 || argv[1][0] != '/' || argv[2][0] != '/' || argv[3][0] != '/') return 64;
     int source = open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int staged = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -192,15 +223,22 @@ int main(int argc, char **argv) {
     if (source < 0 || staged < 0 || !regular(fd)) return 1;
     FILE *list = fdopen(fd, "r");
     if (!list) return 1;
-    char name[PATH_MAX]; unsigned count = 0; int ok = 1;
-    while (fgets(name, sizeof name, list)) {
-        size_t length = strlen(name);
-        if (!length || name[length-1] != '\n') { ok = 0; break; }
-        name[length-1] = 0;
-        if (!relative(name) || !same(source, staged, name)) { ok = 0; break; }
-        count++;
+    struct statfs fs;
+    if (stage && (fstatfs(staged,&fs) ||
+        ((unsigned long)fs.f_type!=0x01021994UL && (unsigned long)fs.f_type!=0x858458f6UL))) return 1;
+    char name[PATH_MAX]; int ok = 1;
+    for (int copying=stage;ok && copying>=0;copying--) {
+        unsigned count=0;
+        while (fgets(name, sizeof name, list)) {
+            size_t length = strlen(name);
+            if (!length || name[length-1] != '\n') { ok = 0; break; }
+            name[--length] = 0;
+            if (!relative(name) || !(copying ? stage_asset(source,staged,name,length)
+                                             : same(source,staged,name))) { ok=0; break; }
+            count++;
+        }
+        if (ferror(list) || !count || (copying && fseek(list,0,SEEK_SET))) ok=0;
     }
-    if (ferror(list) || !count) ok = 0;
     fclose(list);
     if (ok) ok = same(source, staged, "runtime-files.list");
     close(source); close(staged);

@@ -32,7 +32,10 @@ fi
 start_menu_loader() {
     [ -f "$ROOT/nxmod-menu-loader.sh" ] && [ ! -L "$ROOT/nxmod-menu-loader.sh" ] || return 0
     /bin/sh "$ROOT/nxmod-menu-loader.sh" </dev/null >>"$STATE/nxmod-menu-loader.log" 2>&1 7>&- &
+    menu_pid=$!
 }
+exec 7>"$STATE/mfw-entry.lock" || exit 1
+flock -n 7 || { fn_note 'services exit: entry lock busy'; exit 0; }
 if [ "$self_start" = 0 ]; then
     unset NXMOD_MENU_ONLY
     # Run the registration synchronously here. If the pure-RAM loader cannot
@@ -47,7 +50,7 @@ if [ "$self_start" = 0 ]; then
         fi
     fi
     if [ "$menu_ok" = 0 ] && [ -x "$ROOT/bin/nxui.arm" ] && [ -f "$ROOT/mfw-panel.sh" ]; then
-        NX300M_MOD_ROOT="$ROOT" NX_STATE_DIR="$data_root/.state" \
+        NX300M_MOD_ROOT="$ROOT" NX_STATE_DIR="$STATE" \
             NX300M_MOD_SOURCE_ROOT="$data_root" DISPLAY="${DISPLAY:-:0}" \
             LD_PRELOAD= LD_AUDIT= /bin/sh "$ROOT/mfw-panel.sh" settings \
             </dev/null >>"$STATE/nxmod-fallback-panel.log" 2>&1 7>&- &
@@ -63,9 +66,14 @@ if [ "$self_start" = 0 ]; then
     exit 0
 fi
 unset NXMOD_MENU_ONLY
-exec 7>"$STATE/mfw-entry.lock" || exit 1
-flock -n 7 || { fn_note 'services exit: entry lock busy'; exit 0; }
-[ "$menu_candidate" = 1 ] && start_menu_loader
+lut_first=0
+pref=$data_root/.state/capture-boot
+if [ -f "$pref" ] && [ ! -L "$pref" ] && [ -f "$ROOT/lut-boot.sh" ] &&
+   [ ! -L "$ROOT/lut-boot.sh" ] && IFS= read -r choice < "$pref" && [ "$choice" = 1 ]; then
+    lut_first=1
+elif [ "$menu_candidate" = 1 ]; then
+    start_menu_loader
+fi
 diag_base=$STATE/diagnostics-$BOOT_ID-$$
 DIAG=$diag_base
 diag_suffix=0
@@ -122,18 +130,112 @@ fi
 # Imaging restore does not depend on HTTP readiness. Start it as soon as RAM
 # staging/replacement has finished, rather than after the daemon's wait.
 if [ -f "$ROOT/mode-dial-restore.sh" ] && [ ! -L "$ROOT/mode-dial-restore.sh" ]; then
-    /bin/sh "$ROOT/mode-dial-restore.sh" </dev/null >> "$STATE/mode-dial-restore.log" 2>&1 7>&- &
+    printf '%s\n' "$$" > "$STATE/dial-boot.pending"
+    NX_DIAL_BOOT_OWNER=$$ NX_STATE_DIR="$STATE" /bin/sh "$ROOT/mode-dial-restore.sh" </dev/null >> "$STATE/mode-dial-restore.log" 2>&1 7>&- &
+fi
+# Start LUT restoration before the other workers so animation-restore
+# can observe boot-restore.active and defer its own camera access.
+if [ -f "$ROOT/lut-boot.sh" ] && [ ! -L "$ROOT/lut-boot.sh" ]; then
+    /bin/sh "$ROOT/lut-boot.sh" </dev/null >> "$STATE/lut-boot.log" 2>&1 7>&- &
+    lut_pid=$!
 fi
 if [ -f "$ROOT/animation-restore.sh" ] && [ ! -L "$ROOT/animation-restore.sh" ]; then
     /bin/sh "$ROOT/animation-restore.sh" </dev/null >> "$STATE/animation-restore.log" 2>&1 7>&- &
+fi
+wait_lut_admission() {
+    waited=0
+    while [ -n "${lut_pid:-}" ] && [ "$waited" -lt "$1" ] &&
+          [ ! -e "$STATE/lut-admission-prewarmed" ] && kill -0 "$lut_pid" 2>/dev/null; do
+        sleep 1
+        waited=$((waited+1))
+    done
+}
+if [ -f "$data_root/.state/fw-shutter-safe" ] && [ -f "$ROOT/shutter-safe-restore.sh" ] && [ ! -L "$ROOT/shutter-safe-restore.sh" ]; then
+    /bin/sh "$ROOT/shutter-safe-restore.sh" </dev/null >> "$STATE/shutter-safe-restore.log" 2>&1 7>&- &
+fi
+if [ -f "$data_root/.state/fw-highiso-nr" ] && [ -f "$ROOT/high-iso-nr-restore.sh" ] && [ ! -L "$ROOT/high-iso-nr-restore.sh" ]; then
+    /bin/sh "$ROOT/high-iso-nr-restore.sh" </dev/null >> "$STATE/high-iso-nr-restore.log" 2>&1 7>&- &
+fi
+if [ -f "$ROOT/view-assist.sh" ] && [ ! -L "$ROOT/view-assist.sh" ]; then
+    # Start the view-assist daemon only from saved preferences. Judge
+    # the saved prefs once: with every aid off and no daemon pidfile
+    # there is nothing to do (fresh boot), so skip sync and the retry
+    # loop entirely instead of re-reading the SD prefs every second.
+    # A stale pidfile (service restart) still gets one sync to stop
+    # the daemon. With any aid on, retry briefly because the daemon
+    # exits at once without an X display; survived means the pidfile
+    # pid still execs view_assist.arm on two checks 1 s apart. Sync
+    # never writes preferences, so a manual toggle still wins.
+    (
+        wait_lut_admission 5
+        va_data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+        va_any=0
+        for va_name in view-grid view-mask view-zebra view-hist view-center view-pip view-ghost; do
+            va_pref=$va_data/.state/$va_name
+            if [ -f "$va_pref" ] && [ ! -L "$va_pref" ]; then
+                IFS= read -r va_value < "$va_pref" || va_value=0
+                case $va_value in 1|2) va_any=1; break ;; esac
+            fi
+        done
+        if [ "$va_any" = 1 ] || [ -e "$STATE/view-assist.pid" ]; then
+            /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
+            if [ "$va_any" = 1 ]; then
+                va_seen=0; va_i=0
+                while [ "$va_i" -lt 30 ]; do
+                    va_pid=
+                    if [ -f "$STATE/view-assist.pid" ] && [ ! -L "$STATE/view-assist.pid" ]; then
+                        IFS= read -r va_pid < "$STATE/view-assist.pid" || va_pid=
+                    fi
+                    case $va_pid in ''|*[!0-9]*) va_pid= ;; esac
+                    if [ -n "$va_pid" ] && [ "$(readlink "/proc/$va_pid/exe" 2>/dev/null)" = "$ROOT/bin/view_assist.arm" ]; then
+                        va_seen=$((va_seen+1))
+                        [ "$va_seen" -ge 2 ] && break
+                    else
+                        va_seen=0
+                        /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
+                    fi
+                    va_i=$((va_i+1)); sleep 1
+                done
+            fi
+        fi
+    ) </dev/null >> "$STATE/view-assist-sync.log" 2>&1 7>&- &
 fi
 if [ -f "$ROOT/firmware-mod-restore.sh" ] && [ ! -L "$ROOT/firmware-mod-restore.sh" ] &&
    { [ -r /usr/lib/nx300m-mod/preload.sh ] || [ -f /var/run/nx300m-firmware-mod-ready ] ||
      [ -f /var/run/nx300m-exposure-ready ]; }; then
     /bin/sh "$ROOT/firmware-mod-restore.sh" </dev/null >> "$STATE/fw-restore-worker.log" 2>&1 7>&- &
 fi
-if [ -f "$ROOT/lut-boot.sh" ] && [ ! -L "$ROOT/lut-boot.sh" ]; then
-    /bin/sh "$ROOT/lut-boot.sh" </dev/null >> "$STATE/lut-boot.log" 2>&1 7>&- &
+restore_iso=0
+if [ -f "$data_root/.state/fw-auto-iso-max" ] && [ -f "$ROOT/auto-iso-restore.sh" ] && [ ! -L "$ROOT/auto-iso-restore.sh" ]; then
+    restore_iso=1
+fi
+if [ "$menu_candidate:$lut_first" = 1:1 ] || [ "$restore_iso" = 1 ]; then
+    # File prewarm ends just before Still takes the camera. Wait for the
+    # actual boot process, keeping the menu fallback for non-shooting modes.
+    (
+        waited=0
+        while [ "$waited" -lt 12 ] && [ -n "${lut_pid:-}" ] &&
+              kill -0 "$lut_pid" 2>/dev/null; do
+            sleep 1
+            waited=$((waited+1))
+        done
+        if [ "$menu_candidate:$lut_first" = 1:1 ]; then
+            start_menu_loader
+            [ -z "${menu_pid:-}" ] || wait "$menu_pid" || :
+        fi
+        if [ "$restore_iso" = 1 ]; then
+            # A slow S2 startup may outlive the menu fallback. Keep ISO out
+            # of that transaction, including the liveview readiness wait.
+            while [ -n "${lut_pid:-}" ] && kill -0 "$lut_pid" 2>/dev/null; do
+                [ "$waited" -lt 150 ] || { fn_note 'AUTO_ISO deferred too long; LUT boot still running'; exit 75; }
+                sleep 1
+                waited=$((waited+1))
+            done
+            iso_rc=0
+            /bin/sh "$ROOT/auto-iso-restore.sh" >> "$STATE/auto-iso-restore.log" 2>&1 || iso_rc=$?
+            fn_note "AUTO_ISO boot exit=$iso_rc"
+        fi
+    ) </dev/null >/dev/null 2>&1 7>&- &
 fi
 if [ "$restart_service" = 1 ]; then
     NX300M_AUTO_START=0 /bin/sh "$ROOT/start.sh" 7>&-

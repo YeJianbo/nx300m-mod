@@ -3,6 +3,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <android/hardware_buffer_jni.h>
+#include <string>
 #include "common.h"
 
 /**
@@ -15,12 +16,18 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_homesoft_photo_libraw_LibRaw_init(JN
 }
 extern "C" JNIEXPORT void JNICALL Java_com_homesoft_photo_libraw_LibRaw_recycle(JNIEnv* env, jobject jLibRaw){
     auto libRaw = getLibRaw(env, jLibRaw);
+    if (libRaw == nullptr) return;
     libRaw->recycle();
     delete libRaw;
+    if (contextFieldID != nullptr) {
+        env->SetLongField(jLibRaw, contextFieldID, 0);
+    }
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_open(JNIEnv* env, jobject jLibRaw, jstring file){
-    const char* nativeString = env->GetStringUTFChars(file, nullptr);
     auto libRaw = getLibRaw(env, jLibRaw);
+    if (libRaw == nullptr || file == nullptr) return LIBRAW_IO_ERROR;
+    const char* nativeString = env->GetStringUTFChars(file, nullptr);
+    if (nativeString == nullptr) return LIBRAW_IO_ERROR;
     int result = libRaw->open_file(nativeString);
     if(result==0) {
         result=libRaw->unpack();
@@ -30,6 +37,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_open(JNI
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_openBufferPtr(JNIEnv* env, jobject jLibRaw, jlong ptr, jint size) {
     auto libRaw = getLibRaw(env, jLibRaw);
+    if (libRaw == nullptr || ptr == 0 || size <= 0) return LIBRAW_IO_ERROR;
     int result=libRaw->open_buffer((void*)ptr, size);
     if(result==0){
         result=libRaw->unpack();
@@ -38,7 +46,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_openBuff
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_openBuffer(JNIEnv* env, jobject jLibRaw, jbyteArray buffer, jint size){
     auto libRaw = getLibRaw(env, jLibRaw);
+    if (libRaw == nullptr || buffer == nullptr || size <= 0 || env->GetArrayLength(buffer) < size) {
+        return LIBRAW_IO_ERROR;
+    }
     auto ptr = env->GetPrimitiveArrayCritical(buffer, nullptr);
+    if (ptr == nullptr) return LIBRAW_IO_ERROR;
     int result=libRaw->open_buffer(ptr, size);
     env->ReleasePrimitiveArrayCritical(buffer, ptr, 0);
     if(result==0){
@@ -47,11 +59,13 @@ extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_openBuff
     return result;
 }
 extern "C" JNIEXPORT jint JNICALL Java_com_homesoft_photo_libraw_LibRaw_openFd(JNIEnv* env, jobject jLibRaw, jint fd){
+    if (fd < 0) return LIBRAW_IO_ERROR;
     LibRaw_fd_datastream stream(fd);
     if (!stream.valid()) {
         return LIBRAW_IO_ERROR;
     }
     auto libRaw = getLibRaw(env, jLibRaw);
+    if (libRaw == nullptr) return LIBRAW_IO_ERROR;
     int result=libRaw->open_datastream(&stream);
     if(result==0){
         result=libRaw->unpack();
@@ -256,17 +270,15 @@ extern "C" JNIEXPORT void JNICALL Java_com_homesoft_photo_libraw_LibRaw_setCaptu
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_homesoft_photo_libraw_LibRaw_getCameraList(JNIEnv* env, jclass){
-    jstring result;
-    char message[1024*1024];
-    strcpy(message,"");
-    const char** list=libraw_cameraList();
-    int i;
-    for(i=0;i<libraw_cameraCount();i++){
-        strcat(message,list[i]);
-        strcat(message,"\n");
+    std::string message;
+    const char** list = libraw_cameraList();
+    const int count = libraw_cameraCount();
+    for (int i = 0; list != nullptr && i < count; i++) {
+        if (list[i] == nullptr) continue;
+        message += list[i];
+        message += '\n';
     }
-    result = env->NewStringUTF(message);
-    return result;
+    return env->NewStringUTF(message.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_homesoft_photo_libraw_LibRaw_getVersion(JNIEnv* env, jclass){

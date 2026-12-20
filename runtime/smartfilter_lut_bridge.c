@@ -1,6 +1,7 @@
 /* One stock SmartFilter slot hosts the independently selected RAM LUT.
  * No per-frame allocation, filesystem access, polling loop or colour fitting. */
 #include "smartfilter_lut_bridge.h"
+#include "nx_texture.h"
 
 enum { IDLE, FRAME, CONTROL, CAPTURE };
 
@@ -41,8 +42,14 @@ int nx_sf_enable(struct nx_sf_bridge *s, unsigned enabled) {
 
 int nx_sf_select(struct nx_sf_bridge *s, const char *id, unsigned generation,
                  unsigned strength, const unsigned short *table, unsigned bytes) {
+    return nx_sf_select_fx(s, id, generation, strength, table, bytes, 0);
+}
+
+int nx_sf_select_fx(struct nx_sf_bridge *s, const char *id, unsigned generation,
+                    unsigned strength, const unsigned short *table, unsigned bytes,
+                    unsigned fx) {
     unsigned n = 0;
-    if (!id || !generation || strength > 100 ||
+    if (!id || !generation || strength > 100 || !nx_tex_valid(fx) ||
         (table ? bytes != NX_SF_TABLE_WORDS * sizeof *table : bytes || strength)) return NX_SF_INVALID;
     while (n < NX_SF_LOOK_ID_SIZE && id[n]) ++n;
     if (!n || n >= NX_SF_LOOK_ID_SIZE) return NX_SF_INVALID;
@@ -62,6 +69,7 @@ int nx_sf_select(struct nx_sf_bridge *s, const char *id, unsigned generation,
     }
     s->profile.generation = generation;
     s->profile.strength = strength;
+    s->profile.fx = fx;
     set(&s->stats.selected_generation, generation);
     release(s);
     return NX_SF_OK;
@@ -74,8 +82,11 @@ static struct nx_sf_context *context(struct nx_sf_bridge *s, unsigned tid) {
 }
 
 int nx_sf_preview(struct nx_sf_bridge *s, void *node, void *image, void *data, unsigned mode) {
+    return nx_sf_preview_on_thread(s,node,image,data,mode,s->backend.thread_id(s->backend.opaque));
+}
+int nx_sf_preview_on_thread(struct nx_sf_bridge *s, void *node, void *image, void *data,
+                            unsigned mode, unsigned tid) {
     const struct nx_sf_backend *b = &s->backend;
-    unsigned tid = b->thread_id(b->opaque);
     struct nx_sf_context *nested = tid ? context(s, tid) : (void *)0;
     if (nested) {
         ++nested->stock_depth;
@@ -105,7 +116,10 @@ int nx_sf_preview(struct nx_sf_bridge *s, void *node, void *image, void *data, u
 }
 
 static int passthrough(struct nx_sf_bridge *s, unsigned effect, void *image, int selected) {
-    int result = s->backend.passthrough(s->backend.opaque, image);
+    /* Only an admitted zero-strength selection owns FRAME and the texture
+     * workspace. Busy, capture and error fallbacks must copy clean pixels. */
+    int result = s->backend.passthrough(s->backend.opaque, image,
+        selected && s->profile.generation ? s->profile.fx : 0);
     if (!result) {
         count(&s->stats.passthrough);
         if (selected && s->profile.generation) set(&s->stats.applied_generation, s->profile.generation);

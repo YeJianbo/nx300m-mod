@@ -1,6 +1,7 @@
 /* One existing SmartFilter slot hosts any selected look. No global UserData,
  * menu count, JPEG LUT hook, image-quality setting or pixel format is changed. */
 #include "smartfilter_ram.h"
+#include "nx_texture.h"
 
 __attribute__((visibility("hidden"),section(".config"))) struct nx_sfr_config nx_sfr_config;
 __attribute__((visibility("hidden"),section(".runtime"))) struct nx_sfr_runtime nx_sfr_runtime;
@@ -9,6 +10,16 @@ static unsigned get(const volatile unsigned *p) { return __atomic_load_n(p,__ATO
 static void put(volatile unsigned *p,unsigned n) { __atomic_store_n(p,n,__ATOMIC_RELEASE); }
 static void copy(void *to,const void *from,unsigned n) {
     unsigned char *d=to; const unsigned char *s=from; while(n--) *d++=*s++;
+}
+/* An active texture keeps the S2 topology up even at LUT strength 0:
+ * without the inserted path the stock effect would bypass both the LUT
+ * passthrough texture and this module entirely. Session/S2 only. */
+static int tex_wanted(void) {
+#ifdef NX_SFR_SESSION
+    return nx_sfr_config.profile==NX_SFR_S2&&nx_tex_active(nx_sfr_config.fx);
+#else
+    return 0;
+#endif
 }
 #ifdef NX_SFR_TEST_SYSCALL
 /* Standalone host test only; production keeps the inline ARM EABI boundary. */
@@ -34,6 +45,7 @@ static int syscall6(unsigned number,unsigned a,unsigned b,unsigned c,unsigned d,
 static unsigned tid(void *unused) { (void)unused; return (unsigned)syscall6(224,0,0,0,0,0,0); }
 #ifdef NX_SFR_SESSION
 static unsigned session_ms(void);
+static unsigned record_elapsed_ms(unsigned,unsigned *,unsigned *,unsigned *);
 static void sync_sensor_fps(unsigned s2_active);
 #endif
 /* A callback can only own a trace record while the window is armed: freeze and
@@ -151,7 +163,7 @@ static unsigned bypass_path(struct nx_sft_record *r) {
     if(get(&s->captures)||get(&s->bridge.capture_pending)) return NX_SFT_PATH_CAPTURE;
     if(get(&s->control_pause)||get(&s->bridge.paused)) return NX_SFT_PATH_CONTROL;
     if(!nx_sfr_config.enabled) return NX_SFT_PATH_DISABLED;
-    if(!nx_sfr_config.strength) return NX_SFT_PATH_STRENGTH_ZERO;
+    if(!nx_sfr_config.strength&&!tex_wanted()) return NX_SFT_PATH_STRENGTH_ZERO;
     return NX_SFT_PATH_BUSY;
 }
 /* Repeat observations are the normal case, so only a changed value touches the
@@ -165,8 +177,13 @@ static void observe(volatile unsigned *calls,volatile unsigned *last,volatile un
 static void enter(void) { __sync_fetch_and_add(&nx_sfr_runtime.inflight,1); }
 static void leave(void) { __sync_fetch_and_sub(&nx_sfr_runtime.inflight,1); }
 static void release_backend(void) {
-    if(__sync_sub_and_fetch(&nx_sfr_runtime.backend_active,1)==0)
-        syscall6(240,(unsigned)&nx_sfr_runtime.backend_active,1,0x7fffffffU,0,0,0);
+    if(__sync_sub_and_fetch(&nx_sfr_runtime.backend_active,1)) return;
+#ifdef NX_SFR_SESSION
+    /* Prepare increments captures before checking backend_active. The full
+     * barriers on both operations pair with FUTEX_WAIT's value check. */
+    if(!(nx_sfr_config.capture_legacy&NX_SFR_LEGACY_BACKEND)&&!get(&nx_sfr_runtime.captures)) return;
+#endif
+    syscall6(240,(unsigned)&nx_sfr_runtime.backend_active,1,0x7fffffffU,0,0,0);
 }
 #ifdef NX_SFR_SESSION
 static int session_initialize(void);
@@ -219,7 +236,17 @@ static void end(void *opaque) {
 /* Local wrappers give callback addresses PC-relative definitions. Taking an
  * external function's address can otherwise leave a link-time absolute GOT
  * word in a freestanding blob, even when no dynamic relocations remain. */
+#ifndef NX_SFR_TEST_SYSCALL
+/* Optional thumbnail tap for the view-assist overlay: publishes the
+ * pre-LUT input into the menu-live mailbox only while a reader owns it
+ * and heartbeats (see menu_live_frame.inc). The host probe test does not
+ * model the mailbox file, so the tap is compiled out there. */
+#include "menu_live_frame.inc"
+#endif
 static int render(void *opaque,void *image,const unsigned short *table) {
+#ifndef NX_SFR_TEST_SYSCALL
+    menu_frame_publish(image);
+#endif
     int rc=nx_sf_ipcs_render(opaque,image,table);
     if(rc) probe_note(nx_sfr_trace_current(),NX_SFR_PROBE_RENDER);
     return rc;
@@ -239,7 +266,10 @@ static int restore(void *opaque) {
     if(rc) probe_note(r,NX_SFR_PROBE_RESTORE);
     return rc;
 }
-static int passthrough(void *opaque,void *image) {
+static int passthrough(void *opaque,void *image,unsigned fx) {
+#ifndef NX_SFR_TEST_SYSCALL
+    menu_frame_publish(image);
+#endif
     struct nx_sft_record *r=nx_sfr_trace_current();
     if(r) {
         unsigned path=probe_path(r);
@@ -247,7 +277,7 @@ static int passthrough(void *opaque,void *image) {
         else if(r->path==NX_SFT_PATH_RENDER) r->path=NX_SFT_PATH_FALLBACK;
         else if(r->path==NX_SFT_PATH_UNKNOWN||r->path==NX_SFT_PATH_STOCK) r->path=bypass_path(r);
     }
-    return nx_sf_ipcs_passthrough(opaque,image);
+    return nx_sf_ipcs_passthrough(opaque,image,fx);
 }
 static unsigned real_mode(void) {
     void *common=nx_sfr_config.common_instance();
@@ -273,7 +303,7 @@ static int direct_passthrough(void *image) {
         r->path=bypass_path(r);
     else if(r&&r->path==NX_SFT_PATH_RENDER) r->path=NX_SFT_PATH_FALLBACK;
     __sync_fetch_and_add(&nx_sfr_runtime.s2_fallback,1);
-    int rc=nx_sf_ipcs_passthrough(&direct,image);
+    int rc=nx_sf_ipcs_passthrough(&direct,image,0);
     if(rc) { put(&nx_sfr_runtime.s2_fault,1); nx_sfr_runtime.init_error=rc; }
     return rc;
 }
@@ -332,14 +362,21 @@ static int ensure_body(struct nx_sft_record *r) {
         nx_sft_leave_stage(r,m,rc);
         if(rc) return rc;
     }
-    if(s->synced_generation!=c->generation) {
+    unsigned generation=get(&c->generation);
+    unsigned fx=0;
+#ifdef NX_SFR_SESSION
+    if(c->profile==NX_SFR_S2) fx=c->fx;
+#endif
+    if(__atomic_load_n(&s->synced_generation,__ATOMIC_ACQUIRE)!=generation||
+       __atomic_load_n(&s->bridge.profile.fx,__ATOMIC_ACQUIRE)!=fx) {
         if(r) r->flags|=NX_SFT_F_SELECT;
         struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_SELECT);
-        int rc=nx_sf_select(&s->bridge,c->look_id,c->generation,c->strength,
-                           c->strength?c->table:(void *)0,c->strength?sizeof c->table:0);
+        /* The adapter reads the same FRAME-owned profile as the LUT. */
+        int rc=nx_sf_select_fx(&s->bridge,c->look_id,generation,c->strength,
+                           c->strength?c->table:(void *)0,c->strength?sizeof c->table:0,fx);
         nx_sft_leave_stage(r,m,rc);
         if(rc) return rc;
-        s->synced_generation=c->generation;
+        __atomic_store_n(&s->synced_generation,generation,__ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -391,6 +428,7 @@ void nx_sfr_preview(void *self,void *image,void *data,unsigned mode) {
      * and fills output without opening IPCS or executing Miniature. */
     int result=0;
     if(rc) original(self,image,data,mode);
+    else if(caller_tid) result=nx_sf_preview_on_thread(&s->bridge,self,image,data,mode,caller_tid);
     else result=nx_sf_preview(&s->bridge,self,image,data,mode);
     if(synthetic) __sync_fetch_and_sub(&o->active,1);
     if(o&&!get(&o->active)&&!get(&o->pending)) put(&o->tid,0);
@@ -398,8 +436,17 @@ void nx_sfr_preview(void *self,void *image,void *data,unsigned mode) {
     commit_trace(r,result);
     leave();
 }
-int nx_sfr_effect(unsigned mode,void *image) {
+#ifdef NX_SFR_SESSION
+#include "smartfilter_still.inc"
+#endif
+__attribute__((noinline)) int nx_sfr_effect(unsigned mode,void *image) {
     enter();
+#ifdef NX_SFR_SESSION
+    int still_result;
+    if(still_ade((unsigned)__builtin_return_address(0)&~1U,mode,image,&still_result)){
+        leave();return still_result;
+    }
+#endif
     /* Resolve the thread id once: the enclosing preview record lookup and the
      * fallback reserve when the frame storage is full share this callback. */
     unsigned owner_tid=0;
@@ -413,9 +460,13 @@ int nx_sfr_effect(unsigned mode,void *image) {
     struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_EFFECT);
     observe(&nx_sfr_runtime.effect_calls,&nx_sfr_runtime.effect_last,&nx_sfr_runtime.effect_mask,mode);
     int (*original)(unsigned,void *)=(void *)nx_sfr_config.original[NX_SFR_EFFECT];
-    int owned=managed_image(image)||synthetic_scope();
+    /* The enabled bridge checks its own frame context. Only the disabled
+     * or uninitialized fallback needs to distinguish managed work here. */
+    int ready=get(&nx_sfr_runtime.initialized)==2;
+    int admitted=ready&&nx_sfr_config.enabled;
+    int owned=!admitted&&(managed_image(image)||synthetic_scope());
     int rc;
-    if(get(&nx_sfr_runtime.initialized)==2&&(nx_sfr_config.enabled||owned))
+    if(admitted||(ready&&owned))
         rc=nx_sf_effect(&nx_sfr_runtime.bridge,mode,image);
     else if(owned) rc=direct_passthrough(image);
     else { if(r) r->path=NX_SFT_PATH_STOCK; rc=original(mode,image); }
@@ -437,7 +488,7 @@ int nx_sfr_prepare(void *self,void (*callback)(void)) {
        !(capture&&capture->native)&&
        (get(&s->session.held)||get(&s->session.state)==NX_IPS_OPENING||
         get(&s->session.state)==NX_IPS_DRAINING)) {
-        nx_ips_fault(&s->session,-123); leave(); return -16;
+        nx_ips_fault(&s->session,-123); commit_trace(r,-16); leave(); return -16;
     }
 #endif
     /* Keep this lease until the real FinishOperation, even when Prepare fails:
@@ -480,15 +531,24 @@ int nx_sfr_finish(void *self) {
     commit_trace(r,rc);
     leave(); return rc;
 }
-unsigned nx_sfr_still_mode(void *self) {
+__attribute__((noinline)) unsigned nx_sfr_still_mode(void *self) {
     enter();
     unsigned (*original)(void *)=(void *)nx_sfr_config.original[NX_SFR_STILL_MODE];
     unsigned mode=original(self);
     observe(&nx_sfr_runtime.still_calls,&nx_sfr_runtime.still_last,&nx_sfr_runtime.still_mask,mode);
+#ifdef NX_SFR_SESSION
+    mode=still_dispatch((unsigned)__builtin_return_address(0)&~1U,self,mode);
+#endif
     if(nx_sfr_config.profile==NX_SFR_S1&&nx_sfr_config.enabled&&mode==NX_SFR_STILL_HOST_MODE) mode=0;
     leave(); return mode;
 }
 
+/* Stock 1.15 tests MFZoomEnable even for peak-only (no magnification).
+ * The enable byte changes before the stream, so cover both edges. */
+static int native_focus(const void *common) {
+    const volatile unsigned char *p=common;
+    return p&&(p[0x10]||get((const volatile unsigned *)(p+0x08))==10);
+}
 __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
     unsigned lr=(unsigned)__builtin_return_address(0)&~1U;
     enter();
@@ -503,9 +563,20 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
         /* These are the two stock topology-decision reads, not global
          * SmartFilter UserData. The stock item-change path compares/caches
          * this effective value and owns stream-off, drain and reconstruction. */
-        if(mode!=15||!c->insert_enabled||!c->enabled||!c->strength||
+        if(mode!=15||native_focus(self)||!c->insert_enabled||!c->enabled||!(c->strength||tex_wanted())||
            get(&s->s2_fault)||get(&s->bridge.fault)||get(&s->control_pause)) goto stock;
     } else if(role==NX_SFR_CREATE) {
+        /* SmartFilter and FocusPeak are alternative nodes in Create, while
+         * B2Y reads both settings. Keep this whole path native. Queued
+         * EXECUTE calls from the previous path still own their buffers. */
+        if(native_focus(self)) {
+            put(&s->s2_path,0);
+            #ifdef NX_SFR_SESSION
+            put(&s->refresh_attempt,0);
+            sync_sensor_fps(0);
+            #endif
+            goto stock;
+        }
         #ifdef NX_SFR_SESSION
         /* RecipeView::Register can prebuild in stopped state 1, followed by
          * Start(-1), which reuses that path without another Create. Preserve
@@ -518,7 +589,7 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
         if((state==1||state==2)&&(get(&s->initialized)!=2||
            (c->session_mode&&get(&s->session_initialized)!=2)||get(&s->bridge.fault))) {
             __sync_fetch_and_add(&s->create_deferred,1);
-            int want_fps=c->enabled&&c->strength&&c->insert_enabled&&!get(&s->s2_fault)&&
+            int want_fps=c->enabled&&(c->strength||tex_wanted())&&c->insert_enabled&&!get(&s->s2_fault)&&
                 !get(&s->bridge.fault)&&!get(&s->control_pause);
             sync_sensor_fps((unsigned)want_fps);
             if(!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->capture_hold_ms))
@@ -528,7 +599,7 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
         #endif
         /* Create reads this before configuring B2Y/LDC. Keep its decision for
          * the whole topology, including a later soft stop without a rebuild. */
-        int ready=mode==15&&c->insert_enabled&&c->enabled&&c->strength&&!get(&s->s2_fault)&&
+        int ready=mode==15&&c->insert_enabled&&c->enabled&&(c->strength||tex_wanted())&&!get(&s->s2_fault)&&
             !get(&s->control_pause)&&c->work_base&&c->work_size==NX_SFR_WORK_BYTES&&!ensure();
         #ifdef NX_SFR_SESSION
         sync_sensor_fps((unsigned)ready);
@@ -557,7 +628,7 @@ stock:
 static unsigned refresh_goal(void) {
     struct nx_sfr_config *c=&nx_sfr_config;
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
-    return c->enabled&&c->strength&&c->insert_enabled&&!get(&s->s2_fault)&&!get(&s->bridge.fault);
+    return c->enabled&&(c->strength||tex_wanted())&&c->insert_enabled&&!get(&s->s2_fault)&&!get(&s->bridge.fault);
 }
 static int refresh_running(void) {
     unsigned *liveview=nx_sfr_config.liveview_instance();
@@ -629,8 +700,10 @@ static int fps_pending(unsigned wanted) {
      * still happens at Create. */
     if(!cur) return 0;
     if(!wanted) return saved&&cur!=saved;
-    /* Above the cap: lower it. Factory already lower: keep the factory value. */
-    unsigned target=saved&&saved<limit?saved:limit;
+    /* Without a saved rate, Create can only lower the factory rate. A
+     * slower native stream already satisfies the cap after a photograph. */
+    if(!saved) return (c->capture_legacy&NX_SFR_LEGACY_REBUILD)?cur!=limit:cur>limit;
+    unsigned target=saved<limit?saved:limit;
     return target!=cur;
 }
 /* Still RAW/YCC/JPEG counters. Each pair is begin/end; unequal means the
@@ -736,8 +809,9 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
         stable=1;
     }
     if(!stable) return;                              /* retry next boundary */
-    int ok=generation&&generation!=c->generation&&mail_snap.checksum==hash&&
-        mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&mail_snap.strength<=100&&
+    int ok=generation&&generation>get(&c->generation)&&mail_snap.generation==generation&&
+        mail_snap.checksum==hash&&mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&
+        mail_snap.strength<=100&&nx_tex_valid(mail_snap.fx)&&
         (mail_snap.fps_limit==0||mail_snap.fps_limit==30||mail_snap.fps_limit==45||mail_snap.fps_limit==60);
     if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); nx_sfr_mail_clear_if_same(&m->seq,generation); return; }
     /* Commit the validated snapshot, never a later live re-read: those bytes
@@ -747,6 +821,7 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     copy(c->table,mail_snap.table,sizeof c->table);
     c->strength=mail_snap.strength;
     c->fps_limit=mail_snap.fps_limit;
+    c->fx=mail_snap.fx;
     c->enabled=1;
     c->insert_enabled=1;
     /* Keep the diagnostic ledger consistent with the consumed request: the
@@ -761,6 +836,13 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     /* Keep a generation published after our stable snapshot; the next frame
      * boundary must consume it instead of losing the user's newest choice. */
     nx_sfr_mail_clear_if_same(&m->seq,generation);
+}
+static void refresh_completed(struct nx_sfr_runtime *s) {
+    unsigned rs=get(&s->refresh_start_ms);
+    if(!__sync_bool_compare_and_swap(&s->refresh_pending,1,0)) return;
+    put(&s->refresh_state,7);
+    if(rs&&__sync_bool_compare_and_swap(&s->refresh_start_ms,rs,0))
+        record_elapsed_ms(rs,(void *)0,&s->refresh_total_ms,&s->refresh_max_ms);
 }
 /* Queue at the completed IPCM callback, before any SmartFilter node exists.
  * The frame thread never calls a stop/restart routine or waits for a rebuild. */
@@ -779,11 +861,24 @@ void nx_sfr_frame_callback(void *self,int which,void *image,void *data,unsigned 
      * operation, healthy session) — exactly where the refresh queue below is
      * allowed to act. */
     if(which!=1||c->profile!=NX_SFR_S2||c->probe_once) { leave(); return; }
+    /* The native focus transition owns the stream until its return. Leave
+     * mail queued and never ask the controller to reinsert S2 underneath it. */
+    if(native_focus(c->common_instance())) { leave(); return; }
     /* One snapshot of the admission state serves both gates. A capture or
      * control transition racing this read is re-checked by the controller
      * before it dispatches, and a stale busy value waits one frame. */
     unsigned idle=!get(&s->control_pause)&&!get(&s->captures)&&!get(&s->b2y_leases);
     unsigned pending=get(&s->refresh_pending);
+    /* A native asynchronous restart may resume frames without another
+     * controller message. Acknowledge only a completed, unqueued transition
+     * on the requested path and rate. State 20 still belongs to the controller. */
+    if(pending&&idle&&!get(&s->refresh_queued)&&refresh_running()&&real_mode()==15) {
+        unsigned wanted=refresh_goal();
+        if(wanted==get(&s->s2_path)&&!fps_pending(wanted)) {
+            refresh_completed(s);
+            pending=get(&s->refresh_pending);
+        }
+    }
     if(idle&&!pending&&!get(&s->refresh_queued)&&get(&s->initialized)==2) {
         unsigned seq=get(&s->mail.seq);
         if(seq&&seq!=c->generation) {
@@ -851,7 +946,8 @@ int nx_sfr_message_handle(void *self) {
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
     if(__sync_bool_compare_and_swap(&s->refresh_queued,1,2)) {
         if(!get(&s->refresh_pending)&&!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->control_pause)&&
-           c->profile==NX_SFR_S2&&!c->probe_once&&real_mode()==15&&refresh_running()) {
+           c->profile==NX_SFR_S2&&!c->probe_once&&!native_focus(c->common_instance())&&
+           real_mode()==15&&refresh_running()) {
             unsigned wanted=refresh_goal();
             /* The frame callback saw an idle encoder, but the controller can
              * consume this request later. Re-read the same factory counters
@@ -907,12 +1003,7 @@ int nx_sfr_message_handle(void *self) {
         /* Reaching running completes this transition even if a later LUT
          * request changed the goal. Let its next frame request that change,
          * rather than retaining an old pending flag indefinitely. */
-        if(state==7&&!get(liveview+0x38/4)) {
-            unsigned rs=get(&s->refresh_start_ms);
-            if(rs&&__sync_bool_compare_and_swap(&s->refresh_start_ms,rs,0))
-                record_elapsed_ms(rs,(void *)0,&s->refresh_total_ms,&s->refresh_max_ms);
-            put(&s->refresh_pending,0);
-        }
+        if(state==7&&!get(liveview+0x38/4)) refresh_completed(s);
     }
     leave(); return result;
 }

@@ -820,6 +820,12 @@ probe_5g() {
 
 # --- start -----------------------------------------------------------------
 start_service() {
+    mkdir -p "$RUN" "$RUNDIR" || { write_state failed runtime-dir; fail 'cannot create runtime dir'; }
+    chmod 700 "$RUNDIR" 2>/dev/null || :
+    # One writer at a time. A competing start is refused without touching the
+    # live workers or overwriting the owner's state file.
+    exec 9>>"$LOCK_FILE" || { write_state failed lock; fail 'cannot open lock file'; }
+    flock -n 9 || fail 'another request is running'
     current=$(read_state)
     case $current in
         starting:*|stopping)
@@ -845,13 +851,6 @@ start_service() {
     [ -f "$DRIVER1" ] && [ -f "$DRIVER2" ] || { write_state failed no-driver; fail "Wi-Fi driver modules missing"; }
 
     conflict=$(foreign_radio_user) && { write_state failed "conflict:$conflict"; fail "radio already in use: $conflict"; }
-
-    mkdir -p "$RUN" "$RUNDIR" || { write_state failed runtime-dir; fail 'cannot create runtime dir'; }
-    chmod 700 "$RUNDIR" 2>/dev/null || :
-    # One writer at a time. A second start is refused outright; a stop that
-    # arrives while we hold the lock waits and then tears down our result.
-    exec 9>>"$LOCK_FILE" || { write_state failed lock; fail 'cannot open lock file'; }
-    flock -n 9 || { write_state failed busy; fail 'another request is running'; }
 
     write_state starting load-driver
     if ! grep -q ath6kl_sdio /proc/modules 2>/dev/null; then
@@ -1007,16 +1006,16 @@ case $command in
         [ "$#" -eq 1 ] || fail 'probe-5g takes no arguments'
         probe_5g ;;
     stop)
-        # Closing the hotspot also closes the Telnet service that rode on it;
-        # a Telnet on some other network is untouched (owner check).
-        if [ -x "$ROOT/telnet_toggle.sh" ] && [ ! -L "$ROOT/telnet_toggle.sh" ]; then
-            /bin/sh "$ROOT/telnet_toggle.sh" disable >/dev/null 2>&1 || :
-        fi
         mkdir -p "$RUN" 2>/dev/null || :
         exec 9>>"$LOCK_FILE" || fail 'cannot open lock file'
         # A stop waits for any in-flight start to finish, then tears the
         # whole thing down; the request itself cannot be left half-started.
         flock 9 || fail 'cannot acquire hotspot lock'
+        # Closing the hotspot also closes the Telnet service that rode on it;
+        # a Telnet on some other network is untouched (owner check).
+        if [ -x "$ROOT/telnet_toggle.sh" ] && [ ! -L "$ROOT/telnet_toggle.sh" ]; then
+            /bin/sh "$ROOT/telnet_toggle.sh" disable >/dev/null 2>&1 9>&- || :
+        fi
         printf 'HOTSPOT_STOP removed=%s\n' "$(stop_service)" ;;
     status|state|credentials) report_status ;;
 esac

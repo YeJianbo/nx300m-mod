@@ -14,6 +14,7 @@ package com.nxwa.nxconnect.net
 import android.content.Context
 import android.net.Network
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.net.Proxy
 
@@ -32,4 +33,8 @@ class AndroidHttpBinder(private val network: Network?) : HttpBinder {
         (network?.openConnection(url, Proxy.NO_PROXY) ?: url.openConnection(Proxy.NO_PROXY)) as HttpURLConnection
 
     override fun bind(conn: HttpURLConnection) = Unit
+
+    override fun bindSocket(socket: Socket) {
+        network?.bindSocket(socket)
+    }
 }

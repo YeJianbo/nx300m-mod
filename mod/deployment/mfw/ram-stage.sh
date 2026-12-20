@@ -76,7 +76,7 @@ file_list=
 validate_relative() {
     case $1 in ''|/*|*[!A-Za-z0-9_./-]*|*/|*//*|.|..|./*|../*|*/./*|*/../*|*/.|*/..|.state|.state/*|DISABLED|NO_PANEL_SHORTCUT|TRACE_HTTP|RESTART_SERVICE|.runtime-*) return 1 ;; esac
 }
-copy_files() {
+copy_deferred_files() {
     set --
     copy_dir=
     while IFS= read -r relative; do
@@ -92,7 +92,7 @@ copy_files() {
         esac
         if [ "$directory" != "$copy_dir" ]; then
             if [ "$#" -gt 0 ]; then
-                [ "$deferred" -eq 0 ] || deferred_alive || fail 'deferred runtime or source is no longer active'
+                deferred_alive || fail 'deferred runtime or source is no longer active'
                 cp "$@" "$stage/$copy_dir/" || fail "cannot stage directory: $copy_dir"
             fi
             copy_dir=$directory
@@ -102,7 +102,7 @@ copy_files() {
         set -- "$@" "$SOURCE/$relative"
     done < "$file_list"
     if [ "$#" -gt 0 ]; then
-        [ "$deferred" -eq 0 ] || deferred_alive || fail 'deferred runtime or source is no longer active'
+        deferred_alive || fail 'deferred runtime or source is no longer active'
         cp "$@" "$stage/$copy_dir/" || fail "cannot stage directory: $copy_dir"
     fi
     # Preserve the manifest snapshot; each other file is copied only into its
@@ -123,23 +123,35 @@ copy_files() {
 verify_files() {
     verifier=$1/bin/ram_asset_verify.arm
     [ "$deferred" -eq 0 ] || verifier=$ROOT/bin/ram_asset_verify.arm
+    if [ "$deferred" -eq 0 ] && [ "$1" = "$stage" ]; then
+        # Only the verified RAM helper runs. It creates the fresh tree and
+        # then compares every file, including itself, before publication.
+        mkdir "$stage/bin" && cp "$SOURCE/bin/ram_asset_verify.arm" "$verifier" &&
+            chmod 500 "$verifier" || return 1
+        set -- --stage "$SOURCE" "$stage" "$file_list"
+    else
+        set -- "$SOURCE" "$1" "$file_list"
+    fi
     # Bootstrap trust with the stock cmp before executing this RAM-only tool.
     # It then checks every listed source/destination byte in a single process.
     [ -f "$SOURCE/bin/ram_asset_verify.arm" ] && [ ! -L "$SOURCE/bin/ram_asset_verify.arm" ] &&
         [ -f "$verifier" ] && [ ! -L "$verifier" ] &&
         cmp -s "$SOURCE/bin/ram_asset_verify.arm" "$verifier" || return 1
-    "$verifier" "$SOURCE" "$1" "$file_list"
+    "$verifier" "$@"
 }
 
 check_capacity() {
     # Account only the manifest assets, not unrelated SD backups.
     required_kb=0
+    verifier_listed=0
     set --
     while IFS= read -r relative; do
         validate_relative "$relative" || fail 'invalid runtime file list entry'
         [ -f "$SOURCE/$relative" ] && [ ! -L "$SOURCE/$relative" ] || fail "source file missing or linked: $relative"
+        [ "$relative" != bin/ram_asset_verify.arm ] || verifier_listed=1
         set -- "$@" "$SOURCE/$relative"
     done < "$file_list"
+    [ "$deferred" -eq 1 ] || [ "$verifier_listed" -eq 1 ] || fail 'RAM verifier missing from runtime list'
     # BusyBox stat accepts multiple operands. Collect sizes in one process
     # instead of loading the applet once for every small resource on cold boot.
     asset_count=$#
@@ -255,9 +267,19 @@ if [ "$deferred" -eq 1 ]; then
     fi
     printf 'loading\n' > "$STATE/deferred-assets.state"
     cp "$ROOT/runtime-files.list" "$stage/runtime-files.list" || fail 'cannot snapshot deferred manifest'
+    deferred_manifest=$stage/verify.snapshot.next
+    set --
+    while IFS= read -r relative; do
+        validate_relative "$relative" || fail 'invalid runtime file list entry'
+        set -- "$@" "$SOURCE/$relative"
+    done < "$stage/runtime-files.list"
+    printf 'manifest root=%s\n' "$SOURCE" > "$deferred_manifest" || fail 'cannot record deferred manifest snapshot'
+    if [ "$#" -gt 0 ]; then
+        stat -c '%n:%s:%Y' "$@" >> "$deferred_manifest" || fail 'cannot stat deferred manifest files'
+    fi
     file_list=$ROOT/.runtime-deferred.list
     check_capacity
-    copy_files
+    copy_deferred_files
     verify_files "$stage" || fail 'deferred source changed or RAM verification failed'
     deferred_alive || fail 'deferred runtime or source changed before publication'
     # Publish the complete website. The core root
@@ -269,6 +291,13 @@ if [ "$deferred" -eq 1 ]; then
             mv "$stage/web_root.previous" "$ROOT/web_root" || :
             fail 'cannot publish web resources'
         fi
+    fi
+    deferred_alive || fail 'deferred runtime or source changed before manifest snapshot'
+    # Keep the proof of the core bytes from the original verified stage.
+    # A change during the deferred load forces a full verify at next wake.
+    if awk -v prefix="$SOURCE/web_root/" 'index($0,prefix)!=1' "$deferred_manifest" > "$stage/core.snapshot" &&
+       cmp -s "$stage/core.snapshot" "$STATE/verify.snapshot"; then
+        mv -f "$deferred_manifest" "$STATE/verify.snapshot" || fail 'cannot publish deferred manifest snapshot'
     fi
     printf 'ready\n' > "$ROOT/.runtime-assets-ready"
     printf 'ready\n' > "$STATE/deferred-assets.state"
@@ -420,7 +449,6 @@ fi
 verified=$ROOT
 if [ "$same" -eq 0 ]; then
     check_capacity
-    copy_files
     verify_files "$stage" || fail 'source changed during staging or RAM verification failed'
     [ "$defer_assets" -eq 0 ] || mkdir -p "$stage/web_root"
     verified=$stage
@@ -454,22 +482,33 @@ owned_remote_process() {
     [ "$owned" -eq 1 ] && [ "$2" = "$REMOTE" ] || return 1
     record_alive || return 1
     [ "$1" = "$REC_PID" ] && return 0
-    # The X11 helpers are direct forks of this exact remote. A matching basename
-    # alone cannot establish ownership of another SD or stale service instance.
+    # REC also forks a persistent back-focus worker. Verify both links
+    # before accepting that worker as part of this RAM generation.
+    local helper_start helper_comm helper_stat helper_fields helper_pid helper_parent rec_start rec_comm
     helper_start=$(process_start "$1") || return 1
     IFS= read -r helper_comm < "/proc/$1/comm" || return 1
-    case $helper_comm in nx-x11-worker|nx-custom-key|nx-wifi-key|nx-menu-key|nx-usb-worker) ;; *) return 1 ;; esac
+    case $helper_comm in nx-x11-worker|nx-custom-key|nx-wifi-key|nx-menu-key|nx-usb-worker|nx-fn-srw|nx-rec-key|nx-rec-bf) ;; *) return 1 ;; esac
     IFS= read -r helper_stat < "/proc/$1/stat" || return 1
     helper_fields=${helper_stat##*) }
     set -- "$1" $helper_fields
-    [ "$#" -ge 3 ] && [ "$3" = "$REC_PID" ] || return 1
+    [ "$#" -ge 3 ] || return 1
     helper_pid=$1
+    helper_parent=$3
+    if [ "$helper_comm" = nx-rec-bf ]; then
+        rec_start=$(process_start "$helper_parent") || return 1
+        IFS= read -r rec_comm < "/proc/$helper_parent/comm" || return 1
+        [ "$rec_comm" = nx-rec-key ] || return 1
+        owned_remote_process "$helper_parent" "$REMOTE" || return 1
+        identity_alive "$helper_parent" "$rec_start" "$REC_BOOT" "$REC_EXE" "$REC_EXE_ID" || return 1
+    else
+        [ "$helper_parent" = "$REC_PID" ] || return 1
+    fi
     identity_alive "$helper_pid" "$helper_start" "$REC_BOOT" "$REC_EXE" "$REC_EXE_ID" || return 1
     record_alive || return 1
     IFS= read -r helper_stat < "/proc/$helper_pid/stat" || return 1
     helper_fields=${helper_stat##*) }
     set -- $helper_fields
-    [ "$#" -ge 2 ] && [ "$2" = "$REC_PID" ]
+    [ "$#" -ge 2 ] && [ "$2" = "$helper_parent" ]
 }
 processes=$("$verified/bin/ram_asset_verify.arm" --process-scan "$SOURCE") || fail 'cannot audit existing service processes'
 while read -r kind pid; do

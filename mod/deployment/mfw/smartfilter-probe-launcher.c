@@ -157,6 +157,8 @@ static void redirect(const char *out, const char *err, int keep_locks) {
     c=open_regular(err,O_WRONLY|O_CREAT|O_APPEND,0600);
     if (dup2(c,2)<0) die("stderr");
     if (c>2) close(c);
+    /* open_regular sets FD_CLOEXEC; dup2 onto the same descriptor is a no-op. */
+    if (syscall(SYS_fcntl,1,F_SETFD,0)<0 || syscall(SYS_fcntl,2,F_SETFD,0)<0) die("clear close-on-exec");
 }
 static void job_ok(const char *p) {
     struct stat s; struct statfs fs;

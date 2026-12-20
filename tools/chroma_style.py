@@ -54,7 +54,7 @@ def request(operation=2, *, hue=10, saturation=10, include_context=False):
     request_id = secrets.randbelow(0x7ffffffe) + 1
     wire = f'{request_id} {int(time.time()) + 6} {operation} {hue} {saturation}'
     result = subprocess.run(
-        ['wsl.exe', '-u', 'root', '-e', 'nsenter', '-t', str(namespace), '--mount',
+        ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'nsenter', '-t', str(namespace), '--mount',
          'sh', '-c', TRANSPORT, 'sh', wire, str(request_id), 'context' if include_context else ''],
         capture_output=True, timeout=15,
     )

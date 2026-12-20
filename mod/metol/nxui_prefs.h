@@ -56,34 +56,42 @@ static enum nx_hud_theme nx_ui_pref_read_hud_theme(void) {
     return NX_HUD_THEME_CLASSIC;
 }
 static int nx_ui_pref_write(const char *name,const char *text) {
-    char directory[NXUI_PATH],file[NXUI_PATH],temporary[NXUI_PATH];struct stat64 st;
+    char directory[NXUI_PATH],file[NXUI_PATH],lock_path[NXUI_PATH];struct stat64 st;
     const char *data=nx_ui_data_root();
     if(!nx_mod_root_valid(data)||strchr(name,'/')||strstr(name,".."))return 0;
     snprintf(directory,sizeof directory,"%s/.state",data);
     if((mkdir(directory,0700)&&errno!=EEXIST)||__lxstat64(3,directory,&st)||!S_ISDIR(st.st_mode))return 0;
     if(snprintf(file,sizeof file,"%s/%s",directory,name)>=(int)sizeof file||
-       snprintf(temporary,sizeof temporary,"%s/%s.ui-next",directory,name)>=(int)sizeof temporary)return 0;
+       snprintf(lock_path,sizeof lock_path,"%s/.prefs.lock",directory)>=(int)sizeof lock_path)return 0;
+    int lock=open(lock_path,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(lock<0||__fxstat64(3,lock,&st)||!S_ISREG(st.st_mode)){
+        if(lock>=0)close(lock);
+        return 0;
+    }
+    int locked;
+    do locked=flock(lock,LOCK_EX); while(locked&&errno==EINTR);
+    if(locked){close(lock);return 0;}
+    int result=0;
     size_t length=strlen(text);
     {
-        int existing=open(file,O_RDONLY|O_NOFOLLOW);
+        int existing=open(file,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         if(existing>=0){
             char current[256];struct stat64 cst;
             if(!__fxstat64(3,existing,&cst)&&S_ISREG(cst.st_mode)&&(size_t)cst.st_size==length&&length<=sizeof current){
-                ssize_t got=read(existing,current,length);
-                if(got==(ssize_t)length&&memcmp(current,text,length)==0){close(existing);return 1;}
+                size_t got=0;
+                while(got<length){
+                    ssize_t n=read(existing,current+got,length-got);
+                    if(n>0)got+=(size_t)n;
+                    else if(n<0&&errno==EINTR)continue;
+                    else break;
+                }
+                if(got==length&&memcmp(current,text,length)==0){close(existing);result=1;goto done;}
             }
             close(existing);
         }
     }
-    int fd=open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);if(fd<0)return 0;
-    int ok=write(fd,text,length)==(ssize_t)length;
-    if(fsync(fd))ok=0;
-    if(close(fd))ok=0;
-    if(!ok){unlink(temporary);return 0;}
-    /* Remove the prior entry before rename so exFAT does not retain a duplicate
-     * stale directory entry alongside the newly published value. */
-    if(unlink(file)&&errno!=ENOENT){unlink(temporary);return 0;}
-    if(rename(temporary,file)){unlink(temporary);return 0;}
-    fd=open(directory,O_RDONLY|O_DIRECTORY);if(fd<0)return 0;
-    ok=!fsync(fd);if(close(fd))ok=0;return ok;
+    result=nx_atomic_text_write_card(directory,name,text,length)==1;
+done:
+    close(lock);
+    return result;
 }

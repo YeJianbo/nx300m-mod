@@ -32,7 +32,20 @@ object MediaStoreWriter {
 
     private const val ALBUM = "NXConnect"
 
-    class Target(val uri: Uri?, val output: OutputStream?, val displayPath: String)
+    class Target(val uri: Uri?, output: OutputStream?, val displayPath: String) {
+        var output: OutputStream? = output
+            private set
+
+        fun closeOutput() {
+            val stream = output ?: return
+            output = null
+            try {
+                stream.flush()
+            } finally {
+                stream.close()
+            }
+        }
+    }
 
     fun createImageTarget(ctx: Context, displayName: String): Target {
         val mime = mimeOf(displayName)
@@ -116,33 +129,91 @@ object MediaStoreWriter {
 
     private fun NxLog(msg: String) = com.nxwa.nxconnect.NxApp.log(msg)
 
-    /** 下载结束后调用；Q+ 需要清掉 IS_PENDING 才会出现在相册里 */
-    fun finish(ctx: Context, target: Target, lensMetadata: String? = null) {
-        target.output?.flush()
-        target.output?.close()
-        if (lensMetadata != null && (target.displayPath.endsWith(".jpg", true) || target.displayPath.endsWith(".jpeg", true))) {
-            if (target.uri != null) {
-                ctx.contentResolver.openFileDescriptor(target.uri, "rw")?.use {
-                    com.nxwa.nxconnect.ui.LensMetadata.write(androidx.exifinterface.media.ExifInterface(it.fileDescriptor), lensMetadata)
-                } ?: error("无法写入镜头信息")
-                ctx.contentResolver.openFileDescriptor(target.uri, "r")?.use {
-                    com.nxwa.nxconnect.ui.LensMetadata.verify(androidx.exifinterface.media.ExifInterface(it.fileDescriptor), lensMetadata)
-                } ?: error("无法读回镜头信息")
-            } else {
-                com.nxwa.nxconnect.ui.LensMetadata.write(androidx.exifinterface.media.ExifInterface(target.displayPath), lensMetadata)
-                com.nxwa.nxconnect.ui.LensMetadata.verify(androidx.exifinterface.media.ExifInterface(target.displayPath), lensMetadata)
+    /** 下载结束后调用；Q+ 需要清掉 IS_PENDING 才会出现在相册里。返回 GPS 是否实际写入。 */
+    fun finish(
+        ctx: Context,
+        target: Target,
+        lensMetadata: String? = null,
+        geoPoint: com.nxwa.nxconnect.data.GeoPoint? = null,
+        captureTimeMs: Long? = null,
+        captureOffset: String? = null,
+    ): Boolean {
+        var gpsWritten = false
+        target.closeOutput()
+        if (target.displayPath.endsWith(".jpg", true) || target.displayPath.endsWith(".jpeg", true)) {
+            if (lensMetadata != null) {
+                if (target.uri != null) {
+                    ctx.contentResolver.openFileDescriptor(target.uri, "rw")?.use {
+                        com.nxwa.nxconnect.ui.LensMetadata.write(androidx.exifinterface.media.ExifInterface(it.fileDescriptor), lensMetadata)
+                    } ?: error("无法写入镜头信息")
+                    ctx.contentResolver.openFileDescriptor(target.uri, "r")?.use {
+                        com.nxwa.nxconnect.ui.LensMetadata.verify(androidx.exifinterface.media.ExifInterface(it.fileDescriptor), lensMetadata)
+                    } ?: error("无法读回镜头信息")
+                } else {
+                    com.nxwa.nxconnect.ui.LensMetadata.write(androidx.exifinterface.media.ExifInterface(target.displayPath), lensMetadata)
+                    com.nxwa.nxconnect.ui.LensMetadata.verify(androidx.exifinterface.media.ExifInterface(target.displayPath), lensMetadata)
+                }
             }
+            // GPS and capture time go only into JPEG copies; a downloaded SRW is never rewritten here.
+            // Re-check the live switch and permission right before writing: a batch frozen
+            // earlier must not keep writing GPS after the user turns 照片定位 off or revokes it.
+            val effectiveGeo = geoPoint?.takeIf {
+                com.nxwa.nxconnect.data.GeoTagging.isLiveAllowed(ctx)
+            }
+            if (effectiveGeo != null || captureTimeMs != null) {
+                val normalizedOffset = captureOffset?.let { com.nxwa.nxconnect.data.CaptureTime.normalizeOffset(it) }
+                fun writeGeo(exif: androidx.exifinterface.media.ExifInterface) {
+                    if (captureTimeMs != null) {
+                        val stamp = com.nxwa.nxconnect.data.CaptureTime.formatExifDateTime(captureTimeMs, normalizedOffset)
+                        exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
+                        exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME, stamp)
+                        if (normalizedOffset != null) {
+                            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_OFFSET_TIME_ORIGINAL, normalizedOffset)
+                            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_OFFSET_TIME, normalizedOffset)
+                        }
+                    }
+                    if (effectiveGeo != null) com.nxwa.nxconnect.data.GeoTagExif.apply(exif, effectiveGeo)
+                    exif.saveAttributes()
+                }
+                fun verifyGeo(exif: androidx.exifinterface.media.ExifInterface) {
+                    if (effectiveGeo != null) com.nxwa.nxconnect.data.GeoTagExif.verify(exif, effectiveGeo)
+                    if (captureTimeMs != null) {
+                        val expected = com.nxwa.nxconnect.data.CaptureTime.formatExifDateTime(captureTimeMs, normalizedOffset)
+                        check(exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL) == expected) {
+                            "拍摄时间写入后读回不一致"
+                        }
+                        if (normalizedOffset != null) {
+                            check(com.nxwa.nxconnect.data.CaptureTime.normalizeOffset(
+                                exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_OFFSET_TIME_ORIGINAL),
+                            ) == normalizedOffset) { "时区偏移写入后读回不一致" }
+                        }
+                    }
+                }
+                if (target.uri != null) {
+                    ctx.contentResolver.openFileDescriptor(target.uri, "rw")?.use {
+                        writeGeo(androidx.exifinterface.media.ExifInterface(it.fileDescriptor))
+                    } ?: error("无法写入定位信息")
+                    ctx.contentResolver.openFileDescriptor(target.uri, "r")?.use {
+                        verifyGeo(androidx.exifinterface.media.ExifInterface(it.fileDescriptor))
+                    } ?: error("无法读回定位信息")
+                } else {
+                    writeGeo(androidx.exifinterface.media.ExifInterface(target.displayPath))
+                    verifyGeo(androidx.exifinterface.media.ExifInterface(target.displayPath))
+                }
+            }
+            gpsWritten = effectiveGeo != null
         } else if (lensMetadata != null && target.displayPath.endsWith(".srw", true)) {
             writeSrwMetadata(ctx, target, lensMetadata)
         }
         val uri = target.uri ?: run {
             android.media.MediaScannerConnection.scanFile(ctx, arrayOf(target.displayPath), null, null)
-            return
+            return gpsWritten
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             check(ctx.contentResolver.update(uri, values, null, null) > 0) { "无法发布下载文件" }
         }
+        return gpsWritten
     }
 
     private fun writeSrwMetadata(ctx: Context, target: Target, metadata: String) {
@@ -182,7 +253,7 @@ object MediaStoreWriter {
 
     fun abort(ctx: Context, target: Target) {
         try {
-            target.output?.close()
+            target.closeOutput()
         } catch (e: Exception) {
             // 忽略
         }

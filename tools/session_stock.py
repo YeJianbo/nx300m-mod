@@ -43,6 +43,7 @@ def empty_state():
              'exposure_controls_ready': False,
              'capture_status_ready': False,
              'shutter_limit_ready': False,
+             'shutter_safe_ready': False,
              'color_style_ready': False, 'chroma_style_ready': False,
              'contrast_style_ready': False, 'sharpness_style_ready': False,
              'source_rgb_style_ready': False,
@@ -78,7 +79,7 @@ def _run_windows_inspection():
         _pending_inspection = None
     script = wsl_path(PROJECT) + '/tools/session_stock.py'
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    process = subprocess.Popen(['wsl.exe', '-u', 'root', '-e', *wsl_session_environment(), 'python3', script],
+    process = subprocess.Popen(['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', *wsl_session_environment(), 'python3', script],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
     try:
         stdout, stderr = process.communicate(timeout=INSPECT_TIMEOUT)
@@ -194,6 +195,11 @@ def _inspect_local_session():
         shutter_limit_ready = False
         try:
             shutter_limit_ready = int((runtime/'nx300m-shutter-limit-ready').read_text().strip()) in camera_namespace_pids
+        except (OSError, ValueError):
+            pass
+        shutter_safe_ready = False
+        try:
+            shutter_safe_ready = int((runtime/'nx300m-shutter-safe-ready').read_text().strip()) in camera_namespace_pids
         except (OSError, ValueError):
             pass
         color_style_ready = False
@@ -340,6 +346,7 @@ def _inspect_local_session():
                 'exposure_controls_ready': exposure_ready,
                 'capture_status_ready': scalar_ready['capture-status'],
                 'shutter_limit_ready': shutter_limit_ready,
+                'shutter_safe_ready': shutter_safe_ready,
                 'color_style_ready': color_style_ready, 'chroma_style_ready': chroma_style_ready,
                 'contrast_style_ready': scalar_ready['contrast'], 'sharpness_style_ready': scalar_ready['sharpness'],
                 'source_rgb_style_ready': scalar_ready['source-rgb'],

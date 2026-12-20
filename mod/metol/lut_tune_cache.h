@@ -151,6 +151,32 @@ static int nx_tune_cache_evict(const char *root,const char *just_composed_dir) {
     free(candidates);
     return remaining;
 }
+static int nx_tune_cache_read_full(int fd,void *buffer,size_t size) {
+    unsigned char *out=buffer;size_t got=0;
+    while(got<size) {
+        ssize_t n=read(fd,out+got,size-got);
+        if(n>0)got+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else return 0;
+    }
+    unsigned char extra;
+    for(;;) {
+        ssize_t n=read(fd,&extra,1);
+        if(n==0)return 1;
+        if(n<0&&errno==EINTR)continue;
+        return 0;
+    }
+}
+static int nx_tune_cache_write_full(int fd,const void *data,size_t size) {
+    const unsigned char *p=data;size_t put=0;
+    while(put<size) {
+        ssize_t n=write(fd,p+put,size-put);
+        if(n>0)put+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else return 0;
+    }
+    return 1;
+}
 /* The cache key includes both source tables and the output controls. A cache
  * hit is also compared byte for byte, so a hash collision cannot alias looks.
  * All writes finish in a private directory before publishing a selectable path. */
@@ -185,7 +211,7 @@ static inline int nx_tune_cache(const char *id,const struct nx_lut_tune *t,unsig
         for(int k=0;k<=composed;k++) {
             snprintf(file,sizeof file,"%s/%s",directory,names[k]);
             uint16_t check[2190];int fd=open(file,O_RDONLY|O_NOFOLLOW);if(fd<0){hit=0;break;}
-            int ok=read(fd,check,4380)==4380 && read(fd,&st,1)==0 && !memcmp(check,tables[k],4380);close(fd);if(!ok)hit=0;
+            int ok=nx_tune_cache_read_full(fd,check,4380)&&!memcmp(check,tables[k],4380);close(fd);if(!ok)hit=0;
         }
         if(hit&&!composed) {
             snprintf(file,sizeof file,"%s/table-stock3d.d4lut",directory);
@@ -207,7 +233,7 @@ static inline int nx_tune_cache(const char *id,const struct nx_lut_tune *t,unsig
         for(int k=0;k<=composed;k++) {
             snprintf(file,sizeof file,"%s/%s",temp,names[k]);int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
             if(fd<0){ok=0;break;}
-            if(write(fd,tables[k],4380)!=4380||fsync(fd))ok=0;
+            if(!nx_tune_cache_write_full(fd,tables[k],4380)||fsync(fd))ok=0;
             if(close(fd))ok=0;
             if(!ok)break;
         }

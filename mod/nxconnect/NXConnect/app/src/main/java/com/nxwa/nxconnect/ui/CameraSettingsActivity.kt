@@ -7,12 +7,17 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.RadioButton
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.nxwa.nxconnect.NxApp
 import com.nxwa.nxconnect.R
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.nxwa.nxconnect.net.NxCamera
+import com.nxwa.nxconnect.transfer.AutoTransferMode
+import com.nxwa.nxconnect.transfer.AutoTransferPrefs
+import com.nxwa.nxconnect.transfer.DownloadService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -62,6 +67,7 @@ class CameraSettingsActivity : OneUiInfoActivity() {
             OneUiTransitions.open(this, Intent(this, LutLibraryActivity::class.java)
                 .putExtra("camera_tab", NxApp.camera?.profile?.looks == true))
         }
+        autoTransferCard()
         if (camera == null) {
             page.card().addView(page.text("连接相机后可查看和调整设置。", secondary = true))
             return
@@ -102,6 +108,71 @@ class CameraSettingsActivity : OneUiInfoActivity() {
             }
         }
         message?.let { page.card().addView(page.text(it, size = 13f, secondary = true)) }
+    }
+
+    private fun autoTransferCard() {
+        val card = page.card()
+        val enabled = AutoTransferPrefs.mode(this) != AutoTransferMode.OFF
+        val switchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = page.dp(56)
+        }
+        switchRow.addView(page.text("边拍边传", 17f).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val formats = listOf(
+            AutoTransferMode.JPEG to "仅 JPEG",
+            AutoTransferMode.SRW to "仅 SRW",
+            AutoTransferMode.BOTH to "JPEG + SRW",
+        )
+        val radios = mutableListOf<Pair<AutoTransferMode, RadioButton>>()
+        val formatRows = mutableListOf<LinearLayout>()
+        var switch: MaterialSwitch? = null
+        fun refreshFormats() {
+            val selected = AutoTransferPrefs.format(this)
+            for ((mode, radio) in radios) radio.isChecked = mode == selected
+            val alpha = if (switch?.isChecked == true) 1f else 0.38f
+            formatRows.forEach { it.alpha = alpha }
+        }
+        for ((mode, label) in formats) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = page.dp(48)
+                isFocusable = true
+                setPadding(page.dp(8), 0, page.dp(8), 0)
+                setOnClickListener {
+                    AutoTransferPrefs.setFormat(this@CameraSettingsActivity, mode)
+                    refreshFormats()
+                }
+            }
+            val radio = RadioButton(this).apply {
+                isFocusable = false
+                isClickable = false
+            }
+            row.addView(radio)
+            row.addView(page.text(label, 16f))
+            radios.add(mode to radio)
+            formatRows.add(row)
+            card.addView(row)
+        }
+        val createdSwitch = MaterialSwitch(this).apply { isChecked = enabled }
+        switch = createdSwitch
+        createdSwitch.setOnCheckedChangeListener { _, checked ->
+            if (checked) {
+                AutoTransferPrefs.setMode(this, AutoTransferPrefs.format(this))
+                NxApp.camera?.let { DownloadService.startWatch(this, it, forceRebaseline = true) }
+            } else {
+                AutoTransferPrefs.setMode(this, AutoTransferMode.OFF)
+                DownloadService.stopWatcherNow(this)
+            }
+            refreshFormats()
+        }
+        switchRow.addView(createdSwitch)
+        card.addView(switchRow, 0)
+        refreshFormats()
     }
 
     private fun openExtension(camera: NxCamera, section: ExposureSettingsDialog.Section) {

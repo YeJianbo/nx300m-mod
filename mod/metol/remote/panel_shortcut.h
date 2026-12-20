@@ -40,6 +40,9 @@ static void panel_launch_script(long long triggered_at,const char *script,int lu
  * open the phone-connection guide. Kept separate so the Fn path keeps its
  * argument-free exec. */
 static void panel_launch_connection(long long triggered_at);
+/* Playback-photo Fn long-press: same launcher with the fixed `srw`
+ * argument (mode 3 below; fn-panel.sh forces --mfw-services --srw). */
+static void panel_launch_srw(long long triggered_at);
 static void custom_key_launch_panel(long long triggered_at) { panel_launch_script(triggered_at,panel_shortcut.launcher,0); }
 static void custom_key_launch_lut_panel(long long triggered_at) {
     if (access(panel_shortcut.lut_launcher,R_OK)) { fn_log("lut panel skipped: launcher missing path=%s",panel_shortcut.lut_launcher); return; }
@@ -47,6 +50,9 @@ static void custom_key_launch_lut_panel(long long triggered_at) {
 }
 static void panel_launch_connection(long long triggered_at) {
     panel_launch_script(triggered_at,panel_shortcut.launcher,2);
+}
+static void panel_launch_srw(long long triggered_at) {
+    panel_launch_script(triggered_at,panel_shortcut.launcher,3);
 }
 static void panel_launch_script(long long triggered_at,const char *script,int lut) {
     if (media_paused || stopping) { fn_log("panel launch skipped: media_paused=%d stopping=%d",media_paused,stopping); return; }
@@ -76,7 +82,7 @@ static void panel_launch_script(long long triggered_at,const char *script,int lu
         snprintf(fork_value,sizeof fork_value,"%lld",fork_started);
         if (setenv("NX_PANEL_TRIGGER_MS",trigger_value,1) || setenv("NX_PANEL_FORK_MS",fork_value,1))
             fprintf(stderr,"NX_PANEL_TIMING_ENV failed errno=%d\n",errno);
-        if (lut) {
+        if (lut==1 || lut==2) {
             /* mfw-panel.sh redirects itself; lut-panel.sh does not, and its
              * stderr is the only on-card evidence when the camera hangs. */
             const char *log=getenv("NX_FN_KEY_LOG");
@@ -89,8 +95,14 @@ static void panel_launch_script(long long triggered_at,const char *script,int lu
              * --dry-run. The Fn long-press path is an explicit live launcher. */
             if (setenv("NX_LUT_PANEL_LIVE","1",1))
                 fprintf(stderr,"NX_PANEL_ENV failed name=NX_LUT_PANEL_LIVE errno=%d\n",errno);
+        }
+        if (lut) {
             /* FAT gives the card a new inode identity after every card-reader
-             * round trip; lut-panel.sh rejects a stale inherited identity. */
+             * round trip; lut-panel.sh rejects a stale inherited identity.
+             * Mode 3 (srw) needs the recomputed identity too: fn-panel.sh
+             * passes the data root to nxui, whose SRW catalogue reads
+             * looks from it. It gets no log redirect or LIVE flag here
+             * because fn-panel.sh redirects itself. */
             const char *source=getenv("NX300M_MOD_SOURCE_ROOT");
             struct stat st; char id[64];
             if (source && *source && !stat(source,&st)) {
@@ -101,8 +113,22 @@ static void panel_launch_script(long long triggered_at,const char *script,int lu
         long long exec_at=now_ms();
         fprintf(stderr,"NX_PANEL_EXEC pid=%ld trigger_ms=%lld fork_ms=%lld exec_ms=%lld elapsed_ms=%lld nice=%d script=%s\n",
                 (long)getpid(),triggered_at,fork_started,exec_at,exec_at-triggered_at,getpriority(PRIO_PROCESS,0),script);
+        /* Record the last completed three-channel upload before another
+         * look replaces it. No polling or SD I/O on the capture thread. */
+        if(lut==1) {
+            int status_fd=open("/var/run/nx300m-lut-status.json",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+            if(status_fd>=0) {
+                char body[1040];
+                ssize_t n=read(status_fd,body,sizeof body);
+                close(status_fd);
+                if(n>2 && body[0]=='{' && body[n-2]=='}' && body[n-1]=='\n' &&
+                   !memchr(body,'\n',(size_t)n-1))
+                    fprintf(stderr,"LUT_LAST_UPLOAD %.*s",(int)n,body);
+            }
+        }
         fn_log("panel exec pid=%ld elapsed_ms=%lld script=%s",(long)getpid(),exec_at-triggered_at,script);
         if(lut==2) execl("/bin/sh","sh",script,"connection",(char *)NULL);
+        else if(lut==3) execl("/bin/sh","sh",script,"srw",(char *)NULL);
         else execl("/bin/sh","sh",script,(char *)NULL);
         fprintf(stderr,"NX_PANEL_EXEC failed errno=%d\n",errno);
         fn_log("panel exec failed errno=%d script=%s",errno,script);

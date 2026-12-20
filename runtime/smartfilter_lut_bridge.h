@@ -22,11 +22,11 @@ struct nx_sf_backend {
     int (*render)(void *, void *, const unsigned short *);
     int (*restore)(void *);
     void (*end)(void *);
-    int (*passthrough)(void *, void *);
+    int (*passthrough)(void *, void *, unsigned fx);
 };
 
 struct nx_sf_profile {
-    unsigned generation, strength;
+    unsigned generation, strength, fx;
     char look_id[NX_SF_LOOK_ID_SIZE];
     unsigned short table[NX_SF_TABLE_WORDS];
 };
@@ -61,7 +61,16 @@ int nx_sf_enable(struct nx_sf_bridge *, unsigned enabled);
  * uses literal passthrough without touching the backend. */
 int nx_sf_select(struct nx_sf_bridge *, const char *look_id, unsigned generation,
                  unsigned strength, const unsigned short *table, unsigned bytes);
+/* Same selection with the packed texture settings (nx_texture.h) committed
+ * atomically under the same CONTROL gate as generation/strength, so a frame
+ * never renders a new generation with the previous fx. fx is validated with
+ * nx_tex_valid before the gate is taken; on rejection the profile is
+ * unchanged. nx_sf_select is this call with fx=0. */
+int nx_sf_select_fx(struct nx_sf_bridge *, const char *look_id, unsigned generation,
+                    unsigned strength, const unsigned short *table, unsigned bytes,
+                    unsigned fx);
 int nx_sf_preview(struct nx_sf_bridge *, void *, void *, void *, unsigned mode);
+int nx_sf_preview_on_thread(struct nx_sf_bridge *, void *, void *, void *, unsigned mode, unsigned tid);
 int nx_sf_effect(struct nx_sf_bridge *, unsigned effect, void *ade_image);
 
 /* One capture coordinator requests priority, retries BUSY after the in-flight

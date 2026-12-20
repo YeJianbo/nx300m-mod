@@ -4,6 +4,10 @@ package com.nxwa.nxconnect.data
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
 import java.io.ByteArrayOutputStream
@@ -826,8 +830,16 @@ class CardLutLibrary private constructor(
     private fun child(parent: Uri, name: String, expectedMime: String, type: String = ""): Uri? {
         val matches = children(parent).filter { it.name == name }
         if (matches.isEmpty()) return null
-        val doc = matches.firstOrNull { type.isEmpty() || it.mime == type } ?: matches.first()
+        val doc = matches.firstOrNull {
+            (type.isEmpty() || it.mime == type) &&
+                (expectedMime.isEmpty() || it.mime == expectedMime)
+        } ?: matches.firstOrNull { type.isEmpty() || it.mime == type } ?: matches.first()
         if (type.isNotEmpty() && doc.mime != type) error("$name 不是预期目录")
+        if (expectedMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+            if (doc.mime != expectedMime) error("$name 不是预期目录")
+        } else if (expectedMime.isNotEmpty() && doc.mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+            error("$name 不是预期文件")
+        }
         return DocumentsContract.buildDocumentUriUsingTree(treeUri, doc.id)
     }
 
@@ -941,6 +953,318 @@ class CardLutLibrary private constructor(
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private fun stamp(): String = SimpleDateFormat("yyyyMMdd'T'HHmmssSSS", Locale.ROOT).format(Date())
+
+    // ---- T07/T08 通用卡文件访问（配置导入导出与 OTG 升级共用同一事务通道） ----
+
+    enum class ConfigStat { FILE, DIRECTORY, ABSENT }
+
+    fun cardLabel(): String = selectedName
+
+    /** 目标卡指纹：授权树 + 模块目录身份。同一张卡重新插入后不变，换卡必变。 */
+    fun cardFingerprint(): String = sha256(
+        (treeUri.toString() + "|" + document(moduleUri).id).toByteArray(Charsets.UTF_8))
+
+    /** 授权目录是 SD 根时才可达 autoexec.sh（树直接选到 nx300m-mod 时不可达）。 */
+    fun autoexecAccessible(): Boolean = selectedName != MODULE
+
+    fun configStat(path: String): ConfigStat {
+        val uri = resolveConfigUri(path) ?: return ConfigStat.ABSENT
+        val doc = documentOrNull(uri) ?: return ConfigStat.ABSENT
+        return if (doc.mime == DocumentsContract.Document.MIME_TYPE_DIR) ConfigStat.DIRECTORY else ConfigStat.FILE
+    }
+
+    fun configSize(path: String): Long? {
+        val uri = resolveConfigUri(path) ?: return null
+        return documentOrNull(uri)?.takeIf { it.mime != DocumentsContract.Document.MIME_TYPE_DIR }?.size
+    }
+
+    /**
+     * 卡上文件摘要。缺失返回 null；给了期望大小且大小不同时返回空串（必然不相等，
+     * 免去为冲突预览整卡读取）；路径是目录时抛错。
+     */
+    fun configSha256(path: String, expectedSize: Long? = null): String? {
+        val uri = resolveConfigUri(path) ?: return null
+        val doc = documentOrNull(uri) ?: return null
+        require(doc.mime != DocumentsContract.Document.MIME_TYPE_DIR) { "不是普通文件：$path" }
+        if (expectedSize != null && doc.size != null && doc.size != expectedSize) return ""
+        val digest = MessageDigest.getInstance("SHA-256")
+        resolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        } ?: error("无法读取卡上文件：$path")
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    fun configTextOrNull(path: String): String? =
+        configBytesOrNull(path, MAX_TEXT_BYTES)?.toString(Charsets.UTF_8)
+
+    fun configBytesOrNull(path: String, limit: Long = 1024L * 1024): ByteArray? {
+        val uri = resolveConfigUri(path) ?: return null
+        documentOrNull(uri) ?: return null
+        return readBytes(uri, limit)
+    }
+
+    /** 把卡上文件流式抄到手机文件并返回摘要（备份用）。 */
+    fun copyConfigToFile(path: String, target: File): String {
+        val uri = resolveConfigUri(path) ?: error("卡上缺少文件：$path")
+        target.parentFile?.mkdirs()
+        val digest = MessageDigest.getInstance("SHA-256")
+        resolver.openInputStream(uri)?.use { input ->
+            target.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                    output.write(buffer, 0, count)
+                }
+            }
+        } ?: error("无法读取卡上文件：$path")
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    /** 流式写入并回读摘要校验（导入/升级共用）。 */
+    fun writeConfigFromFile(path: String, source: File, expectedSha256: String) {
+        val parent = resolveConfigParent(path, createDirs = true)
+        val name = path.substringAfterLast('/')
+        val uri = child(parent, name, "") ?: createFile(parent, name, configMime(name))
+        source.inputStream().use { input ->
+            resolver.openOutputStream(uri, "wt")?.use { output ->
+                input.copyTo(output)
+                output.flush()
+            } ?: error("无法写入卡上文件：$path")
+        }
+        invalidate(parent)
+        val actual = configSha256(path)
+        check(actual == expectedSha256) { "写入后回读不一致：$path" }
+    }
+
+    /**
+     * 只删普通文件并回读确认缺失。目录一律拒绝：DocumentsContract.deleteDocument
+     * 对目录是递归删除，本事务通道绝不允许用它清目录，空目录保留。
+     */
+    fun deleteConfigFile(path: String): Boolean {
+        val uri = resolveConfigUri(path) ?: return configStat(path) == ConfigStat.ABSENT
+        if (configStat(path) != ConfigStat.FILE) return false
+        return try {
+            val parent = resolveConfigParent(path, createDirs = false)
+            val deleted = DocumentsContract.deleteDocument(resolver, uri)
+            invalidate(parent)
+            deleted && configStat(path) == ConfigStat.ABSENT
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 同目录改名发布：目标名必须不存在（不依赖覆盖改名，兼容 exFAT），成功后双向回读核实。 */
+    fun renameConfig(path: String, newName: String): Boolean {
+        val uri = resolveConfigUri(path) ?: return false
+        if (configStat(path) != ConfigStat.FILE) return false
+        return try {
+            val parent = resolveConfigParent(path, createDirs = false)
+            if (child(parent, newName, "") != null) return false
+            val renamed = DocumentsContract.renameDocument(resolver, uri, newName)
+            invalidate(parent)
+            val parentPath = path.substringBeforeLast('/', "")
+            val targetPath = if (parentPath.isEmpty()) newName else "$parentPath/$newName"
+            renamed != null && configStat(targetPath) == ConfigStat.FILE && configStat(path) == ConfigStat.ABSENT
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 卡上文件内容是否恰为 [source] 的前缀（含等长全等）；用于识别本事务的截断半写。 */
+    fun configMatchesPrefix(path: String, source: File): Boolean {
+        val uri = resolveConfigUri(path) ?: return false
+        if (configStat(path) != ConfigStat.FILE) return false
+        var result = false
+        try {
+            resolver.openInputStream(uri)?.use { cardInput ->
+                source.inputStream().use { sourceInput ->
+                    // SAF 流允许短读，源端用可续读缓冲逐字节对齐比较（仅恢复路径调用）。
+                    val cardBuffer = ByteArray(64 * 1024)
+                    val sourceBuffer = ByteArray(64 * 1024)
+                    var sourcePos = 0
+                    var sourceLen = 0
+                    var matched = true
+                    var exhausted = false
+                    while (matched && !exhausted) {
+                        val cardCount = cardInput.read(cardBuffer)
+                        if (cardCount < 0) {
+                            exhausted = true // 卡上先到头：此前字节全部相等即前缀
+                        } else {
+                            for (index in 0 until cardCount) {
+                                if (sourcePos >= sourceLen) {
+                                    sourceLen = sourceInput.read(sourceBuffer)
+                                    sourcePos = 0
+                                    if (sourceLen < 0) { matched = false; break } // 源先到头而卡上还有数据
+                                }
+                                if ((cardBuffer[index].toInt() and 0xff) !=
+                                    (sourceBuffer[sourcePos++].toInt() and 0xff)) {
+                                    matched = false; break
+                                }
+                            }
+                        }
+                    }
+                    result = matched && exhausted
+                }
+            }
+        } catch (_: Exception) {
+            result = false
+        }
+        return result
+    }
+
+    /** 卡上可用空间（字节）；无法确认时返回 null，调用方必须拒绝写入。 */
+    fun configFreeBytes(): Long? = try {
+        val volumeId = DocumentsContract.getTreeDocumentId(treeUri).substringBefore(':')
+        val path = if (Build.VERSION.SDK_INT >= 30) {
+            val manager = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            manager?.storageVolumes?.firstOrNull { volume ->
+                if (volume.isPrimary) volumeId.equals("primary", ignoreCase = true)
+                else volume.uuid?.equals(volumeId, ignoreCase = true) == true
+            }?.directory?.path
+        } else if (volumeId.equals("primary", ignoreCase = true)) {
+            Environment.getExternalStorageDirectory().path
+        } else {
+            val root = context.getExternalFilesDirs(null)
+                .filterNotNull()
+                .mapNotNull { dir ->
+                    val path = dir.absolutePath
+                    val marker = "/Android/data/"
+                    val index = path.indexOf(marker)
+                    if (index > 0) path.substring(0, index) else null
+                }
+                .firstOrNull { File(it).name.equals(volumeId, ignoreCase = true) }
+            root ?: File("/storage", volumeId).takeIf { it.isDirectory }?.path
+        }
+        path?.let { StatFs(it).availableBytes }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 导出清单：目录（排序）、循环子集、镜头列表、各 LUT 白名单文件、.state 白名单文件。 */
+    fun exportConfigPaths(): List<String> {
+        val snapshot = refresh()
+        val paths = ArrayList<String>()
+        paths += "$MODULE/looks.txt"
+        if (child(moduleUri, CYCLE_FILE, "text/plain") != null) paths += "$MODULE/$CYCLE_FILE"
+        if (child(moduleUri, "lenses.txt", "text/plain") != null) paths += "$MODULE/lenses.txt"
+        snapshot.looks.forEach { look ->
+            val directory = child(looksUri, look.id, DocumentsContract.Document.MIME_TYPE_DIR)
+                ?: error("LUT「${look.label}」目录缺失，无法导出完整配置")
+            children(directory).forEach { doc ->
+                when {
+                    doc.mime == DocumentsContract.Document.MIME_TYPE_DIR && doc.name == "sources" -> {
+                        val sourcesUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, doc.id)
+                        children(sourcesUri).filter { it.mime != DocumentsContract.Document.MIME_TYPE_DIR }
+                            .forEach { file ->
+                                val path = "$MODULE/looks/${look.id}/sources/${file.name}"
+                                if (ConfigBundle.isAllowedPath(path)) paths += path
+                            }
+                    }
+                    doc.mime != DocumentsContract.Document.MIME_TYPE_DIR -> {
+                        val path = "$MODULE/looks/${look.id}/${doc.name}"
+                        if (ConfigBundle.isAllowedPath(path)) paths += path
+                    }
+                }
+            }
+        }
+        children(stateUri).filter { it.mime != DocumentsContract.Document.MIME_TYPE_DIR }
+            .forEach { doc ->
+                val canonical = when (doc.name) {
+                    "lut-favorites.txt" -> "lut-favorites"
+                    "lut-groups.json.txt" -> "lut-groups.json"
+                    else -> doc.name
+                }
+                val path = "$MODULE/.state/$canonical"
+                if (ConfigBundle.isAllowedPath(path) && path !in paths) paths += path
+            }
+        return paths
+    }
+
+    /** 导出登记：先流式算摘要与大小，写包时复读并复核（源文件被改动则整包作废）。 */
+    fun exportConfigPlannedFiles(
+        onProgress: (String) -> Unit = {},
+    ): List<ConfigBundle.PlannedFile> {
+        val paths = exportConfigPaths()
+        return paths.mapIndexed { index, path ->
+            onProgress("正在登记 ${index + 1}/${paths.size}：${path.removePrefix("$MODULE/")}")
+            val uri = exportUriFor(path) ?: error("导出时文件消失：$path")
+            val digest = MessageDigest.getInstance("SHA-256")
+            var size = 0L
+            resolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    size += count
+                    digest.update(buffer, 0, count)
+                }
+            } ?: error("无法读取卡上文件：$path")
+            val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            ConfigBundle.PlannedFile(path, hash, size) {
+                resolver.openInputStream(uri) ?: error("无法读取卡上文件：$path")
+            }
+        }
+    }
+
+    private fun exportUriFor(path: String): Uri? {
+        resolveConfigUri(path)?.let { return it }
+        // 旧卡上 .state 的 .txt 后缀回退名（stateFileOrNull 同一规则）
+        val segments = path.split('/')
+        if (segments.size == 3 && segments[1] == ".state") {
+            return stateFileOrNull(segments[2])
+        }
+        return null
+    }
+
+    private fun configMime(name: String): String =
+        MIME_TYPE_MAP.getMimeTypeFromExtension(name.substringAfterLast('.', "bin")) ?: "application/octet-stream"
+
+    /** 卡根相对路径 -> 文档 Uri。树根若直接是 nx300m-mod 则剥掉该段。 */
+    private fun resolveConfigUri(path: String): Uri? {
+        val segments = path.split('/').filter(String::isNotEmpty)
+        val relative = if (selectedName == MODULE && segments.firstOrNull() == MODULE) {
+            segments.drop(1)
+        } else {
+            segments
+        }
+        if (relative.isEmpty()) return null
+        var parent = selectedUri
+        relative.dropLast(1).forEach { segment ->
+            parent = child(parent, segment, DocumentsContract.Document.MIME_TYPE_DIR) ?: return null
+        }
+        return child(parent, relative.last(), "")
+    }
+
+    private fun resolveConfigParent(path: String, createDirs: Boolean): Uri {
+        val segments = path.split('/').filter(String::isNotEmpty)
+        val relative = if (selectedName == MODULE && segments.firstOrNull() == MODULE) {
+            segments.drop(1)
+        } else {
+            segments
+        }
+        var parent = selectedUri
+        for (segment in relative.dropLast(1)) {
+            val existing = child(parent, segment, DocumentsContract.Document.MIME_TYPE_DIR)
+            if (existing != null) {
+                require(document(existing).mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    "卡上路径不是目录：$segment"
+                }
+                parent = existing
+            } else if (createDirs) {
+                parent = createDirectory(parent, segment)
+            } else {
+                error("卡上缺少目录：$segment")
+            }
+        }
+        return parent
+    }
 
     companion object {
         private const val MODULE = "nx300m-mod"

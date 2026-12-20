@@ -125,7 +125,7 @@ static int rp_parse_selection(struct http_message *h,char *id,int *operation) {
     if (!ex_token(&p,key,sizeof key,&quoted) || !quoted) return 0;
     ex_space(&p);if (*p++!=':') return 0;
     if (!ex_token(&p,value,sizeof value,&quoted)) return 0;
-    if (!strcmp(key,"id") && quoted && nx_key_valid(value)) { strcpy(id,value);*operation=1; }
+    if (!strcmp(key,"id") && quoted && nx_lut_id_valid(value)) { strcpy(id,value);*operation=1; }
     else if (!strcmp(key,"reset") && !quoted && !strcmp(value,"true")) *operation=0;
     else return 0;
     ex_space(&p);if (*p++!='}') return 0;ex_space(&p);return !*p;

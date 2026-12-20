@@ -33,10 +33,12 @@ esac
 case $action in on) action=enable ;; off) action=disable ;; esac
 
 ROOT=${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}
+DATA_ROOT=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
 RUN=/var/run/nx300m-telnet
 STATE_FILE=$RUN/state
 OWNER_FILE=$RUN/owner
 LISTEN_FILE=$RUN/listen
+IFACE_FILE=$RUN/interface
 LOCK_FILE=$RUN/lock
 PORT=23
 # The camera's own data-network interface. wlan0 is the radio (hotspot or
@@ -53,7 +55,7 @@ BUSYBOX=$(readlink -f "$BUSYBOX" 2>/dev/null) || :
 LOGIN_BIN=$(readlink -f "$LOGIN_BIN" 2>/dev/null) || :
 
 interface_address() {
-    ip -4 addr show dev "$BIND_INTERFACE" 2>/dev/null | awk '/inet / {sub(/\/.*/,"",$2); print $2; exit}'
+    ip -4 addr show dev "${1:-$BIND_INTERFACE}" 2>/dev/null | awk '/inet / {sub(/\/.*/,"",$2); print $2; exit}'
 }
 
 # The owner file records our telnetd PID and /proc start time; it is accepted while the
@@ -83,8 +85,8 @@ listening_on() {
 write_state() { mkdir -p "$RUN" 2>/dev/null || :; printf '%s\n' "${1}${2:+:$2}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || :; }
 read_state() { [ -r "$STATE_FILE" ] || { printf 'off\n'; return; }; IFS= read -r v < "$STATE_FILE" || v=off; printf '%s\n' "$v"; }
 
-password_file=$ROOT/.state/telnet-password
-hash_file=$ROOT/.state/telnet-hash
+password_file=$DATA_ROOT/.state/telnet-password
+hash_file=$DATA_ROOT/.state/telnet-hash
 
 generated_password() {
     # cat instead of read: the file is written without a trailing newline,
@@ -101,7 +103,7 @@ ensure_credentials() {
     # MOD-owned state file (0600); the camera's /etc/shadow is never read,
     # modified or parsed. The hash is regenerated whenever the password file
     # is newer, so a rotated password never authenticates with a stale hash.
-    mkdir -p "$ROOT/.state" 2>/dev/null || :
+    mkdir -p "$DATA_ROOT/.state" 2>/dev/null || :
     if [ ! -s "$password_file" ]; then
         umask 077
         generated_password > "$password_file" || :
@@ -208,7 +210,7 @@ stop_service() {
         trap - 0 HUP INT TERM
         removed=telnetd+sessions
     fi
-    rm -f "$OWNER_FILE" "$LISTEN_FILE" 2>/dev/null || :
+    rm -f "$OWNER_FILE" "$LISTEN_FILE" "$IFACE_FILE" 2>/dev/null || :
     write_state off
     printf '%s' "${removed:-none}"
 }
@@ -216,7 +218,16 @@ stop_service() {
 # --- status ----------------------------------------------------------------
 report_status() {
     state=$(read_state)
-    address=$(interface_address)
+    status_iface=$BIND_INTERFACE
+    if [ -r "$IFACE_FILE" ] && [ ! -L "$IFACE_FILE" ]; then
+        recorded_iface=
+        IFS= read -r recorded_iface < "$IFACE_FILE" || recorded_iface=
+        case $recorded_iface in
+            ''|*[!A-Za-z0-9_.-]*) ;;
+            *) status_iface=$recorded_iface ;;
+        esac
+    fi
+    address=$(interface_address "$status_iface")
     pid=$(telnet_owner_pid) || pid=
     # The real verdict is the socket, not the state file.
     if [ -n "$pid" ] && [ -n "$address" ] && listening_on "$address"; then
@@ -227,7 +238,7 @@ report_status() {
         effective=degraded
     fi
     printf 'TELNET state=%s effective=%s interface=%s address=%s port=%s\n' \
-        "$state" "$effective" "$BIND_INTERFACE" "${address:-none}" "$PORT"
+        "$state" "$effective" "$status_iface" "${address:-none}" "$PORT"
     if [ "$action" = password ] && [ "$effective" = on ]; then
         # UI-only output; this script never logs the password itself.
         ensure_credentials
@@ -238,7 +249,7 @@ report_status() {
 }
 
 # --- enable ----------------------------------------------------------------
-enable_service() {
+enable_service_locked() {
     [ -x "$BUSYBOX" ] || { write_state failed no-busybox; fail "busybox binary missing: $BUSYBOX"; }
     [ -x "$LOGIN_BIN" ] || { write_state failed no-login-tool; fail "telnet login tool missing: $LOGIN_BIN"; }
     if pid=$(telnet_owner_pid) && [ -n "$pid" ]; then
@@ -246,13 +257,14 @@ enable_service() {
         return 0
     fi
     # A foreign telnet listener on our port: never kill it, just report.
-    address=$(interface_address)
+    enable_iface=$BIND_INTERFACE
+    address=$(interface_address "$enable_iface")
     if [ -z "$address" ]; then
         # wlan0 without an address may mean the SoftAP name differs; try mlan0.
-        BIND_INTERFACE=mlan0
-        address=$(interface_address)
+        enable_iface=mlan0
+        address=$(interface_address "$enable_iface")
     fi
-    [ -n "$address" ] || { write_state failed no-network; fail "no address on $BIND_INTERFACE; enable Wi-Fi or the MOD hotspot first"; }
+    [ -n "$address" ] || { write_state failed no-network; fail "no address on $enable_iface; enable Wi-Fi or the MOD hotspot first"; }
     if awk 'BEGIN{ok=0} $2 ~ /:0017$/ && $4=="0A" {ok=1} END{exit !ok}' /proc/net/tcp 2>/dev/null; then
         write_state failed port-in-use
         fail "port $PORT already has a listener from another service"
@@ -263,9 +275,6 @@ enable_service() {
     fi
     ensure_credentials
 
-    mkdir -p "$RUN" || { write_state failed runtime-dir; fail 'cannot create runtime dir'; }
-    exec 9>>"$LOCK_FILE" || { write_state failed lock; fail 'cannot open lock file'; }
-    flock -n 9 || { write_state failed busy; fail 'another telnet request is running'; }
     write_state starting
     # busybox login would consult the camera's /etc/shadow, where root has an
     # EMPTY password field - the exact configuration this switch must not
@@ -299,9 +308,16 @@ enable_service() {
     printf '%s %s\n' "$owner" "$process_start" > "$OWNER_FILE.tmp" && mv -f "$OWNER_FILE.tmp" "$OWNER_FILE"
     listening_on "$address" || { stop_service >/dev/null; write_state failed no-listener; fail 'listener did not appear'; }
     printf '%s %s\n' "$address" "$PORT" > "$LISTEN_FILE.tmp" && mv -f "$LISTEN_FILE.tmp" "$LISTEN_FILE"
+    printf '%s\n' "$enable_iface" > "$IFACE_FILE.tmp" && mv -f "$IFACE_FILE.tmp" "$IFACE_FILE" 2>/dev/null || rm -f "$IFACE_FILE.tmp" 2>/dev/null || :
     write_state on
     printf 'TELNET_ENABLE address=%s port=%s pid=%s\n' "$address" "$PORT" "$owner"
     return 0
+}
+enable_service() {
+    mkdir -p "$RUN" || { write_state failed runtime-dir; fail 'cannot create runtime dir'; }
+    exec 9>>"$LOCK_FILE" || { write_state failed lock; fail 'cannot open lock file'; }
+    flock -n 9 || fail 'another telnet request is running'
+    enable_service_locked
 }
 
 # --- toggle ----------------------------------------------------------------
@@ -311,7 +327,7 @@ do_toggle() {
         removed=$(stop_service) || fail 'cannot stop owned telnet sessions; retry disable'
         printf 'TELNET_DISABLE removed=%s\n' "$removed"
     else
-        enable_service
+        enable_service_locked
     fi
 }
 

@@ -7,7 +7,25 @@
 #include "ipcs_session.h"
 #include "ipcs_calltrace.h"
 #define NX_SFR_ABI 7U
-#define NX_SFR_SLOTS 20U
+#define NX_SFR_LEGACY_REBUILD 4U
+#define NX_SFR_LEGACY_BACKEND 16U
+#define NX_SFR_LEGACY_HANDOFF 32U
+#define NX_SFR_CAPTURE_DEFAULT (NX_IPS_LEGACY_CLOCK|NX_SFR_LEGACY_BACKEND|NX_SFR_LEGACY_HANDOFF)
+#define NX_SFR_SLOTS 21U
+#define NX_SFR_STILL_TIMEOUT_MS 30000U
+#define NX_SFR_STILL_EXTRA 7U
+#define NX_SFR_STILL_SLOTS (1U + NX_SFR_STILL_EXTRA)
+#define NX_SFR_STILL_WORKS NX_SFR_STILL_SLOTS
+enum { STILL_EMPTY, STILL_BUILD, STILL_WAIT, STILL_PROCESS, STILL_COPY, STILL_EXPIRED, STILL_ACTIVE };
+struct nx_sfr_still_slot {
+    volatile unsigned state, owner, param, recipe, started, fx, work, generation, seq;
+};
+#define NX_SFR_STILL_RECENT 4U
+struct nx_sfr_still_sample {
+    volatile unsigned committed;
+    unsigned fx, begin_ms, input_ms, uv_ms, render_ms, output_ms;
+    volatile unsigned seq;
+};
 #define NX_SFR_BLOB_MAX 262144U
 #else
 #define NX_SFR_ABI 4U
@@ -16,6 +34,15 @@
 #endif
 #define NX_SFR_S1_SLOTS 5U
 #define NX_SFR_WORK_BYTES 0x168000U
+#ifdef NX_SFR_SESSION
+/* Reserve one private diffusion workspace per Still slot and a separate
+ * one for the admitted live frame. Only the prefix goes to stock. */
+#define NX_SFR_STILL_WORK_STRIDE 155648U
+#define NX_SFR_STILL_SCRATCH_BYTES (NX_SFR_STILL_SLOTS * NX_SFR_STILL_WORK_STRIDE)
+#define NX_SFR_PREVIEW_WORK_OFFSET (NX_SFR_WORK_BYTES + NX_SFR_STILL_SCRATCH_BYTES)
+#define NX_SFR_MIST_TABLE_OFFSET (NX_SFR_PREVIEW_WORK_OFFSET + NX_SFR_STILL_WORK_STRIDE)
+#define NX_SFR_WORK_ALLOC_BYTES (NX_SFR_MIST_TABLE_OFFSET + 256U*256U)
+#endif
 #ifdef NX_SFR_SESSION
 #define NX_SFR_MODE_CALLS 6U
 #else
@@ -33,7 +60,8 @@ enum nx_sfr_slot { NX_SFR_PREVIEW, NX_SFR_EFFECT, NX_SFR_PREPARE, NX_SFR_FINISH,
 #ifdef NX_SFR_SESSION
     ,NX_SFR_B2Y_OPEN, NX_SFR_B2Y_CLOSE, NX_SFR_STOP, NX_SFR_START,
     NX_SFR_UDD_OPEN, NX_SFR_MUTEX, NX_SFR_DEVICE_OPEN, NX_SFR_REGMAP, NX_SFR_IRQ, NX_SFR_INIT,
-    NX_SFR_FRAME_CALLBACK, NX_SFR_MESSAGE_HANDLE, NX_SFR_CHANGE_STOP_CALLBACK
+    NX_SFR_FRAME_CALLBACK, NX_SFR_MESSAGE_HANDLE, NX_SFR_CHANGE_STOP_CALLBACK,
+    NX_SFR_MAKE_EFFECT
 #endif
 };
 
@@ -75,6 +103,14 @@ struct nx_sfr_config {
      * --fps-limit 30/45/60). 0 keeps the original 30 fps default; the blob
      * never reads card state on a frame path. */
     unsigned fps_limit;
+    unsigned capture_legacy;
+    /* Packed texture settings for the resident look (nx_texture.h). The
+     * loader snapshots fx from .state/texture-<look> at apply/hot-apply and
+     * commits it with the generation; 0 is the bit-exact bypass. Session
+     * only: the ABI4 config layout is unchanged. */
+    unsigned fx;
+    /* Set once at install from the ARM kernel's AT_HWCAP. */
+    unsigned still_neon;
 #endif
 };
 enum nx_sfr_probe_state {
@@ -101,7 +137,7 @@ struct nx_sfr_capture_owner { volatile unsigned tid; unsigned native,skipped,ope
  * its own full re-validation; the loader never writes config directly here. */
 struct nx_sfr_mailbox {
     volatile unsigned seq;
-    unsigned checksum, generation, strength, fps_limit;
+    unsigned checksum, generation, strength, fps_limit, fx;
     char look_id[NX_SF_LOOK_ID_SIZE];
     unsigned short table[NX_SF_TABLE_WORDS];
 };
@@ -151,8 +187,35 @@ struct nx_sfr_runtime {
     unsigned start_calls, start_total_ms, start_max_ms;
     unsigned refresh_start_ms, refresh_total_ms, refresh_max_ms;
     unsigned saved_sensor_fps, active_sensor_fps, capture_hold_ms, refresh_deferred;
+    /* Slot 0 keeps the original names so existing diagnostics/status remain
+     * stable; added recipe slots make back-to-back builds independent. */
+    volatile unsigned still_pending, still_owner, still_started;
+    volatile unsigned still_fx, still_param, still_recipe, still_workth, still_generation, still_seq;
+    volatile unsigned still_dispatch_seq;
+    struct nx_sfr_still_slot still_extra[NX_SFR_STILL_EXTRA];
+    volatile unsigned still_work_busy;
+    volatile unsigned still_inserted, still_textured, still_skipped, still_errors;
+    unsigned still_plane_calls, still_plane_total_ms, still_plane_max_ms;
+    unsigned still_cache_total_ms, still_cache_max_ms;
+    struct nx_sfr_still_sample still_recent[NX_SFR_STILL_RECENT];
 #endif
 };
+#ifdef NX_SFR_SESSION
+/* Loader admission must honor active still callbacks regardless of elapsed
+ * time; only an unclaimed WAIT reservation expires on the timeout. */
+static inline int nx_sfr_still_blocks(const struct nx_sfr_runtime *s,unsigned now,unsigned timeout) {
+    for(unsigned i=0;i<NX_SFR_STILL_SLOTS;++i) {
+        const struct nx_sfr_still_slot *e=i?&s->still_extra[i-1]:(const struct nx_sfr_still_slot *)0;
+        unsigned state=e?__atomic_load_n(&e->state,__ATOMIC_ACQUIRE):__atomic_load_n(&s->still_pending,__ATOMIC_ACQUIRE);
+        unsigned started=e?__atomic_load_n(&e->started,__ATOMIC_ACQUIRE):__atomic_load_n(&s->still_started,__ATOMIC_ACQUIRE);
+        /* BUILD/ACTIVE are executing now; WAIT and dispatched-but-not-yet-
+         * entered PROCESS/COPY are reservations that expire on timeout. */
+        if(state==STILL_BUILD||state==STILL_ACTIVE) return 1;
+        if((state==STILL_WAIT||state==STILL_PROCESS||state==STILL_COPY)&&now-started<=timeout) return 1;
+    }
+    return 0;
+}
+#endif
 /* Only --fixture on the named ARM test process accepts this UDD/lease boundary.
  * Original library identity and all five call sites remain checked. */
 struct nx_sfr_fixture_bindings {
@@ -167,7 +230,7 @@ struct nx_sfr_fixture_bindings {
     volatile int *capture_queue;
 #endif
 };
-extern struct nx_sfr_config nx_sfr_config;
+extern __attribute__((visibility("hidden"))) struct nx_sfr_config nx_sfr_config;
 extern struct nx_sfr_runtime nx_sfr_runtime;
 void nx_sfr_preview(void *, void *, void *, unsigned);
 int nx_sfr_effect(unsigned, void *);
@@ -180,5 +243,6 @@ unsigned nx_sfr_work_address(void *, unsigned);
 void nx_sfr_frame_callback(void *,int,void *,void *,unsigned);
 int nx_sfr_message_handle(void *);
 void nx_sfr_change_stop_callback(void *,int);
+int nx_sfr_make_effect(void *,int,unsigned);
 #endif
 #endif

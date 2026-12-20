@@ -23,15 +23,39 @@ from elftools.elf.elffile import ELFFile
 PROJECT = Path(__file__).resolve().parents[1]
 OUTPUT = PROJECT / 'outputs/deployment/sd-bundle'
 SCRIPTS = ('common.sh', 'start.sh', 'stop.sh', 'service.sh', 'panel.sh',
-           'ram-start.sh', 'mfw-ram-stage.sh', 'firmware-mod-restore.sh', 'mode-dial-restore.sh')
-RAM_SCRIPTS = {'ram-start.sh': 'mfw/autoexec-services.sh', 'mfw-ram-stage.sh': 'mfw/ram-stage.sh'}
+           'mfw-panel.sh', 'mfw-panel-actions.sh', 'mfw-services.sh',
+           'lut-boot.sh', 'lut-load.sh', 'lut-cycle.sh', 'lut-panel.sh', 'lut-with-preview.sh',
+           'smartfilter-preview.sh', 'smartfilter-probe-collector.sh', 'ipcs-kdd-collector.sh',
+           'ram-start.sh', 'mfw-ram-stage.sh', 'firmware-mod-restore.sh', 'mode-dial-restore.sh',
+           'animation-restore.sh', 'mfw-interval.sh', 'mfw-interval-power.sh',
+           'mfw-rec-key.sh', 'mfw-back-focus-control.sh', 'view-assist.sh', 'shutter-safe-control.sh', 'shutter-safe-restore.sh',
+           'auto-iso-control.sh', 'auto-iso-restore.sh',
+           'high-iso-nr-control.sh', 'high-iso-nr-restore.sh')
+RAM_SCRIPTS = {'ram-start.sh': 'mfw/autoexec-services.sh', 'mfw-ram-stage.sh': 'mfw/ram-stage.sh',
+               'mfw-panel.sh': 'mfw/fn-panel.sh', 'mfw-panel-actions.sh': 'mfw/panel-actions.sh',
+               'mfw-services.sh': 'mfw/services.sh',
+               'lut-boot.sh': 'mfw/lut-boot.sh', 'lut-load.sh': 'mfw/lut-load.sh',
+               'lut-cycle.sh': 'mfw/lut-cycle.sh', 'lut-panel.sh': 'mfw/lut-panel.sh',
+               'lut-with-preview.sh': 'mfw/lut-with-preview.sh',
+               'smartfilter-preview.sh': 'mfw/smartfilter-live-preview.sh',
+               'smartfilter-probe-collector.sh': 'mfw/smartfilter-probe-collector.sh',
+               'ipcs-kdd-collector.sh': 'mfw/ipcs-kdd-collector.sh',
+               'mfw-interval.sh': 'mfw/interval.sh', 'mfw-interval-power.sh': 'mfw/interval_power.sh',
+               'mfw-rec-key.sh': 'mfw/rec-key.sh', 'mfw-back-focus-control.sh': 'mfw/back-focus-control.sh',
+               'view-assist.sh': 'mfw/view-assist.sh',
+               'shutter-safe-control.sh': 'mfw/shutter-safe-control.sh',
+               'shutter-safe-restore.sh': 'mfw/shutter-safe-restore.sh',
+               'auto-iso-control.sh': 'mfw/auto-iso-control.sh',
+               'auto-iso-restore.sh': 'mfw/auto-iso-restore.sh',
+               'high-iso-nr-control.sh': 'mfw/high-iso-nr-control.sh',
+               'high-iso-nr-restore.sh': 'mfw/high-iso-nr-restore.sh'}
 SWITCH_SCRIPTS = (
     'toggle_dial_lock.sh', 'off_toggle_dial_lock.sh',
     'toggle_auto_iso.sh', 'off_toggle_auto_iso.sh',
     'camera_control.sh', 'set_control.sh', 'cycle_shutter_limit.sh', 'switch_mode.sh', 'apply_look.sh', 'gui_exit.sh'
 )
 MENUS = ('gui_ini.NX300M', 'gui_modes.NX300M', 'gui_looks.NX300M', 'gui_controls.NX300M', 'gui_exposure.NX300M')
-PANEL_BINARIES = ('nxui.arm', 'recipe_engine.arm', 'lut_engine.arm')
+PANEL_BINARIES = ('nxui.arm', 'recipe_engine.arm', 'lut_engine.arm', 'body_status_probe.arm')
 PANEL_FONT = 'usr/share/fonts/SDIC_GP_US_20120720.ttf'
 
 # Short Custom-key cycling is deliberately smaller than the full in-panel
@@ -44,6 +68,17 @@ CYCLE_IDS = (
     'cxo-digital-fujirealaace', 'panasonic-lumix-skin-tone-boost',
     'blend-cxo-teal-orange-cxo60', 'panasonic-lumix-color-harmony',
 )
+
+
+def bake_rgb33(source, direct):
+    """Pack an sRGB master in red-fastest order, bound to the installed direct LUT."""
+    from nx300m_lut_core import parse_lut_file, resample_lut
+    import numpy as np
+    table = resample_lut(parse_lut_file(source).lut, 33).table
+    if len(direct) != 4380 or not np.isfinite(table).all():
+        raise ValueError(f'Invalid bake table: {source}')
+    rgb = np.rint(table.clip(0, 1) * 255).astype(np.uint8)
+    return direct + rgb.transpose(2, 1, 0, 3).tobytes()
 
 
 def bundle_looks(root, *, method=DEFAULT_METHOD, complete=False, include_ids=None):
@@ -88,6 +123,8 @@ def bundle_looks(root, *, method=DEFAULT_METHOD, complete=False, include_ids=Non
         target.mkdir(parents=True)
         for name, data in tables.items():
             (target / name).write_bytes(data)
+        if complete and look.get('input_space') == 'srgb' and (source / 'source.cube').is_file():
+            (target / 'bake.rgb33').write_bytes(bake_rgb33(source / 'source.cube', tables['table.d4lut']))
         # Keep portable metadata; local LR profile paths are not runtime inputs.
         metadata = {k: v for k, v in look.items() if k != 'source_path'}
         (target / 'look.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -145,12 +182,33 @@ def bundle_panel_assets(root):
             'font_family': 'SDIC_GP_US', 'native_default': True}
 
 
+def workspace_gate():
+    import os
+    gate = subprocess.run([os.sys.executable, str(PROJECT/'tools/check_workspace_size.py')],
+                          capture_output=True, text=True)
+    if gate.returncode:
+        raise SystemExit('Workspace size gate failed:\n' + gate.stdout + gate.stderr)
+
+
 def build(remote=None, *, lut_method=DEFAULT_METHOD):
+    workspace_gate()
     remote = remote or PROJECT / 'outputs/metol/remote/nx-remote-controller.arm'
     web = PROJECT / 'outputs/metol/remote/web_root'
     binaries = (remote, PROJECT / 'outputs/controls/ram-asset-verify/ram_asset_verify.arm',
                 PROJECT / 'outputs/controls/mode-dial-x11/mode_dial_x11.arm',
-                *(PROJECT / 'outputs/metol' / name for name in PANEL_BINARIES))
+                PROJECT / 'outputs/controls/settings-animation/settings_animation.arm',
+                PROJECT / 'outputs/focus-ctl/focus_ctl.arm',
+                PROJECT / 'outputs/controls/back-focus-ram/back_focus_ram.arm',
+                PROJECT / 'outputs/controls/view-assist/view_assist.arm',
+                PROJECT / 'outputs/controls/shutter-safe-ram/shutter_safe_ram.arm',
+                PROJECT / 'outputs/controls/auto-iso-ram/auto_iso_ram.arm',
+                PROJECT / 'outputs/controls/high-iso-nr-ram/high_iso_nr_ram.arm',
+                PROJECT / 'outputs/controls/settings-runtime/settings_runtime.arm',
+                PROJECT / 'outputs/deployment/smartfilter-session/smartfilter_loader.arm',
+                PROJECT / 'outputs/deployment/smartfilter-session/smartfilter_probe_launcher.arm',
+                PROJECT / 'outputs/deployment/lut-live-loader/lut_live_loader.arm',
+                *(PROJECT / 'outputs/metol' / name for name in PANEL_BINARIES),
+                PROJECT / 'outputs/metol/interval_shutter.arm')
     native_dependencies = {binary.name: arm_elf(binary) for binary in binaries}
     if not (web / 'index.html').is_file():
         raise ValueError('Build the remote web client first with tools/build_remote.py')
@@ -174,9 +232,23 @@ def build(remote=None, *, lut_method=DEFAULT_METHOD):
     fw_mod_so = PROJECT / 'outputs/controls/camera_firmware_mod.so'
     if fw_mod_so.exists():
         shutil.copyfile(fw_mod_so, lib_dir / fw_mod_so.name)
+    for source, target in (
+        (PROJECT / 'outputs/deployment/smartfilter-session/smartfilter_ram.bin', lib_dir / 'smartfilter_ram.bin'),
+        (PROJECT / 'outputs/deployment/lut-live-loader/lut_ram_blob.bin', lib_dir / 'lut_ram_blob.bin'),
+    ):
+        shutil.copyfile(source, target)
     shutil.copytree(web, root / 'web_root')
     look_ids = bundle_looks(root, method=lut_method)
     panels = bundle_panel_assets(root)
+    fn_panel = root / 'fn-panel'
+    fn_panel.mkdir(exist_ok=True)
+    (fn_panel / 'bin').mkdir(exist_ok=True)
+    shutil.copyfile(PROJECT / 'outputs/metol/nxui.arm', fn_panel / 'bin/nxui.arm')
+    shutil.copyfile(PROJECT / 'mod/deployment/mfw/fn-gui_mfw.NX300M', fn_panel / 'gui_mfw.NX300M')
+    shutil.copyfile(PROJECT / 'mod/deployment/mfw/gui_debug.NX300M', fn_panel / 'gui_debug.NX300M')
+    shutil.copyfile(PROJECT / 'mod/deployment/mfw/fn-panel-actions.sh', fn_panel / 'mfw-panel-actions.sh')
+    shutil.copyfile(PROJECT / 'mod/deployment/mfw/gui_preview.NX300M', root / 'gui_preview.NX300M')
+    shutil.copyfile(PROJECT / 'mod/deployment/mfw/gui_preview.NX300M', fn_panel / 'gui_preview.NX300M')
     runtime_files = sorted(path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_file())
     runtime_files.append('runtime-files.list')
     (root / 'runtime-files.list').write_text(''.join(name + '\n' for name in sorted(runtime_files)),
@@ -217,7 +289,7 @@ def build(remote=None, *, lut_method=DEFAULT_METHOD):
 def probe():
     guest_project = wsl_path(PROJECT)
     script = 'cd ' + shlex.quote(guest_project) + ' && exec unshare --mount --net --ipc --pid --fork --mount-proc python3 mod/deployment/probe_lifecycle.py'
-    result = subprocess.run(['wsl.exe', '-u', 'root', '-e', 'sh', '-c', script], capture_output=True, encoding='utf-8', errors='replace')
+    result = subprocess.run(['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c', script], capture_output=True, encoding='utf-8', errors='replace')
     (OUTPUT / 'probe.stdout.log').write_text(result.stdout, encoding='utf-8')
     (OUTPUT / 'probe.stderr.log').write_text(result.stderr, encoding='utf-8')
     if result.returncode:

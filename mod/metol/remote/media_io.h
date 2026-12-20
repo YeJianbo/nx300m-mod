@@ -60,8 +60,18 @@ static unsigned media_io_connections(struct mg_mgr *manager) {
 static void media_io_poll(struct mg_mgr *manager) {
     if (!media_paused) return;
     if (media_io.lock_fd>=0 && !media_io.locked && !flock(media_io.lock_fd,LOCK_EX|LOCK_NB)) media_io.locked=1;
-    for (struct mg_connection *c=manager->active_connections;c;c=c->next)
-        if (c->flags&MG_F_USER_2) c->flags|=MG_F_CLOSE_IMMEDIATELY;
+    /* A staged upload owns open card writes: abort it before closing the
+     * connection so no further slice writes under media pause/USB mount. */
+    if (upload_stage_state.stage) {
+        struct mg_connection *owner=upload_stage_state.c;
+        fprintf(stderr,"NX_REMOTE_UPLOAD write stage=aborted reason=media_pause bytes=%zu/%zu\n",
+                upload_stage_state.written,upload_stage_state.body_len);
+        upload_stage_reset();
+        if (owner) owner->flags|=MG_F_CLOSE_IMMEDIATELY;
+    }
+    for (struct mg_connection *c=manager->active_connections;c;c=c->next) {
+        if (c->flags&(MG_F_USER_2|MG_F_USER_3)) c->flags|=MG_F_CLOSE_IMMEDIATELY;
+    }
     if (qs.pid && !qs.cancel_requested) {
         qs.cancel_requested=1;qs.cancelled_at=now_ms();kill(qs.pid,SIGTERM);
     }
@@ -70,7 +80,8 @@ static void media_io_status(struct mg_connection *c,int code) {
     unsigned connections=media_io_connections(c->mgr);
     /* Do not report from MG_EV_CLOSE: Mongoose frees its file AFTER that
      * callback. Here the closed connection has left the event loop entirely. */
-    int released=media_paused && media_io.persisted && media_io.locked && !connections && !qs.pid;
+    int released=media_paused && media_io.persisted && media_io.locked && !connections &&
+        !upload_stage_state.stage && !upload_sessions_active && !qs.pid;
     char json[640];
     snprintf(json,sizeof json,
         "{\"available\":%s,\"paused\":%s,\"service_media_released\":%s,"

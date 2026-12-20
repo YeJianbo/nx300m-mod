@@ -55,18 +55,45 @@ struct runtime_config {uint32_t magic,abi;volatile uint32_t bootstrapped;
  * own key path is never shadowed. A later full install upgrades in place. */
 struct admitted {int mem;struct image libc,ecore;struct stat64 executable;
     unsigned long long start;uint32_t region;struct runtime_config config;int fixture;
-    int installed,power_only;uint32_t handler_prot;
+    int installed,power_only;uint32_t handler_prot,key_prot;
+    /* Coexistence with the shutter-safe RAM blob on the same select
+     * slot: this layer may sit below its wrapper in the chain.
+     * above_cfg is the shutter-safe config address in that case. */
+    int below_shutter;uint32_t above_cfg;
     char fixture_exe[256];unsigned fixture_slot,fixture_pt,fixture_key_entry,fixture_key_orig;};
-static uint32_t stock_handler_prot(void) {
+/* First fields of the shutter-safe RAM blob config (offsets mirror
+ * shutter_safe_ram_config.h: select_slot at 12, orig_select at 16,
+ * wrapper_addr at 20). Only chain fields are read or spliced. */
+struct shutter_probe {uint32_t magic,abi,selection,select_slot,orig_select,wrapper_addr;};
+#define NX_SHUTTER_SAFE_RAM_MAGIC_PROBE 0x4e585353U
+/* Scan every candidate: uninstalled layers leave their config page
+ * mapped, so an early hit may be stale. Only the config actually in
+ * the live chain (wrapper is the slot value, orig points at us) counts. */
+static int find_shutter_config(int mem,uint32_t slot_va,uint32_t live_slot,uint32_t my_wrapper,
+                               uint32_t *cfg_addr,struct shutter_probe *out) {
     for(unsigned i=0;i<nmaps;i++){
-        if(NX_MENU_HANDLER<maps[i].lo||NX_MENU_HANDLER>=maps[i].hi)continue;
+        if(maps[i].inode||strcmp(maps[i].perm,"rw-p"))continue;
+        if(maps[i].hi-maps[i].lo<sizeof(struct shutter_probe))continue;
+        for(uint32_t base=maps[i].lo;base+sizeof(struct shutter_probe)<=maps[i].hi;base+=4096){
+            struct shutter_probe probe;
+            if(!read_exact(mem,&probe,sizeof probe,base))continue;
+            if(probe.magic==NX_SHUTTER_SAFE_RAM_MAGIC_PROBE&&probe.abi==1&&probe.select_slot==slot_va&&
+               probe.wrapper_addr==live_slot&&probe.orig_select==my_wrapper){
+                *cfg_addr=base;*out=probe;return 1;}
+        }
+    }
+    return 0;
+}
+static uint32_t address_prot(uint32_t address,uint32_t fallback) {
+    for(unsigned i=0;i<nmaps;i++){
+        if(address<maps[i].lo||address>=maps[i].hi)continue;
         const char *p=maps[i].perm;uint32_t prot=0;
         if(p[0]=='r')prot|=1;
         if(p[1]=='w')prot|=2;
         if(p[2]=='x')prot|=4;
-        return prot?prot:5;
+        return prot?prot:fallback;
     }
-    return 5;
+    return fallback;
 }
 static int match(int mem,uint32_t at,const void *data,unsigned size) {
     unsigned char buf[4096];const unsigned char *p=data;
@@ -138,7 +165,7 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
     if(!task_identity(pid,pid,&id))return 0;
     admission_cache_begin(pid,id.start,t->fixture);
     if(!executable(pid,&t->executable,auth,t)||!load_maps(pid))return 0;
-    t->handler_prot=stock_handler_prot();
+    t->handler_prot=address_prot(NX_MENU_HANDLER,5);
     t->start=id.start;
     snprintf(path,sizeof path,"/proc/%u/mem",pid);t->mem=open(path,O_RDONLY|O_CLOEXEC);if(t->mem<0)return 0;
     /* B1: libc must be opened and verified for remote_syscall's svc. The
@@ -157,12 +184,19 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
     t->config.wrapper_addr=BLOB_NX_ECORE_SELECT_WRAPPER;
     if(!read_exact(t->mem,&t->config.orig_select,4,slot_addr))return 0;
     if(!read_exact(t->mem,&t->config.orig_key_handler,4,key_entry))return 0;
-    /* B4: an existing install is only "installed" if the live slots still
-     * point at the blob. After a successful uninstall the page stays mapped
-     * with a valid config, so matching the config page alone would report a
-     * stale install and silently skip the real work. */
+    t->key_prot=address_prot(key_entry,5);
+    /* B4: an existing install is only "installed" if this layer is in
+     * the live select chain. After a successful uninstall the page stays
+     * mapped with a valid config, so matching the config page alone would
+     * report a stale install and silently skip the real work. */
     t->region=0;t->installed=0;
+    /* Every mapped config page is a candidate: uninstalled layers
+     * leave theirs behind, so the first hit may be stale. A candidate
+     * counts as installed only when this layer is in the live select
+     * chain — on top, or below the shutter-safe wrapper whose
+     * orig_select chains back to it. */
     {unsigned found=0;
+    uint32_t sel=0;int sel_read=0;
     for(unsigned i=0;i<nmaps;i++){
         if(maps[i].inode||strcmp(maps[i].perm,"rw-p"))continue;
         if(maps[i].hi-maps[i].lo<sizeof(struct runtime_config))continue;
@@ -170,22 +204,39 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
         /* The mapping may be merged with neighbours, so try every page. */
         for(uint32_t base=maps[i].lo;base+sizeof probe<=maps[i].hi;base+=4096){
             if(!read_exact(t->mem,&probe,sizeof probe,base))continue;
-            if(probe.magic==0x4e585352&&probe.abi==1&&probe.select_slot==slot_addr&&
-               base>=BLOB_NX_SETTINGS_CONFIG){
-                found=base-BLOB_NX_SETTINGS_CONFIG;break;}
+            if(probe.magic!=0x4e585352||probe.abi!=1||probe.select_slot!=slot_addr||
+               base<BLOB_NX_SETTINGS_CONFIG)continue;
+            struct runtime_config cand;
+            if(!read_exact(t->mem,&cand,sizeof cand,base))continue;
+            if(cand.magic!=0x4e585352||cand.abi!=1)continue;
+            if(!sel_read)sel_read=read_exact(t->mem,&sel,4,slot_addr);
+            uint32_t key=0;int member=0,below=0;uint32_t above_cfg=0;
+            if(sel_read&&read_exact(t->mem,&key,4,cand.key_entry)){
+                if(sel==cand.wrapper_addr)member=1;
+                else{
+                    struct shutter_probe above;
+                    if(find_shutter_config(t->mem,slot_addr,sel,cand.wrapper_addr,&above_cfg,&above)){
+                        member=1;below=1;
+                    }
+                }
+            }
+            if(member){
+                found=base-BLOB_NX_SETTINGS_CONFIG;
+                t->config=cand;t->installed=1;
+                t->key_prot=address_prot(cand.key_entry,5);
+                t->below_shutter=below;t->above_cfg=above_cfg;
+                break;
+            }
         }
         if(found)break;
     }
-    if(found){
-        t->region=found;
-        if(!read_exact(t->mem,&t->config,sizeof t->config,t->region+BLOB_NX_SETTINGS_CONFIG))return 0;
-        if(t->config.magic!=0x4e585352||t->config.abi!=1)return 0;
-        uint32_t sel=0,key=0;
-        if(read_exact(t->mem,&sel,4,t->config.select_slot)&&
-           read_exact(t->mem,&key,4,t->config.key_entry))
-            t->installed=(sel==t->config.wrapper_addr);
-        if(!t->installed){t->region=0;t->installed=0;}
-    }}
+    /* No member candidate: keep the preset config above, whose
+     * orig_select is the live slot read at inspect time. Adopting a
+     * stale candidate's config instead would resurrect its old
+     * predecessor and bypass a layer inserted since (the shutter
+     * wrapper) on a fresh install. */
+    if(found)t->region=found;
+    }
     if(!verify_stock_bytes(t))return 0;
     if(auth)admission_cache_save();
     return 1;
@@ -197,6 +248,46 @@ static int cacheflush(struct stopped *thread,uint32_t svc,uint32_t address,unsig
 static int menu_mprotect(struct stopped *thread,uint32_t svc,uint32_t address,unsigned prot) {
     uint32_t args[6]={address&~4095u,4096,prot,0,0,0},rc;
     return remote_syscall(thread,svc,125,args,&rc)&&!kernel_error(rc);
+}
+/* Write a key-entry pointer on a stopped target and restore the page's
+ * original permission (a .data page must stay rw- instead of becoming
+ * r-x; a .text page must return to r-x after the write). */
+static int patch_key_entry(unsigned pid,const struct admitted *t,struct stopped *thread,
+                           uint32_t address,uint32_t value) {
+    uint32_t args[6]={address&~4095u,4096,3,0,0,0},rc;
+    if(!remote_syscall(thread,t->libc.bias+STOCK_SVC,125,args,&rc)||kernel_error(rc))return 0;
+    int ok=poke(pid,address,&value,4)&&match(t->mem,address,&value,4);
+    uint32_t prot=t->key_prot?t->key_prot:5;
+    if(ok&&(prot&4))ok=cacheflush(thread,t->libc.bias+STOCK_SVC,address,4);
+    uint32_t restore[6]={address&~4095u,4096,prot,0,0,0};
+    if(!remote_syscall(thread,t->libc.bias+STOCK_SVC,125,restore,&rc)||kernel_error(rc))ok=0;
+    return ok;
+}
+static int key_entry_state_matches(unsigned pid,const struct admitted *t,uint32_t address,
+                                   uint32_t value,uint32_t prot) {
+    if(!load_maps(pid))return 0;
+    if(address_prot(address,0xffffffffu)!=prot)return 0;
+    return match(t->mem,address,&value,4);
+}
+/* Upgrade rollback must repair both the pointer and its page permission:
+ * patch_key_entry can fail after the write or after leaving the page RW. */
+static int restore_key_entry(unsigned pid,const struct admitted *t,struct stopped *thread,
+                             uint32_t address,uint32_t value) {
+    uint32_t prot=t->key_prot?t->key_prot:5;
+    if(key_entry_state_matches(pid,t,address,value,prot))return 1;
+    uint32_t args[6]={address&~4095u,4096,3,0,0,0},rc;
+    if(!remote_syscall(thread,t->libc.bias+STOCK_SVC,125,args,&rc)||kernel_error(rc))return 0;
+    int ok=poke(pid,address,&value,4)&&match(t->mem,address,&value,4);
+    if(ok&&(prot&4))ok=cacheflush(thread,t->libc.bias+STOCK_SVC,address,4);
+    uint32_t restore[6]={address&~4095u,4096,prot,0,0,0};
+    if(!remote_syscall(thread,t->libc.bias+STOCK_SVC,125,restore,&rc)||kernel_error(rc))ok=0;
+    if(ok&&!key_entry_state_matches(pid,t,address,value,prot))ok=0;
+    return ok;
+}
+static int restore_config_word(unsigned pid,const struct admitted *t,uint32_t address,uint32_t value) {
+    (void)poke(pid,address,&value,4);
+    uint32_t actual=0;
+    return read_exact(t->mem,&actual,4,address)&&actual==value;
 }
 static int menu_poke_data(unsigned pid,uint32_t address,uint32_t value) {
     /* The Settings tables live in the stock writable .data segment. */
@@ -239,6 +330,13 @@ static int menu_restore_handler(unsigned pid,const struct admitted *t,struct sto
     if(!memcmp(handler,stock_menu_prologue,sizeof handler))
         return menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,
                              t->handler_prot?t->handler_prot:5);
+    for(unsigned i=0;i<nstops;i++){
+        uint32_t pc=stops[i].regs.r[15];
+        if(pc>=NX_MENU_HANDLER&&pc<NX_MENU_HANDLER+8){
+            fprintf(stderr,"Menu handler prologue in flight; restore deferred.\n");
+            return 0;
+        }
+    }
     if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,3))return 0;
     int ok=poke(pid,NX_MENU_HANDLER,stock_menu_prologue,8);
     if(ok)ok=cacheflush(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,8);
@@ -290,6 +388,13 @@ static int menu_install(unsigned pid,struct admitted *t,struct stopped *thread,u
     uint32_t orig_count[MENU_TABLE_COUNT],orig_child[MENU_TABLE_COUNT];
     unsigned char touched[MENU_TABLE_COUNT],rows[24*32];
     memset(touched,0,sizeof touched);
+    for(unsigned i=0;i<nstops;i++){
+        uint32_t pc=stops[i].regs.r[15];
+        if(pc>=NX_MENU_HANDLER&&pc<NX_MENU_HANDLER+8){
+            fprintf(stderr,"Menu handler prologue in flight; retry without changing target.\n");
+            return 0;
+        }
+    }
     if(!match(t->mem,NX_MENU_HANDLER,stock_menu_prologue,8))return 0;
     for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
         uint32_t item=nx_menu_tables[i]+3*32,w0=0,w1=0,w2=0;
@@ -316,7 +421,8 @@ static int menu_install(unsigned pid,struct admitted *t,struct stopped *thread,u
            match(t->mem,NX_MENU_HANDLER,patch,8)&&
            cacheflush(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,8);
     }
-    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,5))ok=0;
+    if(!menu_mprotect(thread,t->libc.bias+STOCK_SVC,NX_MENU_HANDLER,
+                      t->handler_prot?t->handler_prot:5))ok=0;
     if(ok){
         for(unsigned i=0;i<MENU_TABLE_COUNT;i++){
             uint32_t item=nx_menu_tables[i]+3*32,count=0,child=0;
@@ -360,7 +466,9 @@ static int mutate(unsigned pid,unsigned install,int power_only,int menu) {
     struct admitted stopped;
     if(!inspect(pid,&stopped,0)){close_target(&stopped);goto done;}
     if(stopped.start!=t.start||!same_file(&stopped.executable,&t.executable)){close_target(&stopped);goto done;}
-    t.region=stopped.region;t.config=stopped.config;close_target(&stopped);
+    t.region=stopped.region;t.config=stopped.config;
+    t.handler_prot=stopped.handler_prot;t.key_prot=stopped.key_prot;
+    t.below_shutter=stopped.below_shutter;t.above_cfg=stopped.above_cfg;close_target(&stopped);
     /* CFG() addresses are relative to the installed region; the local
      * `region` is only filled on the fresh-install path, so seed it here or
      * the reinstall branch writes page 0. */
@@ -378,14 +486,20 @@ static int mutate(unsigned pid,unsigned install,int power_only,int menu) {
                 if(menu_ok)menu_ok=menu_set_installed(pid,&t,t.region,0);
             }
             unsigned orig_sel=t.config.orig_select,orig_key=t.config.orig_key_handler;
-            if(!poke(pid,t.config.select_slot,&orig_sel,4)||!match(t.mem,t.config.select_slot,&orig_sel,4)){
+            /* Below the shutter-safe layer, splice this layer out of
+             * the chain above it instead of overwriting the live slot
+             * word that now belongs to that layer. */
+            uint32_t sel_back_at=t.below_shutter
+                ? t.above_cfg+offsetof(struct shutter_probe,orig_select)
+                : t.config.select_slot;
+            if(!poke(pid,sel_back_at,&orig_sel,4)||!match(t.mem,sel_back_at,&orig_sel,4)){
                 fprintf(stderr,"FATAL: select slot restore failed.\n");rc=5;}
-            if(!poke(pid,t.config.key_entry,&orig_key,4)||!match(t.mem,t.config.key_entry,&orig_key,4)){
+            if(!patch_key_entry(pid,&t,main_thread,t.config.key_entry,orig_key)){
                 fprintf(stderr,"FATAL: key entry restore failed.\n");rc=5;}
             /* Read both slots back through the live mapping, not the local
              * copy, so the restore is proven against target memory. */
             unsigned back_sel=0,back_key=0;
-            if(!read_exact(t.mem,&back_sel,4,t.config.select_slot)||back_sel!=orig_sel){
+            if(!read_exact(t.mem,&back_sel,4,sel_back_at)||back_sel!=orig_sel){
                 fprintf(stderr,"FATAL: select slot readback %08x != %08x.\n",back_sel,orig_sel);rc=5;}
             if(!read_exact(t.mem,&back_key,4,t.config.key_entry)||back_key!=orig_key){
                 fprintf(stderr,"FATAL: key entry readback %08x != %08x.\n",back_key,orig_key);rc=5;}
@@ -428,16 +542,65 @@ static int mutate(unsigned pid,unsigned install,int power_only,int menu) {
             }
             menu_patched=1;rc=0;goto done;
         }
-        unsigned one=power_only?0:1;
-        if(!poke(pid,CFG(custom_enabled),&one,4))goto done;
-        if(t.power_only&&t.installed){
-            /* A power-only install already published the select wrapper; the
-             * key slot must still equal stock, so prove it rather than assume. */
-            unsigned key=0,orig=t.config.orig_key_handler;
-            if(!read_exact(t.mem,&key,4,t.config.key_entry)||key!=orig){
-                fprintf(stderr,"FATAL: power-only install found a patched key slot.\n");rc=5;goto done;}
+        unsigned key=0,orig=t.config.orig_key_handler;
+        if(!read_exact(t.mem,&key,4,t.config.key_entry))goto done;
+        if(power_only){
+            /* Re-asserting power-only must not touch the Custom key slot;
+             * a power-only install must still have the stock key pointer,
+             * while an existing full install keeps its own handler. */
+            if(key==orig){
+                unsigned zero=0,actual=0;
+                if(!poke(pid,CFG(custom_enabled),&zero,4)||
+                   !read_exact(t.mem,&actual,4,CFG(custom_enabled))||actual!=0)goto done;
+            } else if(key!=t.region+BLOB_NX_SETTINGS_CUSTOM_HANDLER){
+                fprintf(stderr,"FATAL: power-only install found a foreign key slot.\n");rc=5;goto done;
+            }
+            rc=0;goto done;
         }
-        rc=0;goto done;
+        /* Full install/upgrade on an existing layer: a power-only layer has
+         * the stock key pointer, so patch the key entry and arm launch_action
+         * exactly like a fresh full install; an already-full layer is
+         * idempotent. */
+        {
+            uint32_t wrapper=t.region+BLOB_NX_SETTINGS_CUSTOM_HANDLER;
+            uint32_t old_key=key,old_custom=t.config.custom_enabled,old_action=t.config.launch_action;
+            int key_patched=0;
+            if(key==orig){
+                if(!patch_key_entry(pid,&t,main_thread,t.config.key_entry,wrapper)){
+                    int restored=restore_key_entry(pid,&t,main_thread,t.config.key_entry,old_key);
+                    uint32_t check_custom=0,check_action=0;
+                    if(!read_exact(t.mem,&check_custom,4,CFG(custom_enabled))||check_custom!=old_custom||
+                       !read_exact(t.mem,&check_action,4,CFG(launch_action))||check_action!=old_action)
+                        restored=0;
+                    if(!restored)transaction_poisoned=1;
+                    goto done;
+                }
+                key_patched=1;
+            } else if(key!=wrapper){
+                fprintf(stderr,"FATAL: key slot holds an unknown handler; full install refused.\n");rc=5;goto done;
+            }
+            uint32_t one=1,actual=0;
+            int ok=poke(pid,CFG(custom_enabled),&one,4)&&
+                   poke(pid,CFG(launch_action),&one,4)&&
+                   read_exact(t.mem,&actual,4,CFG(custom_enabled))&&actual==1&&
+                   read_exact(t.mem,&actual,4,CFG(launch_action))&&actual==1;
+            if(!ok){
+                int restored=1;
+                if(key_patched&&!restore_key_entry(pid,&t,main_thread,t.config.key_entry,old_key))restored=0;
+                if(!restore_config_word(pid,&t,CFG(custom_enabled),old_custom))restored=0;
+                if(!restore_config_word(pid,&t,CFG(launch_action),old_action))restored=0;
+                uint32_t check_key=0,check_custom=0,check_action=0;
+                if(!read_exact(t.mem,&check_key,4,t.config.key_entry)||check_key!=old_key||
+                   !read_exact(t.mem,&check_custom,4,CFG(custom_enabled))||check_custom!=old_custom||
+                   !read_exact(t.mem,&check_action,4,CFG(launch_action))||check_action!=old_action||
+                   (restored&&!key_entry_state_matches(pid,&t,t.config.key_entry,old_key,
+                                                       t.key_prot?t.key_prot:5)))
+                    restored=0;
+                if(!restored)transaction_poisoned=1;
+                goto done;
+            }
+            rc=0;goto done;
+        }
     }
     if(!install){rc=0;goto done;}
     {uint32_t args[6]={0,sizeof settings_blob,3,0x22,0xffffffff,0};
@@ -488,14 +651,8 @@ static int mutate(unsigned pid,unsigned install,int power_only,int menu) {
     }
     stage="key-table-patch";
     {patch_attempted=1;
-        unsigned addr=key_entry_addr(&t);
-        {uint32_t protect[6]={addr&~4095u,4096,3,0,0,0},r0;
-        if(!remote_syscall(main_thread,t.libc.bias+STOCK_SVC,125,protect,&r0)||kernel_error(r0))goto done;}
         unsigned wrapper=region+BLOB_NX_SETTINGS_CUSTOM_HANDLER;
-        if(!poke(pid,addr,&wrapper,4))goto done;
-        {uint32_t restore[6]={addr&~4095u,4096,5,0,0,0},r0;
-        if(!remote_syscall(main_thread,t.libc.bias+STOCK_SVC,125,restore,&r0)||kernel_error(r0))goto done;}
-        if(!match(t.mem,addr,&wrapper,4))goto done;}
+        if(!patch_key_entry(pid,&t,main_thread,key_entry_addr(&t),wrapper))goto done;}
     stage="select-slot-patch";
     {unsigned wrapper=region+BLOB_NX_ECORE_SELECT_WRAPPER;
         /* Fixture-only fault injection: refuse the final slot write after the
@@ -512,7 +669,7 @@ done:
         unsigned orig_sel=t.config.orig_select,orig_key=t.config.orig_key_handler;
         if(!poke(pid,t.config.select_slot,&orig_sel,4)||!match(t.mem,t.config.select_slot,&orig_sel,4))
             transaction_poisoned=1;
-        if(!poke(pid,key_entry_addr(&t),&orig_key,4)||!match(t.mem,key_entry_addr(&t),&orig_key,4))
+        if(!patch_key_entry(pid,&t,main_thread,key_entry_addr(&t),orig_key))
             transaction_poisoned=1;
     }
     close_target(&t);
@@ -548,22 +705,33 @@ static int scan_camera(const char *want_exe,unsigned *pid_out) {
     while((e=readdir(d))){unsigned candidate;if(!decimal(e->d_name,&candidate))continue;
         char path[64],exe[512];snprintf(path,sizeof path,"/proc/%u/exe",candidate);
         ssize_t n=readlink(path,exe,sizeof exe-1);if(n<0)continue;exe[n]=0;
-        if(strcmp(exe,want_exe)){fprintf(stderr,"  skip %u %s\n",candidate,exe);continue;}
+        if(strcmp(exe,want_exe))continue;
         fprintf(stderr,"  match %u %s\n",candidate,exe);
         pid=candidate;found++;}
     closedir(d);
     if(found!=1){fprintf(stderr,"scan: found=%u\n",found);return 0;}
     *pid_out=pid;return 1;
 }
-static int supervised(unsigned pid,unsigned install,int power_only,int menu) {
+static int supervised(unsigned pid,unsigned install,int power_only,const char *menu_exe) {
     struct statfs fs;if(statfs("/var/run",&fs)||((unsigned long)fs.f_type!=0x01021994UL&&(unsigned long)fs.f_type!=0x858458f6UL))return 69;
     int guard=open("/var/run/nx300m-settings-runtime.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     struct stat64 st;
-    if(guard<0||__fxstat64(3,guard,&st)||!S_ISREG(st.st_mode)||flock(guard,LOCK_EX|LOCK_NB)){if(guard>=0)close(guard);return 4;}
+    if(guard<0||__fxstat64(3,guard,&st)||!S_ISREG(st.st_mode)){if(guard>=0)close(guard);return 4;}
+    /* One-shot menu registration can coincide with Auto ISO, safe shutter
+     * or power restoration. Wait only for a busy guard, before any attach.
+     * Resolve the unique camera after the wait so no stale PID is reused. */
+    unsigned waits=0;
+    while(flock(guard,LOCK_EX|LOCK_NB)){
+        if(!menu_exe||errno!=EWOULDBLOCK||waits>=50){close(guard);return 4;}
+        struct timespec pause={0,100000000};
+        nanosleep(&pause,NULL);
+        waits++;
+    }
+    if(menu_exe&&!scan_camera(menu_exe,&pid)){close(guard);return 69;}
     pid_t child=fork();if(child<0){close(guard);return 3;}
     if(!child){
         signal(SIGUSR1,request_abort);signal(SIGTERM,request_abort);signal(SIGINT,request_abort);signal(SIGPIPE,SIG_IGN);
-        exit(mutate(pid,install,power_only,menu));
+        exit(mutate(pid,install,power_only,menu_exe!=NULL));
     }
     int status;unsigned long long deadline=now_ms()+20000;
     while(now_ms()<deadline){pid_t n=waitpid(child,&status,WNOHANG);if(n==child){close(guard);return WIFEXITED(status)?WEXITSTATUS(status):5;}
@@ -619,8 +787,7 @@ int main(int argc,char **argv) {
     }
     if(menu_install){
         if(argc!=1)return 64;
-        if(!scan_camera(want_exe,&pid))return 69;
-        return supervised(pid,1,1,1);
+        return supervised(0,1,1,want_exe);
     }
     if(argc==2){
         if(!scan_camera(want_exe,&pid))return 69;
@@ -631,5 +798,5 @@ int main(int argc,char **argv) {
         close_target(&t);return ok?0:69;
     }
     if(strlen(argv[1])!=1||argv[1][0]<'0'||argv[1][0]>'1')return 64;
-    mode=(unsigned)(argv[1][0]-'0');return supervised(pid,mode,power_only,0);
+    mode=(unsigned)(argv[1][0]-'0');return supervised(pid,mode,power_only,NULL);
 }

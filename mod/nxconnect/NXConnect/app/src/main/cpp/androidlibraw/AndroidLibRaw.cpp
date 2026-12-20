@@ -45,12 +45,23 @@
 jfieldID contextFieldID = nullptr;
 
 AndroidLibRaw* getLibRaw(JNIEnv* env, jobject jLibRaw) {
+    if (jLibRaw == nullptr) {
+        return nullptr;
+    }
     if (contextFieldID == nullptr) {
         contextFieldID = env->GetFieldID(env->GetObjectClass(jLibRaw), "mNativeContext", "J");
+        if (contextFieldID == nullptr) {
+            return nullptr;
+        }
     }
     return (AndroidLibRaw*)env->GetLongField(jLibRaw, contextFieldID);
 }
 AndroidLibRaw::AndroidLibRaw(unsigned int flags):LibRaw(flags) {
+}
+
+AndroidLibRaw::~AndroidLibRaw() {
+    delete[] mScaleMul;
+    mScaleMul = nullptr;
 }
 
 jobject AndroidLibRaw::doGetBitmap(JNIEnv* env, jobject bitmapConfig, void (AndroidLibRaw::*copyPtr)(void*, int)) {
@@ -66,8 +77,13 @@ jobject AndroidLibRaw::doGetBitmap(JNIEnv* env, jobject bitmapConfig, void (Andr
     int height = imgdata.sizes.iheight;
 
     jobject bitmap = createBitmap(env, bitmapConfig, width, height);
-    void* addrPtr;
-    AndroidBitmap_lockPixels(env,bitmap, &addrPtr);
+    if (bitmap == nullptr) {
+        return nullptr;
+    }
+    void* addrPtr = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &addrPtr) != ANDROID_BITMAP_RESULT_SUCCESS || addrPtr == nullptr) {
+        return nullptr;
+    }
     (*this.*copyPtr)(addrPtr, width * height);
     AndroidBitmap_unlockPixels(env,bitmap);
     return bitmap;
@@ -192,14 +208,18 @@ jobject AndroidLibRaw::getColorCurve(JNIEnv* env) {
     auto byteBuffer = env->CallStaticObjectMethod(byteBufferClass, allocateDirectMethod, (jint)size);
     if (byteBuffer) {
         auto c = env->GetDirectBufferAddress(byteBuffer);
-        memcpy(c, imgdata.color.curve, size);
+        if (c != nullptr) {
+            memcpy(c, imgdata.color.curve, size);
+        }
     }
     return byteBuffer;
 }
 void AndroidLibRaw::setColorCurve(JNIEnv *env, jobject byteBuffer) {
+    if (byteBuffer == nullptr) return;
     auto c = env->GetDirectBufferAddress(byteBuffer);
     auto size = env->GetDirectBufferCapacity(byteBuffer);
-    memcpy(imgdata.color.curve, c, size);
+    if (c == nullptr || size != static_cast<jlong>(sizeof imgdata.color.curve)) return;
+    memcpy(imgdata.color.curve, c, sizeof imgdata.color.curve);
 }
 
 jobject AndroidLibRaw::getConfigByName(JNIEnv* env, const char* name) {
@@ -233,7 +253,7 @@ void AndroidLibRaw::setCaptureScaleMul(bool capture) {
         }
     } else {
         if (mScaleMul) {
-            free(mScaleMul);
+            delete[] mScaleMul;
             mScaleMul = nullptr;
         }
     }

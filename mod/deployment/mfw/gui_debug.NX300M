@@ -5,3 +5,4 @@ button|导出诊断日志|preview-diag-export
 button|关闭取景预览|preview-restore
 button|停用下次开机启动|disable-autostart
 button|恢复下次开机启动|enable-autostart
+button|机身状态|body-status

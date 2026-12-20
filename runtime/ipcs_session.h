@@ -16,7 +16,8 @@ enum nx_ips_state { NX_IPS_IDLE, NX_IPS_OPENING, NX_IPS_READY,
                     NX_IPS_DRAINING, NX_IPS_FAILED };
 enum nx_ips_reason { NX_IPS_CAPTURE, NX_IPS_STREAM, NX_IPS_CONTROL,
                      NX_IPS_RECOVERY, NX_IPS_REASONS };
-enum nx_ips_error { NX_IPS_BUSY=1, NX_IPS_TIMEOUT=-110, NX_IPS_UNCERTAIN=-117 };
+enum nx_ips_error { NX_IPS_BUSY=1, NX_IPS_CHANNEL_BUSY=2, NX_IPS_RETAINED=3,
+                    NX_IPS_TIMEOUT=-110, NX_IPS_UNCERTAIN=-117 };
 #define NX_IPS_LOCKS 5U /* lifecycle first, then channels 0..3 */
 struct nx_ips_api {
     void *locks[NX_IPS_LOCKS];
@@ -26,15 +27,19 @@ struct nx_ips_api {
     int (*wait)(volatile unsigned *, unsigned, unsigned);
     void (*wake)(volatile unsigned *);
 };
+enum { NX_IPS_LEGACY_LOCK=1U, NX_IPS_LEGACY_WAKE=2U, NX_IPS_LEGACY_CLOCK=8U };
 struct nx_ips {
     struct nx_ips_api api;
+    unsigned legacy;
     volatile unsigned mutex, event, state, external_stop;
     unsigned owner_tid, running, requested, held, active, last_frame_ms;
     unsigned blockers[NX_IPS_REASONS];
     unsigned opens, closes, frames, busy, lock_busy, idle_releases;
+    unsigned close_channel_busy, capture_handoffs;
     unsigned open_errors, close_errors, unlock_errors, drain_timeouts;
     unsigned recoveries, recovery_closes, last_error_ms;
     int error;
+    unsigned completed_ms, intervals, interval_ms, max_interval_ms, over100, over350;
 };
 void nx_ips_init(struct nx_ips *, const struct nx_ips_api *);
 /* The adapter starts exactly one thread and calls this once on that thread.
@@ -45,5 +50,6 @@ void nx_ips_frame_leave(struct nx_ips *);
 void nx_ips_hold(struct nx_ips *, unsigned);
 void nx_ips_release(struct nx_ips *, unsigned);
 int nx_ips_drain(struct nx_ips *, unsigned timeout_ms);
+int nx_ips_capture_drain(struct nx_ips *, unsigned timeout_ms);
 void nx_ips_fault(struct nx_ips *, int);
 #endif

@@ -1,9 +1,15 @@
-/* Custom-key short/long/double action names, read from three single-value
+/* Custom-key short/long/double action names, read from single-value
  * files:
  *
  *   .state/panel-key-short    default: lut
  *   .state/panel-key-long     default: menu
  *   .state/panel-key-double   default: none (double tap not detected)
+ *   .state/panel-key-fn-long  default: none (stock Fn long-press)
+ *   .state/panel-key-menu-long default: none (stock MENU long-press)
+ *
+ * The Fn/MENU long files gate optional long-press interception outside the
+ * fixed playback-photo Fn SRW entry: `none` (or an absent/invalid file)
+ * never captures those keys, so the stock press keeps its exact action.
  *
  * Recognised values are the fixed launcher actions below. Anything else,
  * a missing file or a non-regular file keeps the default; the files are
@@ -19,14 +25,40 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/inotify.h>
+#include <poll.h>
 #include <unistd.h>
 
 extern int __fxstat64(int,int,struct stat64 *);
 extern int __xstat64(int,const char *,struct stat64 *);
 
+/* Only cache the absence of optional grabs. A write or directory change
+ * invalidates that negative result before the next arm check. A missed
+ * mount change is bounded by the regular window recheck interval. */
+struct nx_idle_bindings {int fd;long long expires;};
+static inline int nx_idle_bindings_unchanged(struct nx_idle_bindings *idle,const char *root,long long now) {
+    if(idle->fd>=0) {
+        struct pollfd fd={idle->fd,POLLIN,0};
+        if(now<idle->expires && poll(&fd,1,0)==0)return 1;
+        close(idle->fd);idle->fd=-1;
+    }
+    char path[PATH_MAX];
+    if(!root||!*root||snprintf(path,sizeof path,"%s/.state",root)>=(int)sizeof path)return 0;
+    int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    if(fd<0)return 0;
+    if(inotify_add_watch(fd,path,IN_ONLYDIR|IN_DONT_FOLLOW|IN_CREATE|IN_DELETE|
+            IN_MOVED_FROM|IN_MOVED_TO|IN_MODIFY|IN_ATTRIB|IN_CLOSE_WRITE|IN_DELETE_SELF|IN_MOVE_SELF)<0) {
+        close(fd);return 0;
+    }
+    idle->fd=fd;idle->expires=now+5000;
+    return 0;
+}
+
 #define NX_SHORTCUT_SHORT_STATE  "panel-key-short"
 #define NX_SHORTCUT_LONG_STATE   "panel-key-long"
 #define NX_SHORTCUT_DOUBLE_STATE "panel-key-double"
+#define NX_SHORTCUT_FN_LONG_STATE   "panel-key-fn-long"
+#define NX_SHORTCUT_MENU_LONG_STATE "panel-key-menu-long"
 
 /* Double-tap timing, reused from the Fn recognizer: each tap is shorter than
  * 350 ms and the second press starts within 500 ms of the first release. The

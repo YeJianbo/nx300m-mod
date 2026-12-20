@@ -64,7 +64,7 @@ def request(operation=2, *, values=NEUTRAL, wait_applied=True):
     def exchange(op):
         request_id=secrets.randbelow(0x7ffffffe)+1
         wire=' '.join(map(str,(request_id,int(time.time())+6,op,*values)))
-        result=subprocess.run(['wsl.exe','-u','root','-e','nsenter','-t',str(namespace),'--mount',
+        result=subprocess.run(['wsl.exe','-d','Debian','-u','root','-e','nsenter','-t',str(namespace),'--mount',
             'sh','-c',TRANSPORT,'sh',wire,str(request_id),''],capture_output=True,timeout=15)
         if result.returncode:
             raise RuntimeError(f'配方请求退出{result.returncode}: {result.stderr.decode("utf-8","replace").strip()}')

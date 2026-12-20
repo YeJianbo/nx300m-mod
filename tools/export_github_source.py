@@ -252,9 +252,6 @@ def main() -> int:
         # Audit the same allow-list the writer uses; walking the tree with the
         # export filter reports exactly what a fresh snapshot would contain.
         report = audit(ROOT, private_values(), export_files())
-        report_path = ROOT / 'outputs/github-source/privacy-audit.json'
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report['passed'] else 1
     target = args.destination.resolve()

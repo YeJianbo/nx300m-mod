@@ -105,6 +105,14 @@ done
 # re-enter the normal start path instead of leaving the camera without a
 # service until the next power cycle. start.sh reaps the stale PID record and
 # re-acquires the service lock after fd 8 is closed below.
+# A start that never reached ready must fail instead of falling into the
+# crash-restart path: start.sh may already have timed out and released
+# operation.lock, so a re-exec would start the service behind its back.
+if [ "$stopping" -eq 0 ] && [ "$ready_at" -eq 0 ] && [ ! -e "$STOP_REQUEST" ]; then
+    fn_note "supervisor: daemon exited before ready pid=$OWN_PID"
+    printf 'failed\n' > "$PHASE"
+    exit 1
+fi
 if [ "$stopping" -eq 0 ] && root_present && [ ! -e "$STOP_REQUEST" ] &&
    ! identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; then
     now=$(monotonic_cs) || now=0

@@ -12,6 +12,7 @@
 package com.nxwa.nxconnect.net
 
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.net.Proxy
 
@@ -29,6 +30,9 @@ interface HttpBinder {
     /** 在建立连接时选择网络；旧实现仍可通过 bind 配置连接。 */
     fun openConnection(url: URL): HttpURLConnection =
         (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).also { bind(it) }
+
+    /** 裸 Socket 通道（如 NxShell）在连接前同样绑定到所选网络。 */
+    fun bindSocket(socket: Socket) = Unit
 
     /** 测试与桌面环境的空实现 */
     object None : HttpBinder {

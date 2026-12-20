@@ -99,6 +99,12 @@ class LutLibraryActivity : OneUiInfoActivity() {
     private val selectedCameraIds = linkedSetOf<String>()
     private var cameraLocalSortOrder: List<String> = emptyList()
 
+    // 无线导入（选 .cube → 手机编译 → POST /looks/import）状态
+    private var wirelessJob: Job? = null
+    private var wirelessActive = false
+    private var pendingWirelessUri: Uri? = null
+    private var pendingWirelessName = ""
+
     private var busy = false
     private var message = ""
     private var exportId: String? = null
@@ -189,6 +195,18 @@ class LutLibraryActivity : OneUiInfoActivity() {
             useCardSnapshot(withContext(Dispatchers.IO) { target.refresh() })
             message = "已写入 SD 卡 $imported 项；9×9×9 表已回读校验"
             reportFailures(failures, "部分 LUT 未写入")
+        }
+    }
+
+    private val wirelessImporter = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = displayName(uri, "LUT.cube")
+            if (name.lowercase(Locale.ROOT).endsWith(".zip")) {
+                message = "无线导入仅支持单个 .cube 文件，请先解压后重试"
+                render()
+            } else {
+                startWirelessImport(uri, name)
+            }
         }
     }
 
@@ -290,6 +308,8 @@ class LutLibraryActivity : OneUiInfoActivity() {
                     stopStatusRefresh()
                     state = null
                     loadedCamera = null
+                    pendingWirelessUri = null
+                    pendingWirelessName = ""
                     if (area == Area.CAMERA) render()
                     if (area == Area.CAMERA && !busy) refresh()
                 }
@@ -342,7 +362,10 @@ class LutLibraryActivity : OneUiInfoActivity() {
             } else {
                 treePicker.launch(null)
             }
-            Area.CAMERA -> openCameraImportGuide()
+            Area.CAMERA -> {
+                val cam = NxApp.camera
+                if (cam != null) openCameraImportEntry(cam) else openCameraImportGuide()
+            }
         }
     }
 
@@ -980,6 +1003,7 @@ class LutLibraryActivity : OneUiInfoActivity() {
             }
             return
         }
+        pendingWirelessCard()
         val snapshot = state.takeIf { loadedCamera === current }
         if (snapshot == null) {
             if (!busy) page.card().addView(page.text("尚未读取相机 LUT。点击刷新重试。", secondary = true))
@@ -1001,7 +1025,7 @@ class LutLibraryActivity : OneUiInfoActivity() {
         page.card("相机 LUT 管理").also { toolbar ->
             toolbar.addView(page.text("${snapshot.looks.size} 款机内 LUT · 显示 ${visible.size} 项（本地标签仅辅助 App 筛选与排序）", 13f, true))
             val primaryRow = actionRow(toolbar)
-            compactButton(primaryRow, "导入") { openCameraImportGuide() }
+            compactButton(primaryRow, "导入") { openCameraImportEntry(current) }
             compactButton(primaryRow, "导出") { openCameraExportGuide() }
             compactButton(primaryRow, "排序") { openCameraSortDialog(current, snapshot) }
             compactButton(primaryRow, "分组管理") { manageCameraLocalGroups() }
@@ -1154,10 +1178,34 @@ class LutLibraryActivity : OneUiInfoActivity() {
         }
     }
 
+    private fun pendingWirelessCard() {
+        val uri = pendingWirelessUri ?: return
+        val name = pendingWirelessName
+        page.card("无线导入未完成").also { c ->
+            c.addView(page.text("上次导入未完成：$name\n可以重新尝试；相同内容不会在相机上重复写入。", 13f, true))
+            val row = actionRow(c)
+            compactButton(row, "重试导入") { startWirelessImport(uri, name) }
+            compactButton(row, "放弃") {
+                pendingWirelessUri = null
+                pendingWirelessName = ""
+                message = ""
+                render()
+            }
+        }
+    }
+
+    private fun openCameraImportEntry(camera: NxCamera) {
+        if (camera.profile.looksImport) {
+            wirelessImporter.launch(arrayOf("*/*"))
+        } else {
+            openCameraImportGuide()
+        }
+    }
+
     private fun openCameraImportGuide() {
         NxDialogBuilder(this)
             .setTitle("导入 LUT")
-            .setMessage("相机 Wi-Fi 协议当前不支持直接向 SD 卡写入新 .cube 文件。你可以：\n1. 先导入到「手机」本地仓库整理、分组和导出；\n2. 或插上读卡器后在「SD 卡」页签直接批量导入 .cube / .zip 并自动编译 9×9×9 表。")
+            .setMessage("当前相机固件不支持无线导入 LUT，请先更新相机端服务。更新后连接相机，在本页点击「导入」选择 .cube 文件，App 会在手机上编译直表与原厂组合表后无线写入。你也可以：\n1. 先导入到「手机」本地仓库整理、分组和导出；\n2. 或插上读卡器后在「SD 卡」页签直接批量导入 .cube / .zip 并自动编译 9×9×9 表。")
             .setPositiveButton("导入到手机库") { _, _ ->
                 area = Area.PHONE
                 render()
@@ -2335,6 +2383,88 @@ class LutLibraryActivity : OneUiInfoActivity() {
             .setPositiveButton("应用") { _, _ -> applyLook(camera, look.id, strength.takeIf { snapshot.strengthSupported }) }.show()
     }
 
+    /**
+     * Wireless import: pick a .cube, compile the direct and stock-composed
+     * 9x9x9 tables on the phone, and publish them in one authenticated POST.
+     * The job is cancellable from the busy card; a failed or cancelled run
+     * keeps the picked file as pending so it can be retried (the camera
+     * import is idempotent for identical tables).
+     */
+    private fun startWirelessImport(uri: Uri, name: String) {
+        if (busy) return
+        val camera = NxApp.camera ?: run {
+            message = "尚未连接相机，无法无线导入"
+            render()
+            return
+        }
+        stopStatusRefresh()
+        busy = true
+        wirelessActive = true
+        message = "正在读取 .cube：$name"
+        render()
+        wirelessJob = lifecycleScope.launch {
+            try {
+                val cubeBytes = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            require(total <= 64L * 1024 * 1024) { "LUT 文件不能超过 64 MB" }
+                            out.write(buffer, 0, count)
+                        }
+                        out.toByteArray()
+                    } ?: error("无法读取文件")
+                }
+                updateBusyMessage("正在解析 .cube 格点：$name")
+                val data = withContext(Dispatchers.IO) {
+                    cubeBytes.inputStream().reader(Charsets.UTF_8).use(CubeLut::read)
+                }
+                val label = CardLutFormat.validateLookLabel(
+                    data.title?.takeIf(String::isNotBlank)?.trim()
+                        ?: name.substringBeforeLast('.', name).ifBlank { "导入 LUT" })
+                check(NxApp.camera === camera) { "相机连接已变化，请刷新后重试" }
+                check(camera.profile.looksImport) { "当前相机固件不支持无线导入 LUT，请更新相机端服务" }
+                var currentState = state?.takeIf { loadedCamera === camera }
+                if (currentState?.orderVersion == null) {
+                    currentState = camera.readLooks()
+                    check(NxApp.camera === camera) { "相机连接已变化，请刷新后重试" }
+                    loadedCamera = camera
+                    state = currentState
+                }
+                val version = currentState?.orderVersion
+                    ?: error("当前 LUT 目录版本不可用，请刷新后重试")
+                currentCoroutineContext().ensureActive()
+                val result = camera.importWirelessLook(data, label, version) { phase ->
+                    updateBusyMessage("$phase：$name")
+                }
+                check(NxApp.camera === camera) { "相机连接已变化，请刷新后重试" }
+                loadedCamera = camera
+                state = result
+                pendingWirelessUri = null
+                pendingWirelessName = ""
+                message = "已无线导入「$label」到相机"
+            } catch (error: CancellationException) {
+                pendingWirelessUri = uri
+                pendingWirelessName = name
+                message = "已取消无线导入，可在上方重试"
+            } catch (error: Exception) {
+                pendingWirelessUri = uri
+                pendingWirelessName = name
+                message = error.message ?: "无线导入失败，可重试"
+            } finally {
+                busy = false
+                wirelessActive = false
+                wirelessJob = null
+                render()
+            }
+        }
+    }
+
     private fun applyLook(camera: NxCamera, id: String?, strength: Int?) = work {
         check(NxApp.camera === camera) { "相机连接已变化，请刷新" }
         val result = camera.selectLook(id, strength)
@@ -2442,6 +2572,14 @@ class LutLibraryActivity : OneUiInfoActivity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         })
         page.card().addView(row)
+        if (wirelessActive) {
+            page.card().addView(MaterialButton(this).apply {
+                text = "取消导入"
+                isAllCaps = false
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setOnClickListener { wirelessJob?.cancel() }
+            })
+        }
     }
 
     private fun work(action: suspend () -> Unit) {

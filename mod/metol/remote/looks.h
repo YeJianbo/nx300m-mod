@@ -1,6 +1,7 @@
 /* Native LUT catalogue and staging. Included after exposure.h to share the
  * current-camera identity verifier; no child process or second HTTP backend. */
 #include "../lut_engine_shared.h"
+#include "wire_json.h"
 struct lk_observed {
     unsigned int generation,mask,strength;int active,pid;
     char stage[64],composition[64],root[161],path[256];
@@ -266,40 +267,50 @@ done:
  * {"version":"<16 hex>","id":"<look>","label":"<name>"} (label only for rename). */
 static int lk_manage_body(struct http_message *h,char version[17],char id[64],char label[192],int want_label) {
     if (!h->body.len||h->body.len>=32768) return 0;
-    char *body=malloc(h->body.len+1);
-    if (!body) return 0;
-    memcpy(body,h->body.p,h->body.len);body[h->body.len]=0;
-    if (strlen(body)!=h->body.len) {free(body);return 0;}
-    const char *p=body;int quoted,ok=0;unsigned seen=0;
-    id[0]=0;label[0]=0;
-    ex_space(&p);if (*p++!='{') goto done;
+    struct jw_cursor c={(const char *)h->body.p,(const char *)h->body.p+h->body.len};
+    int ok=0;unsigned seen=0;
+    id[0]=0;label[0]=0;version[0]=0;
+    if (!jw_expect(&c,'{')) return 0;
+    jw_space(&c);
+    if (c.p<c.end && *c.p=='}') return 0;
     for (;;) {
-        char key[32];
-        if (!ex_token(&p,key,sizeof key,&quoted)||!quoted) goto done;
-        ex_space(&p);if (*p++!=':') goto done;ex_space(&p);
-        if (!strcmp(key,"version")) {
-            char value[32];
-            if ((seen&1U)||!ex_token(&p,value,sizeof value,&quoted)||!quoted||!lk_order_version_valid(value)) goto done;
+        char *key=NULL;size_t key_len=0;
+        if (!jw_string(&c,&key,&key_len)) {free(key);goto done;}
+        unsigned field=!strcmp(key,"version")?1U:!strcmp(key,"id")?2U:!strcmp(key,"label")?4U:0U;
+        free(key);
+        if (!field||(seen&field)||!jw_expect(&c,':')) goto done;
+        char *value=NULL;size_t vlen=0;
+        if (!jw_string(&c,&value,&vlen)) {free(value);goto done;}
+        if (field==1U) {
+            if (vlen!=16||!lk_order_version_valid(value)) {free(value);goto done;}
             memcpy(version,value,17);version[16]=0;seen|=1U;
-        } else if (!strcmp(key,"id")) {
-            if ((seen&2U)||!ex_token(&p,id,64,&quoted)||!quoted||!nx_lut_id_valid(id)) goto done;
-            seen|=2U;
-        } else if (!strcmp(key,"label")) {
-            if ((seen&4U)||!ex_token(&p,label,192,&quoted)||!quoted||!nx_lut_manage_label(label)) goto done;
-            seen|=4U;
-        } else goto done;
-        ex_space(&p);if (*p=='}') {p++;break;}if (*p++!=',') goto done;
+        } else if (field==2U) {
+            if (vlen>=sizeof id||!nx_lut_id_valid(value)) {free(value);goto done;}
+            memcpy(id,value,vlen+1);seen|=2U;
+        } else {
+            if (vlen>=192||!nx_lut_manage_label(value)) {free(value);goto done;}
+            memcpy(label,value,vlen+1);seen|=4U;
+        }
+        free(value);
+        jw_space(&c);
+        if (c.p<c.end && *c.p=='}') {c.p++;break;}
+        if (!jw_expect(&c,',')) goto done;
     }
-    ex_space(&p);
-    ok=(seen&3U)==3U&&!*p&&(want_label?((seen&4U)==4U):!label[0]);
+    jw_space(&c);
+    ok=(seen&3U)==3U && c.p>=c.end && (want_label?(seen&4U)==4U:!(seen&4U)&&!label[0]);
 done:
-    free(body);return ok;
+    return ok;
 }
 static int lk_empty_body(struct http_message *h) {
     if (!h->body.len) return 1;
     if (h->body.len>=64) return 0;
     char body[64];memcpy(body,h->body.p,h->body.len);body[h->body.len]=0;if (strlen(body)!=h->body.len) return 0;
     const char *p=body;ex_space(&p);if (*p++!='{') return 0;ex_space(&p);if (*p++!='}') return 0;ex_space(&p);return !*p;
+}
+static void lk_import_notify_catalog_changed(const char new_version[17]);
+static void lk_notify_catalog_version(void) {
+    char version[17];
+    if (nx_lut_order_version(version)) lk_import_notify_catalog_changed(version);
 }
 static void lk_request(struct mg_connection *c,struct http_message *h,int action) {
     int tune_get=action==6 && !mg_vcmp(&h->method,"GET");
@@ -354,6 +365,7 @@ static void lk_request(struct mg_connection *c,struct http_message *h,int action
             reply(c,conflict?409:invalid?422:500,body);
             return;
         }
+        lk_notify_catalog_version();
         result=nx_lut_catalog(looks,&count);
         if (result) { close(lock);reply(c,503,"{\"error\":\"deployed looks.txt is missing or invalid\"}");return; }
         lk_response(c,202,looks,count,"order");close(lock);return;
@@ -374,6 +386,7 @@ static void lk_request(struct mg_connection *c,struct http_message *h,int action
             reply(c,conflict?409:invalid?422:500,body);
             return;
         }
+        lk_notify_catalog_version();
         result=nx_lut_catalog(looks,&count);
         if (result) { close(lock);reply(c,503,"{\"error\":\"deployed looks.txt is missing or invalid\"}");return; }
         lk_response(c,202,looks,count,action==4?"rename":"delete");close(lock);return;
@@ -412,7 +425,9 @@ static void lk_request(struct mg_connection *c,struct http_message *h,int action
         }
         result=nx_tune_cache(id,&tune,strength,path);
         if (!result) result=nx_lut_stage_with_strength(path,strength,NULL);
-        if (!result && req_tune_seen) {
+        /* rc 6 means the selection is already persisted and only preview sync
+         * was deferred/uncertain; tune still has to land on the card. */
+        if ((!result||result==6) && req_tune_seen) {
             int saved=nx_tune_save(id,&tune,strength);
             if (!saved) { close(lock);reply(c,500,"{\"error\":\"lut_tune_save_failed\",\"mutation_may_have_been_applied\":true}");return; }
             if (saved<0) fprintf(stderr,"PERSIST-UNCONFIRMED per-look tuning written for %s\n",id);
@@ -446,16 +461,84 @@ static void lk_request(struct mg_connection *c,struct http_message *h,int action
         for (int i=0;i<NX_TUNE_FIELDS;i++) if (req_tune_mask&(1U<<i)) tune.value[i]=req_tune.value[i];
         result=nx_tune_cache(id,&tune,strength,path);
         if (!result) result=nx_lut_stage_with_strength(path,strength,NULL);
-        if (!result) {
+        if (!result||result==6) {
             int saved=nx_tune_save(id,&tune,strength);
             if (!saved) { close(lock);reply(c,500,"{\"error\":\"lut_tune_save_failed\",\"mutation_may_have_been_applied\":true}");return; }
             if (saved<0) fprintf(stderr,"PERSIST-UNCONFIRMED per-look tuning written for %s\n",id);
         }
     }
-    if (result) { close(lock);reply(c,500,"{\"error\":\"could not stage LUT selection\",\"mutation_may_have_been_applied\":true}");return; }
+    if (result&&result!=6) { close(lock);reply(c,500,"{\"error\":\"could not stage LUT selection\",\"mutation_may_have_been_applied\":true}");return; }
     if (action) {
         int after_pid=0;
         if (!lk_hook(&after_pid,&root_matches) || after_pid!=request_pid) { close(lock);reply(c,503,"{\"error\":\"camera LUT hook changed while staging\",\"mutation_may_have_been_applied\":true}");return; }
     }
     lk_response(c,action?202:200,looks,count,action==1?"select":action==2?"stock":tune_post?"tune":"read");close(lock);
+}
+#include "look_import.h"
+/* GET /api/v1/looks/baseline. Fixed read-only card path (no filename
+ * input), forced-auth like import/time (see http_auth.h). Answers the
+ * stock 3D baseline table and its CRC32 so the caller can verify the
+ * composed table it uploads was built from this card's baseline. An
+ * unavailable or invalid baseline is an explicit 503, never a substitute. */
+static void lk_baseline_request(struct mg_connection *c,struct http_message *h) {
+    if (mg_vcmp(&h->method,"GET")) { reply(c,405,"{\"error\":\"unsupported LUT baseline method\"}");return; }
+    char root[PATH_MAX];
+    if (!nx_lut_root(root)) { reply(c,503,"{\"error\":\"lut_baseline_unavailable\"}");return; }
+    char body[6144];
+    if (!lk_import_baseline_json(root,body,sizeof body)) { reply(c,503,"{\"error\":\"lut_baseline_unavailable\"}");return; }
+    reply(c,200,body);
+}
+/* POST /api/v1/looks/import. Auth is forced by the handler gate (this route
+ * is not in nx_auth_public and stays closed when the global switch is off).
+ * Success answers with the refreshed catalogue and its new order_version,
+ * exactly like order/rename/delete. */
+static void lk_import_request(struct mg_connection *c,struct http_message *h) {
+    if (mg_vcmp(&h->method,"POST")) { reply(c,405,"{\"error\":\"unsupported LUT import method\"}");return; }
+    struct lk_import_request req;
+    int parsed=lk_import_parse(h->body.p,h->body.len,&req);
+    if (parsed) {
+        int code=parsed==LK_IMPORT_PARSE_LABEL||parsed==LK_IMPORT_PARSE_TABLE?422:400;
+        const char *token=parsed==LK_IMPORT_PARSE_ID?"lut_import_id_invalid":
+            parsed==LK_IMPORT_PARSE_LABEL?"lut_import_label_invalid":
+            parsed==LK_IMPORT_PARSE_VERSION?"lut_import_version_invalid":
+            parsed==LK_IMPORT_PARSE_TABLE?"lut_import_table_invalid":
+            parsed==LK_IMPORT_PARSE_BASELINE?"lut_import_baseline_invalid":"lut_import_invalid_body";
+        char body[96];snprintf(body,sizeof body,"{\"error\":\"%s\"}",token);
+        lk_import_request_dispose(&req);
+        reply(c,code,body);return;
+    }
+    char root[PATH_MAX];
+    if (!nx_lut_root(root)) { lk_import_request_dispose(&req);reply(c,503,"{\"error\":\"configured LUT root is invalid or unavailable\"}");return; }
+    int lock=nx_lut_lock(1,1);
+    if (lock<0) {
+        int busy=errno==EWOULDBLOCK||errno==EAGAIN;
+        lk_import_request_dispose(&req);
+        reply(c,busy?409:500,busy?"{\"error\":\"lut_import_busy\"}":"{\"error\":\"LUT engine lock unavailable\"}");return;
+    }
+    nx_lut_pub_recover_all();
+    int imported=lk_import_apply_locked(&req);
+    lk_import_request_dispose(&req);
+    if (imported==LK_IMPORT_DONE_NEW || imported==LK_IMPORT_DONE_EXISTING) {
+        struct nx_lut_look looks[NX_LUT_MAX_LOOKS];int count=0;
+        if (nx_lut_catalog(looks,&count)) { close(lock);reply(c,503,"{\"error\":\"deployed looks.txt is missing or invalid\"}");return; }
+        lk_response(c,imported==LK_IMPORT_DONE_NEW?202:200,looks,count,
+                    imported==LK_IMPORT_DONE_NEW?"import":"import-existing");
+        close(lock);return;
+    }
+    close(lock);
+    int code;const char *token;
+    switch (imported) {
+    case LK_IMPORT_ERR_VERSION_MISMATCH: code=409;token="lut_import_version_mismatch";break;
+    case LK_IMPORT_ERR_ID_EXISTS: code=409;token="lut_import_id_exists";break;
+    case LK_IMPORT_ERR_CATALOG_FULL: code=409;token="lut_import_catalog_full";break;
+    case LK_IMPORT_ERR_BUSY: code=409;token="lut_import_busy";break;
+    case LK_IMPORT_ERR_CATALOG_INVALID: code=422;token="lut_import_catalog_invalid";break;
+    case LK_IMPORT_ERR_TABLE_INVALID: code=422;token="lut_import_table_invalid";break;
+    case LK_IMPORT_ERR_NO_SPACE: code=507;token="lut_import_no_space";break;
+    case LK_IMPORT_ERR_DURABILITY_UNCONFIRMED: code=500;token="lut_import_durability_unconfirmed";break;
+    case LK_IMPORT_ERR_BASELINE_MISMATCH: code=409;token="lut_import_baseline_mismatch";break;
+    case LK_IMPORT_ERR_BASELINE_UNAVAILABLE: code=503;token="lut_import_baseline_unavailable";break;
+    default: code=500;token="lut_import_write_failed";break;
+    }
+    char body[96];snprintf(body,sizeof body,"{\"error\":\"%s\"}",token);reply(c,code,body);
 }

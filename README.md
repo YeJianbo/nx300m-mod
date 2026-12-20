@@ -92,13 +92,20 @@ cd mod/nxconnect/NXConnect
 
 更多改造细节见 [NXConnect 工程说明](mod/nxconnect/README.md)。
 
-#### 编译相机端 ARM 程序与工具链
-在 WSL Debian + `/opt/nx300m-toolchain` 环境下（相机运行模块、Metol 面板与遥控服务）：
+#### 编译相机端面板、LUT 引擎和运行模块
+
+在 Windows 上从仓库根目录运行。将 WSL 默认发行版设为 Debian，交叉工具链放在 `/opt/nx300m-toolchain`，NX300M 1.15 原厂文件系统放在 `/opt/nx300m-lab/stock-1.15`。完整构建还需要 Clang、LLD 和 Python 包 `pyelftools`、`capstone`。
+
+只编译面板可运行 `python tools/build_metol.py --menu-only`。完整构建前，按下表准备本地输入：
+
+| 构建目标 | 需要另行准备的文件 | 输出目录 |
+| --- | --- | --- |
+| Metol 面板、LUT 和配方引擎 | `work/qemu/qemu-arm-static`、与 `runtime/lut_ram_blob_build.h` 匹配的 `outputs/deployment/lut-live-loader/lut_ram_blob.bin` | `outputs/metol/` |
+| ARM 运行模块 | 原厂 `work/stock-1.15/rootfs.tar`，并将其中的相机程序放到 `outputs/deployment/stock/usr/bin/di-camera-app-nx300` | `outputs/hook-modules/` |
 
 ```sh
-python tools/prepare_metol_deps.py
 python tools/build_metol.py
-python tools/build_remote.py
+python tools/build_hook_modules.py
 ```
 
 #### 源码目录结构

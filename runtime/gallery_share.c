@@ -92,16 +92,11 @@ static int service_location(char root[PATH_MAX],char state[PATH_MAX]) {
     if(*p=='Z')return 0;
     for(int field=3;field<22;field++){p=strchr(p,' ');if(!p)return 0;p++;}
     p[strcspn(p," \n")]=0;if(strcmp(p,record[1]))return 0;
-    DIR *directory=opendir("/proc");if(!directory)return 0;
-    unsigned count=0;struct dirent *entry;
-    while((entry=readdir(directory))) {
-        if(entry->d_name[0]<'0' || entry->d_name[0]>'9')continue;
-        snprintf(path,sizeof path,"/proc/%s/exe",entry->d_name);
-        bytes=readlink(path,line,sizeof line-1);if(bytes<=0)continue;line[bytes]=0;
-        const char *name=strrchr(line,'/');if(name && (!strcmp(name+1,"nx-remote-controller.arm") ||
-            !strcmp(name+1,"nx-remote-controller.arm (deleted)")))count++;
-    }
-    closedir(directory);return count==1 && !kill((pid_t)pid,0);
+    /* Workers forked by the controller keep the same /proc/<pid>/exe, so
+     * counting matching processes rejects a healthy service (>=2). The PID
+     * file identity checks above and kill(pid,0) prove the main process is
+     * alive; forked workers are expected and must not disable interception. */
+    return !kill((pid_t)pid,0);
 }
 
 /* Join the service's release barrier before calling ASL or resolving any SD
@@ -234,6 +229,7 @@ static void share(void) {
     int state=get_state(0xd9);
     fprintf(stderr,"[NX QS] menu share requested playback_type=%d\n",state);
     if (state==1) launch(stock_share);
+    else stock_share();
 }
 static void upload(void) {
     /* Direct photo touch uses the current playback value, while menu sharing
@@ -241,6 +237,7 @@ static void upload(void) {
     int value=get_value(0x1fb);
     fprintf(stderr,"[NX QS] direct share requested selection=%d\n",value);
     if (value==0xf) launch(stock_upload);
+    else stock_upload();
 }
 static int share_menu_active(void) {
     int type=get_state?get_state(0xd9):0;

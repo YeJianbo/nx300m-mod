@@ -25,12 +25,15 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.slider.Slider
+import com.nxwa.nxconnect.NxApp
 import com.nxwa.nxconnect.R
+import com.nxwa.nxconnect.data.CaptureTime
 import com.nxwa.nxconnect.data.CardLutLibrary
 import com.nxwa.nxconnect.data.CubeLut
 import com.nxwa.nxconnect.data.CxoFilmChoice
 import com.nxwa.nxconnect.data.CxoFilmProcessor
 import com.nxwa.nxconnect.data.DecodeCancelledException
+import com.nxwa.nxconnect.data.GeoTagging
 import com.nxwa.nxconnect.data.LinearRawImage
 import com.nxwa.nxconnect.data.LinearRawReader
 import com.nxwa.nxconnect.data.LutLibrary
@@ -755,6 +758,9 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                         } ?: throw IllegalStateException("无法重新读取原始 RAW")
                     }
                 }
+                val captureExif = withContext(Dispatchers.IO) { GeoTagging.captureExif(rawFile) }
+                val gpsCapture = CaptureTime.resolveForGpsResolved(captureExif, NxApp.camera?.syncedClockBasis)
+                val stampCapture = gpsCapture ?: CaptureTime.resolveForWrite(captureExif)
                 suspend fun prepareExport(halfSize: Boolean) = withContext(Dispatchers.IO) {
                     val opened = NxRawDecoder.openLinear(rawFile, halfSize)
                     reader = opened
@@ -799,12 +805,20 @@ class RawDevelopmentActivity : OneUiInfoActivity() {
                         val jpeg = bitmap ?: error("JPEG 位图已释放")
                         val entry = MediaStoreWriter.createImageTarget(this@RawDevelopmentActivity, outputName)
                         try {
-                            entry.output ?: error("系统没有返回 JPEG 输出流")
-                            if (!jpeg.compress(Bitmap.CompressFormat.JPEG, 94, entry.output)) {
+                            val output = entry.output ?: error("系统没有返回 JPEG 输出流")
+                            if (!jpeg.compress(Bitmap.CompressFormat.JPEG, 94, output)) {
                                 error("JPEG 编码失败")
                             }
                             ensureActive()
-                            MediaStoreWriter.finish(this@RawDevelopmentActivity, entry)
+                            val geoAtWrite = GeoTagging.geoPointFor(
+                                this@RawDevelopmentActivity, gpsCapture?.epochMs,
+                            )
+                            MediaStoreWriter.finish(
+                                this@RawDevelopmentActivity, entry,
+                                geoPoint = geoAtWrite,
+                                captureTimeMs = stampCapture?.epochMs,
+                                captureOffset = stampCapture?.offset,
+                            )
                             entry.displayPath
                         } catch (error: Throwable) {
                             MediaStoreWriter.abort(this@RawDevelopmentActivity, entry)

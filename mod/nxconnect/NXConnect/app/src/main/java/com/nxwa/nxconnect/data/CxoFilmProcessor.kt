@@ -108,6 +108,8 @@ class CxoFilmProcessor(context: Context) : Closeable {
         intensity: Int,
         shouldContinue: () -> Boolean = { true },
     ): Boolean {
+        check(!closed) { "胶片引擎已关闭" }
+        require(!bitmap.isRecycled) { "位图已回收" }
         require(Build.VERSION.SDK_INT < Build.VERSION_CODES.O || bitmap.config != Bitmap.Config.HARDWARE) {
             "硬件位图不能用于胶片显影"
         }
@@ -160,6 +162,7 @@ class CxoFilmProcessor(context: Context) : Closeable {
 
     @Synchronized
     private fun createTransform(film: CxoFilmChoice, intensity: Int): FilmTransform {
+        check(!closed) { "胶片引擎已关闭" }
         val lut = if (film.id == cachedFilmId) {
             requireNotNull(cachedFilmLut)
         } else {
@@ -210,6 +213,7 @@ class CxoFilmProcessor(context: Context) : Closeable {
         return "$ASSET_ROOT/${film.asset}"
     }
 
+    @Synchronized
     override fun close() {
         closed = true
         cachedFilmId = null

@@ -21,10 +21,12 @@ import com.nxwa.nxconnect.net.CameraConnectionMonitor
 import com.nxwa.nxconnect.net.StockRvfClient
 import com.nxwa.nxconnect.net.StockRvfConnection
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 /**
  * 全局单例：保存当前连接的相机、网络绑定状态，以及一个便于用户回报问题的日志缓冲。
  */
@@ -50,6 +52,8 @@ class NxApp : Application() {
             getSharedPreferences("appearance", 0).getInt("mode", androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM))
         // 尽早安装：真机出现过"切画质后进程直接没了"，没有日志就无从定位
         CrashLog.install(this)
+        // Resume the opt-in photo-location track when it was left enabled.
+        com.nxwa.nxconnect.data.GeoTagRecorder.start(this)
         NetworkBinder.appContext = this
         connectionMonitor = CameraConnectionMonitor(this, captureInProgress = stockRvf::captureInProgress) { expected, reason ->
             if (camera === expected) disconnect(reason, releaseWifi = false)
@@ -89,6 +93,21 @@ class NxApp : Application() {
 
         private val logBuffer = ArrayDeque<String>()
         private const val LOG_LIMIT = 300
+        private const val PREF_AUTO_TIME_SYNC = "auto_time_sync"
+        private val autoSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /**
+         * 连接时自动校时，默认开启，保持既有鉴权连接自动行为。关闭后仅跳过
+         * 连接时的自动同步，关于页的手动同步不受影响。
+         */
+        fun autoTimeSyncEnabled(): Boolean =
+            instance.getSharedPreferences("nx", MODE_PRIVATE)
+                .getBoolean(PREF_AUTO_TIME_SYNC, true)
+
+        fun setAutoTimeSyncEnabled(enabled: Boolean) {
+            instance.getSharedPreferences("nx", MODE_PRIVATE).edit()
+                .putBoolean(PREF_AUTO_TIME_SYNC, enabled).apply()
+        }
 
         fun connect(ip: String, port: Int = daemonPort, cgi: Int = cgiPort,
             profile: com.nxwa.nxconnect.net.CameraProfile = com.nxwa.nxconnect.net.CameraProfile(),
@@ -114,10 +133,31 @@ class NxApp : Application() {
             stockRvf.attach(camera!!, autoRequest = false)
             connectedCamera.value = camera
             instance.connectionMonitor.watch(camera!!, network)
+            com.nxwa.nxconnect.transfer.DownloadService.startWatcherIfEnabled(instance)
             log("已连接相机 $ip（daemon:$port cgi:$cgi）")
+            // Silent HTTP time sync over the authenticated connection: skipped
+            // entirely (null outcome) when auth is off, no stored key exists,
+            // the service does not advertise time sync, the user turned the
+            // switch off, or this connection is no longer current. Never prompted.
+            val connected = camera!!
+            autoSyncScope.launch {
+                try {
+                    if (camera !== connected || !autoTimeSyncEnabled()) return@launch
+                    val outcome = connected.syncHttpTimeIfAuthenticated()
+                    if (outcome != null && camera === connected) {
+                        val suffix = outcome.wallclock?.let { "，读回 $it" }.orEmpty()
+                        log("自动校时：${outcome.status}$suffix")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (camera === connected) log("自动校时失败：${e.message}")
+                }
+            }
         }
 
         fun disconnect(reason: String? = null, releaseWifi: Boolean = true) {
+            com.nxwa.nxconnect.transfer.DownloadService.stopWatcher(instance)
             instance.connectionMonitor.stop()
             stockRvf.detach()
             com.nxwa.nxconnect.data.ViewerSessions.clear()

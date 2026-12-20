@@ -48,6 +48,7 @@ import com.nxwa.nxconnect.data.MediaGroup
 import com.nxwa.nxconnect.databinding.ActivityViewerBinding
 import com.nxwa.nxconnect.net.CameraSync
 import com.nxwa.nxconnect.net.NxCamera
+import com.nxwa.nxconnect.transfer.CardProbeDecision
 import com.nxwa.nxconnect.transfer.DownloadQueueSnapshot
 import com.nxwa.nxconnect.transfer.DownloadQueueState
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +72,7 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private lateinit var b: ActivityViewerBinding
+    private var sessionBinding: com.nxwa.nxconnect.data.ViewerSessions.Binding? = null
     private var images = mutableListOf<MediaGroup>()
     private var adapter: ImagePagerAdapter? = null
     private var detailJob: Job? = null
@@ -192,6 +194,7 @@ class ViewerActivity : AppCompatActivity() {
         }
 
         val session = intent.getStringExtra(EXTRA_SESSION)
+        sessionBinding = session?.let { com.nxwa.nxconnect.data.ViewerSessions.binding(it) }
         images = (if (session != null) com.nxwa.nxconnect.data.ViewerSessions.get(session).orEmpty() else {
             val paths = intent.getStringArrayExtra(EXTRA_PATHS)
                 ?: intent.getStringArrayExtra(EXTRA_NAMES)?.map { "${intent.getStringExtra(EXTRA_FOLDER).orEmpty()}/$it" }?.toTypedArray()
@@ -917,7 +920,7 @@ class ViewerActivity : AppCompatActivity() {
 
         detailJob = lifecycleScope.launch {
             try {
-                val info = PhotoDetails.read(camera, item, cacheDir, PhotoEdits.get(this@ViewerActivity, item.primary))
+                val info = PhotoDetails.read(camera, item, cacheDir, PhotoEdits.get(this@ViewerActivity, item.primary, editScope()))
                 if (NxApp.camera !== camera || current?.key != item.key) return@launch
                 infoCache[item.key] = info
                 if (current?.key == item.key) render(info, item)
@@ -963,8 +966,8 @@ class ViewerActivity : AppCompatActivity() {
             info.shutterVal.takeUnless { it == "--s" }.orEmpty(),
         ))
         b.badgeFormat.text = formatLabel(item)
-        val sourceAdjusted = PhotoEdits.get(this, item.primary) != null
-        val adjusted = item.files.any { PhotoEdits.get(this, it) != null }
+        val sourceAdjusted = PhotoEdits.get(this, item.primary, editScope()) != null
+        val adjusted = item.files.any { PhotoEdits.get(this, it, editScope()) != null }
         b.badgeCameraSync.visibility = if (adjusted) View.VISIBLE else View.GONE
         b.badgeCameraSync.text = when {
             sourceAdjusted -> "本地信息修改"
@@ -996,7 +999,7 @@ class ViewerActivity : AppCompatActivity() {
         editing = true
         lifecycleScope.launch {
             try {
-                val info = infoCache[item.key] ?: PhotoDetails.read(camera, item, cacheDir, PhotoEdits.get(this@ViewerActivity, source))
+                val info = infoCache[item.key] ?: PhotoDetails.read(camera, item, cacheDir, PhotoEdits.get(this@ViewerActivity, source, editScope()))
                 if (current?.key != item.key) { editing = false; return@launch }
                 if (NxApp.camera !== camera) {
                     editing = false
@@ -1008,7 +1011,7 @@ class ViewerActivity : AppCompatActivity() {
                 LensMetadata.prompt(this@ViewerActivity, 1, initialMetadata = initial.toString(), displayName = item.displayName,
                     onDismiss = { editing = false }) { changes ->
                     if (NxApp.camera !== camera) { toast("相机连接已改变，请重新编辑"); return@prompt }
-                    PhotoEdits.update(this@ViewerActivity, item, changes)
+                    PhotoEdits.update(this@ViewerActivity, item, changes, editScope())
                     toast("已保存本地修改，下载或分享 JPEG／SRW 时写入副本")
                     detailJob?.cancel()
                     infoCache.remove(item.key)
@@ -1027,7 +1030,7 @@ class ViewerActivity : AppCompatActivity() {
         if (syncing) return
         val item = current ?: return
         val camera = requireBrowsingCamera() ?: return
-        if (item.files.none { PhotoEdits.get(this, it) != null }) { toast("没有信息修改"); return }
+        if (item.files.none { PhotoEdits.get(this, it, editScope()) != null }) { toast("没有信息修改"); return }
         NxDialogBuilder(this)
             .setTitle("还原照片信息？")
             .setMessage("移除此相册中的信息修改，重新显示源文件 EXIF。")
@@ -1037,7 +1040,7 @@ class ViewerActivity : AppCompatActivity() {
                     toast("相机连接已改变，请重新选择照片")
                     return@setPositiveButton
                 }
-                PhotoEdits.clear(this, item, camera.baseUrl)
+                PhotoEdits.clear(this, item, editScope())
                 detailJob?.cancel(); infoCache.remove(item.key); detailKey = null
                 if (current?.key == item.key) loadInfo()
             }.show()
@@ -1048,8 +1051,9 @@ class ViewerActivity : AppCompatActivity() {
         val item = current ?: return
         val jpeg = item.jpeg?.takeIf { it.ext in setOf("jpg", "jpeg") } ?: return
         val camera = requireBrowsingCamera() ?: return
-        val metadata = PhotoEdits.get(this, jpeg)
+        val metadata = PhotoEdits.get(this, jpeg, editScope())
         if (metadata == null) { toast("请先编辑镜头信息"); return }
+        val source = frozenSource()
         NxDialogBuilder(this)
             .setTitle("同步信息到相机？")
             .setMessage("将本地信息写入 ${jpeg.name} 的 JPEG，保留相机上的原始备份，可在此菜单还原。RAW 文件不会修改。")
@@ -1057,7 +1061,10 @@ class ViewerActivity : AppCompatActivity() {
             .setPositiveButton("同步") { _, _ ->
                 runCameraEdit("同步照片信息") { status ->
                     check(NxApp.camera === camera) { "相机连接已改变，请重新同步" }
-                    camera.requireGalleryWriteback()
+                    // After the confirm: re-verify connection identity and the
+                    // frozen card against a fresh probe before fetching anything.
+                    requireFreshViewerSource(camera, source)
+                    camera.requireGalleryWriteback(source?.cardIdentity)
                     status("正在下载相机 JPEG…")
                     val local = withContext(Dispatchers.IO) {
                         File.createTempFile("camera-edit-", ".jpg", cacheDir)
@@ -1069,20 +1076,30 @@ class ViewerActivity : AppCompatActivity() {
                                     if (total > 0) status("正在下载 JPEG：${read * 100 / total}%")
                                 }) { bytes, count -> stream.write(bytes, 0, count) }
                             }
+                        }
+                        // After the fetch: bytes fetched from another card under
+                        // the same name/size must never receive this edit.
+                        requireFreshViewerSource(camera, source)
+                        withContext(Dispatchers.IO) {
                             LensMetadata.write(androidx.exifinterface.media.ExifInterface(local), metadata)
                             LensMetadata.verify(androidx.exifinterface.media.ExifInterface(local), metadata)
                         }
+                        // Before the upload itself.
+                        requireFreshViewerSource(camera, source)
                         // An interrupted acknowledgement can still follow a committed camera write.
                         // Refresh the parent gallery and stop trusting its old byte count once sent.
                         markCameraFilesChanged()
-                        updatePhotoSize(item, jpeg, -1L, camera.baseUrl)
-                        when (val result = CameraSync.syncToCamera(jpeg, local, camera, status)) {
+                        val pending = updatePhotoSize(item, jpeg, -1L, editScope())
+                        when (val result = CameraSync.syncToCamera(pending.jpeg ?: jpeg, local, camera, source?.cardIdentity, status)) {
                             is CameraSync.SyncResult.Failed -> error(result.reason)
                             CameraSync.SyncResult.Success -> {
+                                // Before clearing the local edit on the strength
+                                // of the readback: the source must still hold.
+                                requireFreshViewerSource(camera, source, "相机连接或卡已改变，已保留本地修改，请重连后确认")
                                 check(NxApp.camera === camera) { "相机连接已改变，已保留本地修改，请重连后确认" }
                                 // Clear only the submitted version; edits entered elsewhere remain pending.
-                                val updated = updatePhotoSize(item, jpeg, local.length(), camera.baseUrl)
-                                updated.jpeg?.let { if (PhotoEdits.get(this, it, camera.baseUrl) == metadata) PhotoEdits.clear(this, it, camera.baseUrl) }
+                                val updated = updatePhotoSize(item, jpeg, local.length(), editScope())
+                                updated.jpeg?.let { if (PhotoEdits.get(this, it, editScope()) == metadata) PhotoEdits.clear(this, it, editScope()) }
                                 invalidatePhotoInfo(updated)
                                 toast("已同步并从相机完整读回，原始备份已保留")
                             }
@@ -1097,6 +1114,7 @@ class ViewerActivity : AppCompatActivity() {
         val item = current ?: return
         val jpeg = item.jpeg?.takeIf { it.ext in setOf("jpg", "jpeg") } ?: return
         val camera = requireBrowsingCamera() ?: return
+        val source = frozenSource()
         NxDialogBuilder(this)
             .setTitle("还原相机原始 JPEG？")
             .setMessage("用首次同步前保留的原始文件还原 ${jpeg.name}。JPEG 的本地修改也将清除，备份仍保留。" +
@@ -1105,19 +1123,26 @@ class ViewerActivity : AppCompatActivity() {
             .setPositiveButton("还原") { _, _ ->
                 runCameraEdit("还原相机原始 JPEG") { status ->
                     check(NxApp.camera === camera) { "相机连接已改变，请重新还原" }
-                    camera.requireGalleryWriteback()
+                    // After the confirm: the frozen card must still be the
+                    // camera's card before any restore is prepared.
+                    requireFreshViewerSource(camera, source)
+                    camera.requireGalleryWriteback(source?.cardIdentity)
                     check(camera.galleryEditStatus(jpeg).backupAvailable) { "这张照片尚无原始备份" }
+                    // Before the restore itself.
+                    requireFreshViewerSource(camera, source)
                     status("正在还原相机原始 JPEG…")
                     markCameraFilesChanged()
-                    updatePhotoSize(item, jpeg, -1L, camera.baseUrl)
-                    camera.restoreMedia(jpeg)
+                    updatePhotoSize(item, jpeg, -1L, editScope())
+                    camera.restoreMedia(jpeg, source?.cardIdentity)
                     status("正在读回还原后的照片信息…")
                     val sourceInfo = PhotoDetails.read(camera, item, cacheDir)
                     val restored = camera.galleryEditStatus(jpeg)
                     check(restored.backupAvailable) { "还原已请求，但无法确认保留的备份" }
+                    // After the readback, before clearing the local edit.
+                    requireFreshViewerSource(camera, source, "相机连接或卡已改变，已保留本地修改，请重连后确认")
                     check(NxApp.camera === camera) { "相机连接已改变，已保留本地修改，请重连后确认" }
-                    val updated = updatePhotoSize(item, jpeg, restored.size, camera.baseUrl)
-                    updated.jpeg?.let { PhotoEdits.clear(this, it, camera.baseUrl) }
+                    val updated = updatePhotoSize(item, jpeg, restored.size, editScope())
+                    updated.jpeg?.let { PhotoEdits.clear(this, it, editScope()) }
                     invalidatePhotoInfo(updated)
                     infoCache[item.key] = sourceInfo
                     if (current?.key == item.key) render(sourceInfo, updated)
@@ -1131,14 +1156,14 @@ class ViewerActivity : AppCompatActivity() {
         setResult(RESULT_OK)
     }
 
-    private fun updatePhotoSize(item: MediaGroup, entry: MediaEntry, size: Long, cameraUrl: String): MediaGroup {
+    private fun updatePhotoSize(item: MediaGroup, entry: MediaEntry, size: Long, scope: PhotoEdits.Scope?): MediaGroup {
         val index = images.indexOfFirst { it.key == item.key }
         val latest = images.getOrNull(index) ?: item
         val previous = latest.files.firstOrNull { it.relPath == entry.relPath } ?: entry
         val replacement = previous.copy(size = size)
         val updated = latest.copy(files = latest.files.map { if (it.relPath == entry.relPath) replacement else it })
         if (previous.size != size || size < 0) {
-            PhotoEdits.move(this, previous, replacement, uncertain = size < 0, cameraUrl = cameraUrl)
+            PhotoEdits.move(this, previous, replacement, uncertain = size < 0, scope = scope)
         }
         if (index >= 0) images[index] = updated
         intent.getStringExtra(EXTRA_SESSION)?.let { com.nxwa.nxconnect.data.ViewerSessions.update(it, images) }
@@ -1178,13 +1203,63 @@ class ViewerActivity : AppCompatActivity() {
         }
     }
 
+    /** Local-edit scope of the frozen listing this viewer session came from. */
+    private fun editScope(): PhotoEdits.Scope? {
+        val binding = intent.getStringExtra(EXTRA_SESSION)
+            ?.let { com.nxwa.nxconnect.data.ViewerSessions.binding(it) } ?: sessionBinding
+        return binding?.let { PhotoEdits.scope(it) }
+    }
+
+    /** Frozen displayed-list source of this viewer session, as built for downloads. */
+    private fun frozenSource(): MediaDownloads.DownloadSource? {
+        val binding = intent.getStringExtra(EXTRA_SESSION)
+            ?.let { com.nxwa.nxconnect.data.ViewerSessions.binding(it) } ?: sessionBinding
+        return binding?.let {
+            MediaDownloads.DownloadSource(it.camera, it.cameraIdentity, it.cardIdentity, it.cardOrigin, it.sourceValid)
+        }
+    }
+
+    /**
+     * Fresh card probe for share/sync/restore at the named checkpoints. Throws
+     * when the connection changed, the frozen source no longer matches the
+     * camera's current card, or the probe itself failed -- never continues.
+     * A stable tokenless source (legacy unsupported / supported-tokenless)
+     * passes only on its own connection while the probe stays tokenless; a
+     * token appearing later is a changed source, never adopted.
+     * [failureMessage] overrides the wording for post-write checkpoints where
+     * the local edit must be reported as retained.
+     */
+    private suspend fun requireFreshViewerSource(
+        camera: NxCamera,
+        source: MediaDownloads.DownloadSource?,
+        failureMessage: String? = null,
+    ) {
+        val failure = MediaDownloads.freshSourceFailure(camera, source)
+        if (NxApp.camera !== camera) {
+            throw IllegalStateException(failureMessage ?: "相机连接已改变，请重新选择照片")
+        }
+        if (failure != null) {
+            throw IllegalStateException(
+                failureMessage ?: if (failure == CardProbeDecision.MISMATCH) {
+                    "来源已改变，请重新选择照片"
+                } else {
+                    "无法核对当前卡，请稍后重试"
+                }
+            )
+        }
+    }
+
     private fun download() {
         val camera = requireBrowsingCamera() ?: return
         val image = current ?: return
-        MediaDownloads.choose(this, listOf(image)) { files, metadata ->
+        // Bind to the frozen listing the viewer session was created from; a
+        // session without that binding (legacy intent paths) cannot download.
+        val source = frozenSource()
+        MediaDownloads.choose(this, listOf(image), source) { files, metadata ->
             if (requireBrowsingCamera() !== camera) return@choose
-            MediaDownloads.startDownload(this, camera, files, metadata, listOf(image))
-            toast("已加入下载队列")
+            if (MediaDownloads.startDownload(this, camera, files, metadata, listOf(image), source)) {
+                toast("已加入下载队列")
+            }
         }
     }
 
@@ -1192,12 +1267,17 @@ class ViewerActivity : AppCompatActivity() {
         if (sharing) return
         val file = current?.primary ?: return
         val camera = requireBrowsingCamera() ?: return
-        val metadata = if (PhotoEdits.supports(file)) PhotoEdits.get(this, file) else null
+        val metadata = if (PhotoEdits.supports(file)) PhotoEdits.get(this, file, editScope()) else null
+        val source = frozenSource()
         sharing = true
         b.btnShare.isEnabled = false
         toast("正在准备原文件…")
         lifecycleScope.launch {
             try {
+                // Before the fetch: the frozen card must still be the current
+                // card, or a same-name file from another card would be shared
+                // under this photo's local edit.
+                requireFreshViewerSource(camera, source)
                 val target = withContext(Dispatchers.IO) {
                     val dir = File(cacheDir, "shared").apply { mkdirs() }
                     val expiredBefore = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
@@ -1211,24 +1291,35 @@ class ViewerActivity : AppCompatActivity() {
                         out.outputStream().use { stream ->
                             camera.downloadMedia(file, { _, _ -> }, onChunk = { bytes, n -> stream.write(bytes, 0, n) })
                         }
-                        if (metadata != null) {
-                            if (file.ext == "srw") {
-                                SrwMetadata.write(out, metadata)
-                                SrwMetadata.verify(out, metadata)
-                            } else {
-                                LensMetadata.write(androidx.exifinterface.media.ExifInterface(out), metadata)
-                                LensMetadata.verify(androidx.exifinterface.media.ExifInterface(out), metadata)
-                            }
-                        }
                         out
                     } catch (e: Exception) {
                         out.delete()
                         throw e
                     }
                 }
-                if (requireBrowsingCamera() !== camera) {
+                try {
+                    // After the fetch, before this photo's edit touches the bytes.
+                    requireFreshViewerSource(camera, source)
+                    if (metadata != null) {
+                        withContext(Dispatchers.IO) {
+                            if (file.ext == "srw") {
+                                SrwMetadata.write(target, metadata)
+                                SrwMetadata.verify(target, metadata)
+                            } else {
+                                LensMetadata.write(androidx.exifinterface.media.ExifInterface(target), metadata)
+                                LensMetadata.verify(androidx.exifinterface.media.ExifInterface(target), metadata)
+                            }
+                        }
+                    }
+                    if (requireBrowsingCamera() !== camera) {
+                        target.delete()
+                        return@launch
+                    }
+                    // Before the actual share.
+                    requireFreshViewerSource(camera, source)
+                } catch (e: Exception) {
                     target.delete()
-                    return@launch
+                    throw e
                 }
                 val uri = FileProvider.getUriForFile(this@ViewerActivity, "$packageName.fileprovider", target)
                 startActivity(

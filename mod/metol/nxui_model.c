@@ -3,24 +3,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The key is only an internal id and the argument handed to the engine script.
- * It is NOT a filename on the camera: /mnt/mmc/looks lives on exFAT, which is
- * case-insensitive, so "samsung_A00.bin" and "samsung_a00.bin" are the same
- * file and cannot be renamed apart with mv ("are the same file").
- *
- * The old rule (a-z 0-9 _ only) therefore made any uppercase, hyphen or CJK
- * look name poison the whole list: nx_load_recipes has all-or-nothing
- * semantics, so one rejected line collapsed all 25 entries to "配方表不可用".
- * Three files named samsung_A00/A01/A02 were enough to blank the LUT panel.
- *
- * Now only structurally impossible keys are refused: '|' is the field
- * separator, control characters break line parsing, and the length must fit. */
+/* One key grammar shared with the LUT engine, tune/texture stores and remote
+ * management: lowercase alnum, underscore or hyphen, 1..63 bytes, starting
+ * alnum. The key is also a path component under looks/ and .state/, so
+ * separators, spaces and uppercase aliases must not slip through here while
+ * the engine rejects them later. */
 int nx_key_valid(const char *s) {
     size_t n = 0;
     if (!s || !*s) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return 0;
     for (; *s; s++, n++) {
         unsigned char c = (unsigned char)*s;
-        if (c == '|' || c < 0x20 || c == 0x7f) return 0;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
     }
     return n < sizeof(((struct nx_recipe *)0)->key);
 }

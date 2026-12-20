@@ -21,6 +21,9 @@
 #include <signal.h>
 #include <time.h>
 #include "smartfilter_ram.h"
+#ifdef NX_SFR_SESSION
+#include "menu_live_frame_posix.h"
+#endif
 #include "smartfilter_stock.h"
 extern int __fxstat64(int,int,struct stat64 *);
 extern int __lxstat64(int,const char *,struct stat64 *);
@@ -32,10 +35,18 @@ extern int old_sscanf(const char *,const char *,...) __asm__("sscanf");
 #define strtoul old_strtoul
 #define strtol old_strtol
 #define sscanf old_sscanf
+#include "nx_texture_store.h"
 static int admission_file_hash_path(int,unsigned,const char *,const char *);
 #define NX_LOADER_FILE_HASH_PATH admission_file_hash_path
 #include "live_loader_core.h"
 #include "smartfilter_admission_cache.h"
+#ifndef NX_SFR_WORK_ALLOC_BYTES
+#define NX_SFR_WORK_ALLOC_BYTES NX_SFR_WORK_BYTES
+#endif
+#ifdef NX_SFR_SESSION
+typedef char nx_sfr_still_stride_check[(
+    NX_SFR_STILL_WORK_STRIDE>=sizeof(struct nx_tex_work))?1:-1];
+#endif
 
 /* Fault injection is admitted only for the named isolated fixture process. */
 static int fixture_fail_slot=-1;
@@ -43,6 +54,22 @@ static int timing_requested=-1;
 static int fps_limit_requested=-1;
 #ifdef NX_SFR_SESSION
 static int session_requested=-1,calltrace_requested=-1;
+static unsigned still_neon_available(void) {
+    /* Old camera libc has no getauxval. Never probe with an instruction
+     * in the camera process. An unreadable vector keeps the scalar path. */
+    int fd=open("/proc/self/auxv",O_RDONLY|O_CLOEXEC);
+    if(fd<0)return 0;
+    Elf32_auxv_t entry;
+    unsigned neon=0;
+    while(read(fd,&entry,sizeof entry)==sizeof entry && entry.a_type!=AT_NULL) {
+        if(entry.a_type==AT_HWCAP) {
+            neon=!!(entry.a_un.a_val & (1u<<12)); /* ARM HWCAP_NEON */
+            break;
+        }
+    }
+    close(fd);
+    return neon;
+}
 #endif
 static int keep_timing,fixture_keep_failure;
 struct kept_timing {
@@ -316,9 +343,9 @@ static int slots_match(const struct target *t,const struct ram_state *s,const st
 static int work_mapping(const struct ram_state *s) {
     if(s->profile==NX_SFR_S1) return !s->work_base&&!s->work_size;
     if(s->profile!=NX_SFR_S2||!s->work_base||s->work_base%4096||s->work_size!=NX_SFR_WORK_BYTES||
-       s->work_base>UINT32_MAX-s->work_size||
-       !(s->work_base+s->work_size<=s->region||s->region+s->length<=s->work_base)) return 0;
-    struct mapping *m=cover(s->work_base,s->work_size,1,0);
+       s->work_base>UINT32_MAX-NX_SFR_WORK_ALLOC_BYTES||
+       !(s->work_base+NX_SFR_WORK_ALLOC_BYTES<=s->region||s->region+s->length<=s->work_base)) return 0;
+    struct mapping *m=cover(s->work_base,NX_SFR_WORK_ALLOC_BYTES,1,0);
     return m&&!m->inode&&!strcmp(m->perm,"rw-p");
 }
 static int resident(struct target *t,const struct ram_state *s,const struct nx_sfr_header *h,
@@ -363,7 +390,8 @@ static int resident(struct target *t,const struct ram_state *s,const struct nx_s
     memcpy(t->original,cfg->original,sizeof t->original);
     struct nx_sfr_config expected; bind_config(t,&expected);
 #ifdef NX_SFR_SESSION
-    if(cfg->session_mode>1||cfg->calltrace_enabled>1||
+    if((cfg->capture_legacy&~(NX_SFR_LEGACY_REBUILD|NX_IPS_LEGACY_LOCK|NX_IPS_LEGACY_WAKE|NX_SFR_CAPTURE_DEFAULT))||
+       cfg->session_mode>1||cfg->calltrace_enabled>1||!nx_tex_valid(cfg->fx)||
        cfg->get_lifecycle!=expected.get_lifecycle||cfg->thread_create!=expected.thread_create||
        cfg->attr_init!=expected.attr_init||cfg->attr_stack!=expected.attr_stack||
        cfg->attr_destroy!=expected.attr_destroy||cfg->wait_syscall!=expected.wait_syscall||cfg->udd_count!=expected.udd_count||
@@ -384,10 +412,29 @@ static int resident(struct target *t,const struct ram_state *s,const struct nx_s
        memcmp(cfg->mode_lr,expected.mode_lr,sizeof cfg->mode_lr)) return 0;
     return slots_match(t,s,h,0)||slots_match(t,s,h,1);
 }
+#ifdef NX_SFR_SESSION
+/* Seven uint32 values, brackets and separator per dispatch. */
+#define STILL_ROWS_SIZE (1+NX_SFR_STILL_RECENT*80)
+static void still_rows(char *rows,const struct nx_sfr_runtime *s) {
+    unsigned used=0;
+    rows[0]=0;
+    for(unsigned i=0;i<NX_SFR_STILL_RECENT;++i) {
+        const struct nx_sfr_still_sample *r=&s->still_recent[(s->still_dispatch_seq-i)%NX_SFR_STILL_RECENT];
+        if(!r->seq||r->committed!=r->seq)continue;
+        used+=snprintf(rows+used,STILL_ROWS_SIZE-used,"%s[%u,%u,%u,%u,%u,%u,%u]",
+                       used?",":"",r->seq,r->fx,r->begin_ms,r->input_ms,r->uv_ms,r->render_ms,r->output_ms);
+    }
+}
+#define STILL_ROWS_JSON "\"still_recent_ms\":{\"columns\":[\"dispatch\",\"fx\",\"begin\",\"input_cache\",\"uv_copy\",\"render\",\"output_cache\"],\"rows\":[%s]},"
+#endif
 static void status(unsigned pid,const char *command,int installed,const struct nx_sfr_config *c,const struct nx_sfr_runtime *s,unsigned long long start) {
     char token[128]; probe_token(token,pid,start,NX_SFR_BUILD,s->timing.window,c->generation);
     unsigned refresh_requests=0,refresh_dispatches=0,refresh_pending=0,refresh_resumes=0,refresh_state=0,refresh_wakeups=0; int refresh_error=0;
 #ifdef NX_SFR_SESSION
+    char rows[STILL_ROWS_SIZE]; still_rows(rows,s);
+    char boot[40]={0};
+    if(!strcmp(command,"status") && !admission_read_boot_id(boot))boot[0]=0;
+    boot[36]=0;
     refresh_requests=s->refresh_requests; refresh_dispatches=s->refresh_dispatches; refresh_error=s->refresh_error;
     refresh_pending=s->refresh_pending; refresh_resumes=s->refresh_resumes; refresh_state=s->refresh_state;
     refresh_wakeups=s->refresh_wakeups;
@@ -408,13 +455,21 @@ static void status(unsigned pid,const char *command,int installed,const struct n
         "\"mapping_retained\":%s,\"diag_window\":%u,\"diag_frames\":%u,\"diag_frozen\":%u,\"diag_dropped\":%u,\"diag_clock_errors\":%u,"
         "\"start\":%llu,\"build\":%u,\"token\":\"%s\",\"probe_once\":%u,\"probe_state\":%u,\"probe_outcome\":%u,"
 #ifdef NX_SFR_SESSION
-        "\"fps_limit\":%u,\"mail_seq\":%u,\"mail_consumed\":%u,\"mail_rejected\":%u,"
+        "\"fps_limit\":%u,\"mail_seq\":%u,\"mail_consumed\":%u,\"mail_rejected\":%u,\"texture_fx\":%u,\"tex_frames\":%u,\"tex_failures\":%u,"
+        "\"still_inserted\":%u,\"still_textured\":%u,\"still_skipped\":%u,\"still_errors\":%u,"
+        "\"tex_geometry\":[%u,%u,%u],\"tex_compute_us\":[%u,%u],\"tex_publish_us\":[%u,%u,%u],"
+        "\"still_neon\":%u,\"still_plane_ms\":[%u,%u,%u],\"still_cache_ms\":[%u,%u],"
+        STILL_ROWS_JSON "\"boot_id\":\"%s\","
+        "\"capture_rebuild\":%u,\"capture_lock\":%u,\"capture_wake\":%u,\"session_mode\":%u,"
+        "\"capture_clock\":%u,\"capture_backend\":%u,\"capture_handoff\":%u,\"capture_handoffs\":%u,"
 #endif
         "\"refresh_requests\":%u,\"refresh_dispatches\":%u,\"refresh_error\":%d,"
         "\"refresh_pending\":%u,\"refresh_resumes\":%u,\"refresh_state\":%u,\"refresh_wakeups\":%u,"
 #ifdef NX_SFR_SESSION
         "\"session\":{\"opens\":%u,\"closes\":%u,\"frames\":%u,\"busy\":%u,\"lock_busy\":%u,"
         "\"idle_releases\":%u,\"drain_timeouts\":%u,"
+        "\"frame_intervals\":%u,\"interval_total_ms\":%u,\"interval_max_ms\":%u,"
+        "\"interval_ge100\":%u,\"interval_ge350\":%u,"
         "\"stop_drain\":[%u,%u,%u,%u],\"stop_native\":[%u,%u,%u],"
         "\"b2y_drain\":[%u,%u,%u,%u],\"b2y_open\":[%u,%u,%u],\"b2y_lease\":[%u,%u,%u],"
         "\"start\":[%u,%u,%u],\"refresh_ms\":[%u,%u],\"sensor_fps\":[%u,%u],\"refresh_deferred\":%u},"
@@ -436,13 +491,25 @@ static void status(unsigned pid,const char *command,int installed,const struct n
         s->timing.frozen,s->timing.dropped,s->timing.clock_errors,
         start,NX_SFR_BUILD,token,c->probe_once,s->probe.state,s->probe.outcome,
 #ifdef NX_SFR_SESSION
-        c->fps_limit,s->mail.seq,s->mail_consumed,s->mail_rejected,
+        c->fps_limit,s->mail.seq,s->mail_consumed,s->mail_rejected,c->fx,s->ipcs.tex_frames,s->ipcs.tex_failures,
+        s->still_inserted,s->still_textured,s->still_skipped,s->still_errors,
+        s->ipcs.tex_width,s->ipcs.tex_height,s->ipcs.tex_stride,
+        s->ipcs.tex_compute_us,s->ipcs.tex_compute_max_us,
+        s->ipcs.tex_publishes,s->ipcs.tex_publish_us,s->ipcs.tex_publish_max_us,
+        c->still_neon,s->still_plane_calls,s->still_plane_total_ms,s->still_plane_max_ms,
+        s->still_cache_total_ms,s->still_cache_max_ms,rows,boot,
+        !(c->capture_legacy&NX_SFR_LEGACY_REBUILD),!(c->capture_legacy&NX_IPS_LEGACY_LOCK),
+        !(c->capture_legacy&NX_IPS_LEGACY_WAKE),c->session_mode,
+        !(c->capture_legacy&NX_IPS_LEGACY_CLOCK),!(c->capture_legacy&NX_SFR_LEGACY_BACKEND),
+        !(c->capture_legacy&NX_SFR_LEGACY_HANDOFF),s->session.capture_handoffs,
 #endif
         refresh_requests,refresh_dispatches,refresh_error,
         refresh_pending,refresh_resumes,refresh_state,refresh_wakeups
 #ifdef NX_SFR_SESSION
         ,s->session.opens,s->session.closes,s->session.frames,s->session.busy,s->session.lock_busy,
         s->session.idle_releases,s->session.drain_timeouts,
+        s->session.intervals,s->session.interval_ms,s->session.max_interval_ms,
+        s->session.over100,s->session.over350,
         s->stop_drain_calls,s->stop_drain_waits,s->stop_drain_total_ms,s->stop_drain_max_ms,
         s->stop_native_calls,s->stop_native_total_ms,s->stop_native_max_ms,
         s->b2y_drain_calls,s->b2y_drain_waits,s->b2y_drain_total_ms,s->b2y_drain_max_ms,
@@ -458,6 +525,7 @@ static void status(unsigned pid,const char *command,int installed,const struct n
 static void session_export_to(FILE *out,const struct nx_sfr_config *c,const struct nx_sfr_runtime *s,unsigned pid,
                               const struct nx_sft_ledger *ledger,int fixture) {
     const struct nx_ips *p=&s->session;
+    char rows[STILL_ROWS_SIZE]; still_rows(rows,s);
     fprintf(out,"{\"type\":\"ipcs_open_window\",\"measurement_source\":\"%s\",\"control_intervals_complete\":%s,\"controls\":[]}\n",
            fixture?"arm_fixture":"physical_camera",ledger->complete?"true":"false");
     for(unsigned i=0;i<ledger->count;++i) {
@@ -469,6 +537,8 @@ static void session_export_to(FILE *out,const struct nx_sfr_config *c,const stru
            "\"external_stop\":%u,\"drain_timeouts\":%u,\"open_errors\":%u,\"close_errors\":%u,"
            "\"unlock_errors\":%u,\"recoveries\":%u,\"recovery_closes\":%u,"
            "\"b2y_leases\":%u,\"stream_stopped\":%u,"
+           "\"capture_rebuild\":%u,\"capture_lock\":%u,\"capture_wake\":%u,"
+           "\"capture_clock\":%u,\"capture_backend\":%u,\"capture_handoff\":%u,\"capture_handoffs\":%u,"
            "\"stop_drain_calls\":%u,\"stop_drain_waits\":%u,\"stop_drain_total_ms\":%u,\"stop_drain_max_ms\":%u,"
            "\"stop_native_calls\":%u,\"stop_native_total_ms\":%u,\"stop_native_max_ms\":%u,"
            "\"b2y_drain_calls\":%u,\"b2y_drain_waits\":%u,\"b2y_drain_total_ms\":%u,\"b2y_drain_max_ms\":%u,"
@@ -477,12 +547,17 @@ static void session_export_to(FILE *out,const struct nx_sfr_config *c,const stru
            "\"start_calls\":%u,\"start_total_ms\":%u,\"start_max_ms\":%u,"
            "\"refresh_total_ms\":%u,\"refresh_max_ms\":%u,"
            "\"sensor_fps\":%u,\"saved_sensor_fps\":%u,\"refresh_deferred\":%u,"
+           STILL_ROWS_JSON
            "\"trace_next\":%u,\"trace_dropped\":%u}\n",
            pid,NX_SFR_BUILD,c->session_mode,p->state,p->held,p->owner_tid,p->active,p->opens,p->closes,
            p->frames,p->busy,p->lock_busy,p->idle_releases,p->error,
            p->external_stop,p->drain_timeouts,p->open_errors,p->close_errors,p->unlock_errors,
            p->recoveries,p->recovery_closes,
            s->b2y_leases,s->stream_stopped,
+           !(c->capture_legacy&NX_SFR_LEGACY_REBUILD),!(c->capture_legacy&NX_IPS_LEGACY_LOCK),
+           !(c->capture_legacy&NX_IPS_LEGACY_WAKE),!(c->capture_legacy&NX_IPS_LEGACY_CLOCK),
+           !(c->capture_legacy&NX_SFR_LEGACY_BACKEND),!(c->capture_legacy&NX_SFR_LEGACY_HANDOFF),
+           p->capture_handoffs,
            s->stop_drain_calls,s->stop_drain_waits,s->stop_drain_total_ms,s->stop_drain_max_ms,
            s->stop_native_calls,s->stop_native_total_ms,s->stop_native_max_ms,
            s->b2y_drain_calls,s->b2y_drain_waits,s->b2y_drain_total_ms,s->b2y_drain_max_ms,
@@ -491,7 +566,7 @@ static void session_export_to(FILE *out,const struct nx_sfr_config *c,const stru
            s->start_calls,s->start_total_ms,s->start_max_ms,
            s->refresh_total_ms,s->refresh_max_ms,
            s->active_sensor_fps,s->saved_sensor_fps,s->refresh_deferred,
-           s->open_trace.next,s->open_trace.dropped);
+           rows,s->open_trace.next,s->open_trace.dropped);
     for(unsigned i=0;i<NX_IPCT_RECORDS&&i<s->open_trace.next;++i) {
         const struct nx_ipct_record *r=&s->open_trace.records[i];
         fprintf(out,"{\"type\":\"ipcs_open_call\",\"pid\":%u,\"build\":%u,\"committed\":%u,\"seq\":%u,"
@@ -555,7 +630,7 @@ static int table_is_identity(const unsigned short *t) {
 }
 static int hot_transaction(unsigned pid,struct target *t,const char *path,
                            const struct nx_sfr_header *h,const unsigned char *blob,
-                           const char *look,unsigned strength,const unsigned short *table_words,
+                           const char *look,unsigned strength,unsigned fx,const unsigned short *table_words,
                            struct ram_state *s,struct nx_sfr_config *cfg,
                            struct nx_sfr_runtime *runtime) {
     unsigned long long started=now_ms();
@@ -570,25 +645,34 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
      * disable (顶部预览关 / pause / stop) and must keep the full guarded
      * transaction, so the strength checks below stay strict for it. */
     int passthrough=strength==100&&table_is_identity(table_words);
+    /* Strength 0 keeps a live topology only while a texture is active, on
+     * both the resident and the requested side; a plain disable (neither
+     * side has a goal) stays on the full guarded transaction. */
+    int resident_goal=cfg->strength||nx_tex_active(cfg->fx);
+    int request_goal=strength||nx_tex_active(fx);
     if(cfg->profile!=NX_SFR_S2||!cfg->enabled||
-       ((!cfg->strength||!strength)&&!passthrough)||cfg->probe_once||!id_valid(look)) {
+       ((!resident_goal||!request_goal)&&!passthrough)||cfg->probe_once||!id_valid(look)) {
         fprintf(stderr,"Hot transaction: resident state not hot-eligible (profile/enabled/strength); full transaction follows.\n");
         return -1;
     }
     unsigned fps=fps_limit_requested>=0?(unsigned)fps_limit_requested:cfg->fps_limit;
-    if(cfg->generation==UINT32_MAX) return -1;
-    /* Steady predicates must hold outright; transient session churn (a frame
-     * entering/leaving, the internal spin lock, a first-frame OPENING) only
-     * delays the read a bounded few frames before the full stop-based
-     * transaction takes over. captures>0 is deliberately not a blocker: the
-     * mailbox keeps exactly the latest request until the boundary frees. */
+    unsigned resident_fps=cfg->fps_limit?cfg->fps_limit:30U;
+    /* A live, same-rate Session switch only publishes to the mailbox. The
+     * frame callback consumes it at a safe boundary and the bridge serializes
+     * profile selection with rendering. Sampling active/mutex here can miss
+     * every gap between frames and unnecessarily stop the entire camera. */
+    int same_stream=cfg->session_mode&&cfg->insert_enabled&&resident_goal&&request_goal&&
+                    resident_fps==(fps?fps:30U);
     struct nx_sfr_runtime live;
     unsigned try=0;
     for(;;) {
         if(!read_exact(t->mem,&live,sizeof live,s->runtime)) return -1;
         unsigned session_state=live.session.state;
+        /* A same-rate table can wait in the mailbox for a native restart.
+         * Stopping the controller here would delay its own completion. */
+        int mailbox_only=same_stream&&live.s2_path&&!live.s2_fault&&live.initialized==2;
         if(live.bridge.fault||live.control_pause||live.stream_stopped||
-           live.refresh_pending||live.refresh_queued||live.session.held>=2||
+           ((live.refresh_pending||live.refresh_queued)&&!mailbox_only)||live.session.held>=2||
            (session_state!=NX_IPS_IDLE&&session_state!=NX_IPS_READY)) {
             fprintf(stderr,"Hot transaction: not hot-eligible (fault=%u pause=%u stream_stopped=%u "
                     "refresh=%u/%u held=%u session_state=%u).\n",
@@ -596,7 +680,7 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
                     live.refresh_pending,live.refresh_queued,live.session.held,session_state);
             return -1;
         }
-        if(!live.session.active&&!live.session.mutex) break;
+        if(mailbox_only||(!live.session.active&&!live.session.mutex)) break;
         if(++try>6) {
             fprintf(stderr,"Hot transaction: session churn persisted; full transaction follows.\n");
             return -1;
@@ -605,18 +689,25 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
     }
     /* The resident 0 fps_limit and an explicit 30 mean the same effective cap;
      * compare effective values so a first sync after install is still a skip. */
-    unsigned resident_fps=cfg->fps_limit?cfg->fps_limit:30U;
-    if(cfg->generation==live.synced_generation&&cfg->generation==live.bridge.stats.applied_generation&&
-       !live.mail.seq&&!strcmp(cfg->look_id,look)&&cfg->strength==strength&&resident_fps==(fps?fps:30U)&&
+    if(!live.refresh_pending&&!live.refresh_queued&&
+       cfg->generation==live.synced_generation&&cfg->generation==live.bridge.stats.applied_generation&&
+       !live.mail.seq&&!strcmp(cfg->look_id,look)&&cfg->strength==strength&&cfg->fx==fx&&resident_fps==(fps?fps:30U)&&
        !memcmp(cfg->table,table_words,sizeof cfg->table)) {
         fprintf(stderr,"Hot transaction: skipped elapsed_ms=%llu generation=%u stop_windows=0 "
                 "reason=latest-request-already-applied.\n",now_ms()-started,cfg->generation);
         return 0;
     }
-    unsigned generation=cfg->generation+1;
+    unsigned seen=cfg->generation;
+    if(live.synced_generation>seen) seen=live.synced_generation;
+    if(live.bridge.stats.selected_generation>seen) seen=live.bridge.stats.selected_generation;
+    if(live.bridge.stats.applied_generation>seen) seen=live.bridge.stats.applied_generation;
+    if(live.mail.seq>seen) seen=live.mail.seq;
+    if(live.mail.generation>seen) seen=live.mail.generation;
+    if(seen==UINT32_MAX) return -1;
+    unsigned generation=seen+1;
     struct nx_sfr_mailbox mail; memset(&mail,0,sizeof mail);
     /* seq carries the target generation: the single word published last. */
-    mail.seq=generation; mail.generation=generation; mail.strength=strength; mail.fps_limit=fps;
+    mail.seq=generation; mail.generation=generation; mail.strength=strength; mail.fps_limit=fps; mail.fx=fx;
     snprintf(mail.look_id,sizeof mail.look_id,"%s",look);
     memcpy(mail.table,table_words,sizeof mail.table);
     const unsigned char *hashed=(const unsigned char *)&mail.generation;
@@ -659,10 +750,12 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
             fprintf(stderr,"Hot transaction: the resident rejected the published request; no target change.\n");
             return 3;
         }
-        int generation_ready=live.synced_generation==generation&&live.bridge.stats.applied_generation==generation;
+        int generation_ready=live.synced_generation==generation&&
+            live.bridge.profile.generation==generation&&live.bridge.profile.fx==fx&&
+            live.bridge.stats.applied_generation==generation;
         int fps_ready=!want_fps||(!live.refresh_queued&&!live.refresh_pending&&live.active_sensor_fps==want_fps);
         if(generation_ready&&fps_ready) {
-            cfg->generation=generation; cfg->strength=strength; cfg->fps_limit=fps;
+            cfg->generation=generation; cfg->strength=strength; cfg->fps_limit=fps; cfg->fx=fx;
             cfg->enabled=1; cfg->insert_enabled=1;
             strcpy(cfg->look_id,look); memcpy(cfg->table,table_words,sizeof cfg->table);
             *runtime=live;
@@ -690,6 +783,53 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
         nanosleep(&pause,NULL);
     }
 }
+/* Texture-only hot sync: keep the resident table/strength/look and only
+ * publish the new fx/generation. Disabled/preview-stopped residents return
+ * -1 so the caller runs the guarded stop-type full transaction. */
+static int texture_hot_transaction(unsigned pid,struct target *t,const char *path,
+                                   const struct nx_sfr_header *h,const unsigned char *blob,
+                                   unsigned fx,struct ram_state *s,
+                                   struct nx_sfr_config *cfg,struct nx_sfr_runtime *runtime) {
+    if(access(path,F_OK)!=0||!state_read(path,pid,s)||!resident(t,s,h,blob,cfg,runtime))
+        return -1;
+    if(!cfg->enabled||cfg->profile!=NX_SFR_S2||cfg->probe_once||!cfg->insert_enabled||
+       !id_valid(cfg->look_id))
+        return -1;
+    /* hot_transaction() re-reads resident state into cfg and commits through
+     * cfg at the end. Snapshot the resident look/table outside that struct so
+     * the request cannot alias or observe partially overwritten fields. */
+    char look[NX_SF_LOOK_ID_SIZE];
+    unsigned short table[NX_SF_TABLE_WORDS];
+    memcpy(look,cfg->look_id,sizeof look);
+    look[sizeof look-1]=0;
+    memcpy(table,cfg->table,sizeof table);
+    return hot_transaction(pid,t,path,h,blob,look,cfg->strength,fx,table,
+                           s,cfg,runtime);
+}
+static unsigned capture_preferences(int fixture) {
+    static const struct { const char *name; unsigned bit; } prefs[]={
+        {"capture-rebuild",NX_SFR_LEGACY_REBUILD},
+        {"capture-lock",NX_IPS_LEGACY_LOCK},
+        {"capture-wake",NX_IPS_LEGACY_WAKE},
+        {"capture-clock",NX_IPS_LEGACY_CLOCK},
+        {"capture-backend",NX_SFR_LEGACY_BACKEND},
+        {"capture-handoff",NX_SFR_LEGACY_HANDOFF}
+    };
+    unsigned legacy=NX_SFR_CAPTURE_DEFAULT;
+    for(unsigned i=0;i<sizeof prefs/sizeof prefs[0];++i) {
+        char path[96],value[3];
+        snprintf(path,sizeof path,"%s/.state/%s",fixture?"/perf":"/mnt/mmc/nx300m-mod",prefs[i].name);
+        int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        if(fd<0) continue;
+        struct stat64 st;
+        if(!__fxstat64(3,fd,&st)&&S_ISREG(st.st_mode)&&read(fd,value,sizeof value)==2&&value[1]=='\n') {
+            if(value[0]=='0') legacy|=prefs[i].bit;
+            if(value[0]=='1') legacy&=~prefs[i].bit;
+        }
+        close(fd);
+    }
+    return legacy;
+}
 #endif
 static int execute(unsigned pid,const char *command,const char *blob_path,const char *table,const char *look,unsigned strength,int fixture,int s2,struct target *t) {
 #ifdef NX_SFR_SESSION
@@ -711,11 +851,55 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     struct kept_timing *kept=NULL;
     const char *keep_status="no_data";
     int keep_pending=0;
+    int texture_cmd=!strcmp(command,"texture");
     if(probe_once_requested) { probe_identity(requested); look="identity"; strength=100; s2=1; }
     if(!state_path(pid,path,sizeof path)||!blob_read(blob_path,&blob,&h)||
        ((!strcmp(command,"apply")||!strcmp(command,"hot-apply"))&&
-        (!id_valid(look)||(!probe_once_requested&&!table_read(table,requested))))) {
+        (!id_valid(look)||(!probe_once_requested&&!table_read(table,requested))))||
+       (texture_cmd&&!id_valid(look))) {
         fprintf(stderr,"Invalid native module/table or non-RAM state directory; no target changed.\n"); free(blob); return 3;
+    }
+    /* Texture settings are control-stage input snapshotted per look, like
+     * strength: the preview script exports NX300M_MOD_SOURCE_ROOT (the menu
+     * and engine callers set it too), with the same fixture/production
+     * fallback capture_preferences uses. A missing file is fx=0, the
+     * bit-exact bypass (the no-selection identity look reads
+     * texture-identity the same way); a bad file rejects the transaction
+     * before any target change. NX300M_TEXTURE_PREVIEW, when present in the
+     * environment (the HUD tuner sets it in the engine process; every stage
+     * of the sync chain -- engine exec, launcher sync/run exec, this loader
+     * -- inherits environ and strips only loader-injection keys), overrides
+     * the file for RAM-only hot tuning: a strict decimal, 0 included, that
+     * must satisfy nx_tex_valid. An invalid value rejects the transaction
+     * the same way -- it never falls back to the file silently. The block
+     * is skipped entirely for probe-once (byte-exact identity), and
+     * stock/restore never carry a texture. */
+    unsigned fx=0;
+    if((!strcmp(command,"apply")||!strcmp(command,"hot-apply")||texture_cmd)&&!probe_once_requested) {
+#ifdef NX_SFR_SESSION
+        const char *tex_env=getenv("NX300M_TEXTURE_PREVIEW");
+        if(tex_env) {
+            unsigned v=0;
+            /* decimal() reports 0 as failure (its PID idiom), so the exact
+             * string "0" is the one explicit-zero override. */
+            if((strcmp(tex_env,"0")&&!decimal(tex_env,&v))||!nx_tex_valid(v)) {
+                fprintf(stderr,"Texture preview environment NX300M_TEXTURE_PREVIEW is invalid; no target changed.\n");
+                free(blob); return 3;
+            }
+            fx=v;
+        } else {
+            const char *tex_root=getenv("NX300M_MOD_SOURCE_ROOT");
+            if(!tex_root||!*tex_root) tex_root=fixture?"/perf":"/mnt/mmc/nx300m-mod";
+            char key[64];
+            int texrc=nx_tex_look(tex_root,look,key)?nx_tex_read(tex_root,key,&fx):-1;
+            if(texrc<0||!nx_tex_valid(fx)) {
+                fprintf(stderr,"Texture settings file .state/texture-%s is invalid; no target changed.\n",look);
+                free(blob); return 3;
+            }
+        }
+#else
+        (void)fx;
+#endif
     }
     if((!strcmp(command,"apply")||!strcmp(command,"stock")||!strcmp(command,"hot-apply"))&&
        !wait_for_liveview("SmartFilter",pid,12000,fixture)) {
@@ -733,7 +917,7 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     unsigned long long t_attach=0,t_checks=0,t_commit=0,t_detach=0;
 #ifdef NX_SFR_SESSION
     if(!strcmp(command,"hot-apply")) {
-        int hot=hot_transaction(pid,t,path,&h,blob,look,strength,requested,&s,&cfg,&runtime);
+        int hot=hot_transaction(pid,t,path,&h,blob,look,strength,fx,requested,&s,&cfg,&runtime);
         if(hot>=0) {
             rc=hot; hot_done=1;
             if(!rc) { installed=1; status_pending=1; }
@@ -742,6 +926,27 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
         /* Not eligible: the full stop-based transaction below keeps first
          * install, recovery and topology changes on the guarded path. */
     }
+    if(texture_cmd) {
+        int hot=texture_hot_transaction(pid,t,path,&h,blob,fx,&s,&cfg,&runtime);
+        if(hot>=0) {
+            rc=hot; hot_done=1;
+            if(!rc) { installed=1; status_pending=1; }
+            goto done;
+        }
+    }
+    /* Create the empty RAM mailbox before installing S2. Otherwise a HUD
+     * with no thumbnail reader retries open() from the camera every 16 frames.
+     * A missing mailbox never blocks LUT use. */
+    if(s2&&!fixture&&!probe_once_requested&&
+       (!strcmp(command,"apply")||!strcmp(command,"hot-apply"))) {
+        struct nx_menu_frame *mailbox=nx_menu_frame_map();
+        if(mailbox)munmap(mailbox,sizeof *mailbox);
+    }
+    /* Snapshot once, before stopping camera threads. Hot updates keep it. */
+    unsigned capture_legacy=NX_SFR_CAPTURE_DEFAULT;
+    if(access(path,F_OK)&&(!strcmp(command,"apply")||!strcmp(command,"hot-apply")||
+       !strcmp(command,"stock")||texture_cmd))
+        capture_legacy=capture_preferences(fixture);
 #endif
     diag_ledger_load(&ledger,pid,t->start,h.build);
     /* Optional diagnostics must not make restore depend on allocation. Allocate
@@ -811,7 +1016,7 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
             if(runtime.session.state==NX_IPS_FAILED||runtime.session.held==2) {
                 fprintf(stderr,"Uncertain session retained with admission stopped.\n"); rc=3; goto done;
             }
-            unsigned session_stop=cfg.session_mode&&cfg.enabled&&cfg.strength?0:1;
+            unsigned session_stop=cfg.session_mode&&cfg.enabled&&(cfg.strength||nx_tex_active(cfg.fx))?0:1;
             if(!poke(pid,s.runtime+offsetof(struct nx_sfr_runtime,session.external_stop),&session_stop,4)) goto done;
 #endif
             unsigned paused=0;
@@ -823,7 +1028,8 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     int session_busy=0;
 #ifdef NX_SFR_SESSION
     session_busy=runtime.session.held||runtime.session.active||runtime.session.state==NX_IPS_OPENING||
-                 runtime.session.state==NX_IPS_DRAINING||runtime.session.mutex;
+                 runtime.session.state==NX_IPS_DRAINING||runtime.session.mutex||
+                 nx_sfr_still_blocks(&runtime,(unsigned)now_ms(),NX_SFR_STILL_TIMEOUT_MS);
 #endif
     /* Attribute every pause to its concrete owner so the card log can tell a
      * still capture from a preview frame, an unreleased session reference and
@@ -880,14 +1086,25 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
         fprintf(stderr,"Syscall thread selected: pid=%u tid=%u threads=%u\n",pid,leader->tid,nstops);
         allocation_leader=leader;
         bind_config(t,&cfg); cfg.generation=1; strcpy(cfg.look_id,"stock");
+#ifdef NX_SFR_SESSION
+        cfg.capture_legacy=capture_legacy;
+        cfg.still_neon=s2&&still_neon_available();
+#endif
         cfg.timing_enabled=timing_requested<0?1U:(unsigned)timing_requested;
         cfg.profile=s2?NX_SFR_S2:NX_SFR_S1;
         unsigned args[6]={0,h.blob_size,3,0x22,~0U,0},region=0,result;
         if(s2) {
-            unsigned work_args[6]={0,NX_SFR_WORK_BYTES,3,0x22,~0U,0};
-            if(!remote_syscall(leader,t->images[4].bias+STOCK_SVC,192,work_args,&cfg.work_base)||
-               kernel_error(cfg.work_base)||cfg.work_base%4096) goto done;
-            cfg.work_size=NX_SFR_WORK_BYTES; allocated_work=cfg.work_base;
+            /* Map stock work plus the private still and live scratch
+             * areas; cfg/state keep reporting NX_SFR_WORK_BYTES, so
+             * the stock getWorkAddress contract is unchanged. Record the
+             * allocation before the boundary checks so the cleanup below
+             * unmaps the whole mapping on any failure after mmap. */
+            unsigned work_args[6]={0,NX_SFR_WORK_ALLOC_BYTES,3,0x22,~0U,0};
+            if(!remote_syscall(leader,t->images[4].bias+STOCK_SVC,192,work_args,&cfg.work_base)) goto done;
+            if(!kernel_error(cfg.work_base)) allocated_work=cfg.work_base;
+            if(kernel_error(cfg.work_base)||cfg.work_base%4096||
+               cfg.work_base>UINT32_MAX-NX_SFR_WORK_ALLOC_BYTES) goto done;
+            cfg.work_size=NX_SFR_WORK_BYTES;
         }
         memcpy(blob+h.config_offset,&cfg,sizeof cfg);
         if(!remote_syscall(leader,t->images[4].bias+STOCK_SVC,192,args,&region)||kernel_error(region)||region%4096) goto done;
@@ -916,8 +1133,22 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
         } else keep_status="snapshot_unavailable";
     }
     prior_cfg=cfg;
-    if(cfg.generation==UINT32_MAX) goto done;
-    ++cfg.generation; cfg.enabled=strcmp(command,"restore")!=0;
+    {
+        unsigned seen=cfg.generation;
+        if(has_state) {
+            if(runtime.synced_generation>seen) seen=runtime.synced_generation;
+            if(runtime.bridge.stats.selected_generation>seen) seen=runtime.bridge.stats.selected_generation;
+            if(runtime.bridge.stats.applied_generation>seen) seen=runtime.bridge.stats.applied_generation;
+            if(runtime.mail.seq>seen) seen=runtime.mail.seq;
+            if(runtime.mail.generation>seen) seen=runtime.mail.generation;
+        }
+        if(seen==UINT32_MAX) goto done;
+        cfg.generation=seen+1;
+    }
+    /* Preview-off/panel-exit keeps the compact soft-stopped cfg.enabled=0;
+     * an enabled live preview that fell back to the guarded transaction keeps
+     * its preview on. A fresh still-only install starts stopped. */
+    cfg.enabled=texture_cmd?(has_state?prior_cfg.enabled:0U):(strcmp(command,"restore")!=0);
     if(timing_requested>=0) cfg.timing_enabled=(unsigned)timing_requested;
 #ifdef NX_SFR_SESSION
     /* Control-stage input only; absent keeps the resident value, a fresh
@@ -930,17 +1161,42 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     /* The hot-apply fallback commits exactly like apply: a not-eligible hot
      * request is still a real LUT request, never a stock/disable one. */
     int applying=!strcmp(command,"apply")||!strcmp(command,"hot-apply");
-    cfg.strength=applying?strength:0;
+    if(texture_cmd) {
+        /* Texture-only sync: preserve the resident preview profile/table/
+         * strength/probe mode and change only fx + generation. */
 #ifdef NX_SFR_SESSION
-    if(session_requested>=0) cfg.session_mode=(unsigned)session_requested;
-    if(calltrace_requested>=0) cfg.calltrace_enabled=(unsigned)calltrace_requested;
-    if(!strcmp(command,"restore")) cfg.session_mode=0;
+        cfg.fx=cfg.profile==NX_SFR_S2?fx:0;
+        if(session_requested>=0) cfg.session_mode=(unsigned)session_requested;
+        if(calltrace_requested>=0) cfg.calltrace_enabled=(unsigned)calltrace_requested;
 #endif
-    cfg.probe_once=probe_once_requested?1U:0U;
-    if(cfg.probe_once) cfg.timing_enabled=1;
-    memset(cfg.table,0,sizeof cfg.table); memset(cfg.look_id,0,sizeof cfg.look_id);
-    strcpy(cfg.look_id,applying?look:"stock");
-    if(applying) memcpy(cfg.table,requested,sizeof requested);
+        if(!has_state) {
+            cfg.probe_once=0;
+            cfg.strength=0;
+            memset(cfg.table,0,sizeof cfg.table);
+            memset(cfg.look_id,0,sizeof cfg.look_id);
+            strcpy(cfg.look_id,look);
+        }
+    } else {
+        cfg.strength=applying?strength:0;
+#ifdef NX_SFR_SESSION
+        /* Preview restore/panel pause/stock clear the LUT but must keep the
+         * independently saved still texture alive on the resident S2 profile.
+         * A fresh install or non-S2 full uninstall starts with no texture. */
+        if(cfg.profile!=NX_SFR_S2) cfg.fx=0;
+        else if(applying) cfg.fx=fx;
+        else cfg.fx=has_state?prior_cfg.fx:0;
+#endif
+#ifdef NX_SFR_SESSION
+        if(session_requested>=0) cfg.session_mode=(unsigned)session_requested;
+        if(calltrace_requested>=0) cfg.calltrace_enabled=(unsigned)calltrace_requested;
+        if(!strcmp(command,"restore")) cfg.session_mode=0;
+#endif
+        cfg.probe_once=probe_once_requested?1U:0U;
+        if(cfg.probe_once) cfg.timing_enabled=1;
+        memset(cfg.table,0,sizeof cfg.table); memset(cfg.look_id,0,sizeof cfg.look_id);
+        strcpy(cfg.look_id,applying?look:"stock");
+        if(applying) memcpy(cfg.table,requested,sizeof requested);
+    }
     if(abort_requested) goto done;
     config_attempted=1; if(!poke(pid,s.config,&cfg,sizeof cfg)) goto done;
 #ifdef NX_SFR_SESSION
@@ -975,7 +1231,7 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     if(!poke(pid,s.runtime+offsetof(struct nx_sfr_runtime,probe),&probe,sizeof probe)) goto done;
 #ifdef NX_SFR_SESSION
     {
-        unsigned stop=cfg.session_mode&&cfg.enabled&&cfg.strength?0:1;
+        unsigned stop=cfg.session_mode&&cfg.enabled&&(cfg.strength||nx_tex_active(cfg.fx))?0:1;
         session_control_attempted=1;
         if(!poke(pid,s.runtime+offsetof(struct nx_sfr_runtime,session.external_stop),&stop,4)) goto done;
         if(calltrace_requested>=0) {
@@ -1017,7 +1273,7 @@ done:
     if((allocated_region||allocated_work)&&allocation_leader&&!transaction_poisoned&&
        access(path,F_OK)<0&&errno==ENOENT) {
         unsigned regions[2]={allocated_region,allocated_work};
-        unsigned lengths[2]={h.blob_size,NX_SFR_WORK_BYTES};
+        unsigned lengths[2]={h.blob_size,NX_SFR_WORK_ALLOC_BYTES};
         for(unsigned i=0;i<2;++i) if(regions[i]) {
             unsigned args[6]={regions[i],lengths[i],0,0,0,0},result;
             if(!remote_syscall(allocation_leader,t->images[4].bias+STOCK_SVC,91,args,&result)||kernel_error(result)) {
@@ -1080,7 +1336,15 @@ static int supervise(unsigned pid,const char *command,const char *blob,const cha
 #endif
     char path[128]; if(!state_path(pid,path,sizeof path)) return 3;
     snprintf(path,sizeof path,"/var/run/nx300m-smartfilter-worker-%u.log",(unsigned)getpid());
-    int fd=open(path,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600); if(fd<0) return 3;
+    int fd=open(path,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0&&errno==EEXIST) {
+        /* The path carries our own PID: an existing regular file can only
+         * be a stale log from a previous snapshot-restored process. */
+        fprintf(stderr,"Stale worker log %s removed; pid reused after snapshot restore.\n",path);
+        unlink(path);
+        fd=open(path,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    }
+    if(fd<0) return 3;
     pid_t child=fork(); if(child<0) { close(fd); unlink(path); return 3; }
     if(!child) {
         if(!observation) dup2(fd,1);
@@ -1148,7 +1412,7 @@ static int supervise(unsigned pid,const char *command,const char *blob,const cha
     }
     lseek(fd,0,SEEK_SET);
     FILE *log=fdopen(fd,"r"); char text[4096];
-    if(!log) { close(fd); return 5; }
+    if(!log) { close(fd); unlink(path); return 5; }
     while(fgets(text,sizeof text,log)) fputs(text,text[0]=='{'?stdout:stderr);
     fclose(log); unlink(path); return WIFEXITED(status_code)?WEXITSTATUS(status_code):5;
 }
@@ -1159,7 +1423,8 @@ int main(int argc,char **argv) {
     if(strcmp(command,"status")&&strcmp(command,"apply")&&strcmp(command,"stock")&&strcmp(command,"restore")&&
        strcmp(command,"diag-export")&&strcmp(command,"probe-save")&&strcmp(command,"admission-prewarm")
 #ifdef NX_SFR_SESSION
-       &&strcmp(command,"open-export")&&strcmp(command,"kdd-probe")&&strcmp(command,"hot-apply")
+       &&strcmp(command,"open-export")&&strcmp(command,"kdd-probe")&&strcmp(command,"hot-apply")&&
+       strcmp(command,"texture")
 #endif
        ) goto usage;
     for(int i=first;i<argc;++i) {
@@ -1222,12 +1487,13 @@ int main(int argc,char **argv) {
     s2=1;
     if((session_requested>=0||calltrace_requested>=0)&&
        strcmp(command,"apply")&&strcmp(command,"stock")&&strcmp(command,"restore")&&
-       strcmp(command,"hot-apply")) goto usage;
+       strcmp(command,"hot-apply")&&strcmp(command,"texture")) goto usage;
 #endif
     if(probe_once_requested) {
         if(strcmp(command,"apply")||table||look||strength_given||timing_requested==0) goto usage;
         s2=1; timing_requested=1;
     } else if((!strcmp(command,"apply")||!strcmp(command,"hot-apply"))&&(!table||!look)) goto usage;
+    else if(!strcmp(command,"texture")&&(!look||table||strength_given)) goto usage;
     if(probe_expect.present&&(probe_expect.pid!=pid||
        (strcmp(command,"status")&&strcmp(command,"diag-export")&&strcmp(command,"probe-save")
 #ifdef NX_SFR_SESSION
@@ -1276,6 +1542,6 @@ int main(int argc,char **argv) {
     int result=supervise(pid,command,blob,table,look,strength,fixture,s2);
     close(lock); return result;
 usage:
-    fprintf(stderr,"usage: smartfilter_loader.arm [status|apply|stock|restore|hot-apply|diag-export|probe-save|admission-prewarm] --pid PID --blob FILE [--table FILE --look ID --strength 0..100 | --probe-once] [--expect PID:START:BUILD:WINDOW:GEN] [--probe-file FILE --source-id DEV:INO --ack-idle-no-capture] [--timing 0|1] [--fps-limit 30|45|60] [--keep-timing (restore only)] [--s2] [--fixture]\n");
+    fprintf(stderr,"usage: smartfilter_loader.arm [status|apply|stock|restore|hot-apply|texture|diag-export|probe-save|admission-prewarm] --pid PID --blob FILE [--table FILE --look ID --strength 0..100 | --probe-once] [--expect PID:START:BUILD:WINDOW:GEN] [--probe-file FILE --source-id DEV:INO --ack-idle-no-capture] [--timing 0|1] [--fps-limit 30|45|60] [--keep-timing (restore only)] [--s2] [--fixture]\n");
     return 64;
 }

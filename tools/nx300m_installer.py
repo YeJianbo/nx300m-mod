@@ -28,6 +28,27 @@ LUT_GROUPS_CAMERA = 'nx300m-mod/.state/lut-groups.txt'
 LUT_GROUP_LIMIT = 32
 STANDARD_LUT_STYLES = {'STD', 'STANDARD', 'STANDARD COLOR', 'STANDARD COLOUR',
                        'STANDARD TONE'}
+RUNTIME_CONTROL_MARKERS = {'DISABLED', 'NO_PANEL_SHORTCUT', 'TRACE_HTTP',
+                           'RESTART_SERVICE', 'PREVIEW_QUICK_PANEL'}
+
+
+def verify_first_payload(info, read):
+    backend_files = info.get('backend_files')
+    profile = info.get('backend_profile') if backend_files is not None else None
+    return verify_complete(read, backend_files=backend_files, backend_profile=profile)
+
+
+def valid_runtime_entry(name):
+    if not name or '\\' in name or ':' in name or name.startswith('/'):
+        return False
+    if any(ord(char) < 33 or ord(char) > 126 for char in name):
+        return False
+    parts = name.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    if name in RUNTIME_CONTROL_MARKERS:
+        return False
+    return parts[0] != '.state' and not parts[0].startswith('.runtime-')
 
 
 def standard_lut_style(style):
@@ -58,16 +79,7 @@ def prepare_first(card, identity):
             raise ValueError('首次安装文件校验失败：' + name)
         size += len(data)
     read = lambda name: safe_path(FIRST / 'payload', name).read_bytes()
-    if info.get('card_manifest'):
-        runtime = read('nx300m-mod/runtime-files.list').decode('ascii').splitlines()
-        if not runtime or len(runtime) != len(set(runtime)):
-            raise ValueError('首次安装运行清单无效。')
-        for name in runtime:
-            read('nx300m-mod/' + name)
-        if read('nx300m-mod/bin/nxui.arm') != read('nx300m-mod/fn-panel/bin/nxui.arm'):
-            raise ValueError('菜单版本不一致。')
-    else:
-        verify_complete(read)
+    verify_first_payload(info, read)
     if shutil.disk_usage(card).free < size + 4 * 1024 * 1024:
         raise ValueError('存储卡剩余空间不足。')
     return files
@@ -91,7 +103,8 @@ def install_first(card, identity):
             write_checked(target, data)
         if volume(str(card)) != identity:
             raise OSError('写入期间存储卡已变化。')
-        verify_complete(lambda name: safe_path(stage, name).read_bytes())
+        info = json.loads((FIRST / 'manifest.json').read_text(encoding='utf-8'))
+        verify_first_payload(info, lambda name: safe_path(stage, name).read_bytes())
         # Both runtime directories must exist before publishing the boot entry.
         for name in ('nx300m-lens-debug', 'nx300m-mod', 'autoexec.sh'):
             target = safe_path(card, name)
@@ -100,7 +113,8 @@ def install_first(card, identity):
             os.rename(stage / name, target)
         stage.rmdir()
     except (OSError, ValueError) as exc:
-        raise OSError(f'{exc}\n安装中断；请保留存储卡。临时目录：{stage}。如已出现 nx300m-mod，请先检查后再重试。') from exc
+        shutil.rmtree(stage, ignore_errors=True)
+        raise OSError(f'{exc}\n安装中断；临时目录已清理。如已出现 nx300m-mod，请先检查后再重试。') from exc
 
 
 def uninstall_mod(card, identity):
@@ -214,16 +228,18 @@ def prepare(card):
             entries = set(data.decode('ascii').splitlines())
             entries.update(dest.read_text(encoding='ascii').splitlines())
             for entry in entries:
-                if not entry or entry != PurePosixPath(entry).as_posix():
+                if not valid_runtime_entry(entry):
                     raise ValueError('运行清单路径无效：' + entry)
                 safe_path(card, 'nx300m-mod/' + entry)
             data = ('\n'.join(sorted(entries)) + '\n').encode('ascii')
         writes[name] = data
     read = lambda name: writes[name] if name in writes else safe_path(card, name).read_bytes()
     if complete_runtime:
-        verify_complete(read, allow_stock_wifi=True)
+        verify_complete(read, allow_stock_wifi=True,
+                        backend_files=info.get('backend_files'),
+                        backend_profile=info.get('backend_profile'))
     else:
-        verify_backend(read, info.get('backend_files'))
+        verify_backend(read, info.get('backend_files'), info.get('backend_profile'))
     return writes
 
 
@@ -238,6 +254,8 @@ def prepare_card_manifest(card, info):
     if checksum(menu_path.read_bytes()) not in info.get('accepted_menu_sha256', []):
         raise ValueError('当前菜单版本不在本安装器支持范围内。')
     writes = {}
+    planned_runtime = {name[len('nx300m-mod/'):] for name in files
+                       if name.startswith('nx300m-mod/')}
     for name, rec in files.items():
         dest = safe_path(card, name)
         if dest.exists() and not dest.is_file():
@@ -261,16 +279,34 @@ def prepare_card_manifest(card, info):
         if len(data) != rec['bytes'] or checksum(data) != rec['sha256']:
             raise ValueError('升级包校验失败：' + name)
         if name == 'nx300m-mod/runtime-files.list' and current is not None:
-            entries = set(data.decode('ascii').splitlines())
-            entries.update(dest.read_text(encoding='ascii').splitlines())
-            for entry in entries:
-                if not entry or entry != PurePosixPath(entry).as_posix() or '\n' in entry:
-                    raise ValueError('运行清单路径无效：' + entry)
-                safe_path(card, 'nx300m-mod/' + entry)
+            new_entries = data.decode('ascii').splitlines()
+            if len(new_entries) != len(set(new_entries)):
+                raise ValueError('升级包运行清单存在重复项目。')
+            entries = set()
+            for entry in new_entries:
+                if not valid_runtime_entry(entry):
+                    raise ValueError('升级包运行清单路径无效：' + entry)
+                entries.add(entry)
+            for entry in dest.read_text(encoding='ascii').splitlines():
+                if not valid_runtime_entry(entry) or entry in entries:
+                    continue
+                if entry in planned_runtime or safe_path(card, 'nx300m-mod/' + entry).is_file():
+                    entries.add(entry)
+            for entry in sorted(entries):
+                if entry in planned_runtime:
+                    continue
+                target = safe_path(card, 'nx300m-mod/' + entry)
+                if not target.is_file() or target.is_symlink():
+                    raise ValueError('运行清单引用的文件不存在：' + entry)
             data = ('\n'.join(sorted(entries)) + '\n').encode('ascii')
         writes[name] = data
     if not writes:
         raise ValueError('升级包为空。')
+    read = lambda name: writes[name] if name in writes else safe_path(card, name).read_bytes()
+    if info.get('complete_runtime'):
+        verify_complete(read, allow_stock_wifi=True,
+                        backend_files=info.get('backend_files'),
+                        backend_profile=info.get('backend_profile'))
     return writes
 
 
@@ -471,8 +507,12 @@ def apply(card, identity):
         records[name] = {'before_sha256': checksum(old) if old is not None else None,
                          'installed_sha256': checksum(all_writes[name])}
     write_checked(backup / 'backup.json', json.dumps({'files': records}, indent=2).encode())
+    written = []
     try:
-        names = [name for name in all_writes if name not in (RESTART, 'autoexec.sh')]
+        names = [name for name in all_writes
+                 if name not in (RESTART, 'autoexec.sh', 'nx300m-mod/runtime-files.list')]
+        if 'nx300m-mod/runtime-files.list' in all_writes:
+            names.append('nx300m-mod/runtime-files.list')
         if 'autoexec.sh' in all_writes:
             names.append('autoexec.sh')
         for name in names:
@@ -481,15 +521,115 @@ def apply(card, identity):
                 raise OSError('写入期间磁盘已更换')
             target = safe_path(card, name)
             target.parent.mkdir(parents=True, exist_ok=True)
+            written.append(name)
             write_checked(target, data)
         info = json.loads(MANIFEST.read_text(encoding='utf-8'))
         if info.get('kind') != 'nx300m-checked-card-runtime':
-            verify_backend(lambda name: safe_path(card, name).read_bytes(), info.get('backend_files'))
+            verify_backend(lambda name: safe_path(card, name).read_bytes(),
+                           info.get('backend_files'), info.get('backend_profile'))
+        elif info.get('complete_runtime'):
+            verify_complete(lambda name: safe_path(card, name).read_bytes(),
+                            allow_stock_wifi=True,
+                            backend_files=info.get('backend_files'),
+                            backend_profile=info.get('backend_profile'))
         if volume(str(card))['serial'] != identity['serial']:
             raise OSError('写入期间磁盘已更换')
+        written.append(RESTART)
         write_checked(safe_path(card, RESTART), all_writes[RESTART])
     except (OSError, ValueError) as exc:
-        raise OSError(f'{exc}\n请保留存储卡，备份位于：{backup}') from exc
+        rollback_error = None
+        try:
+            if volume(str(card))['serial'] == identity['serial']:
+                for name in reversed(written):
+                    target = safe_path(card, name)
+                    record = records[name]
+                    if record['before_sha256'] is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        write_checked(target, safe_path(backup, 'before/' + name).read_bytes())
+        except Exception as rollback_exc:
+            rollback_error = rollback_exc
+        message = f'{exc}\n请保留存储卡，备份位于：{backup}'
+        if rollback_error is None:
+            message += '\n本次已写入文件已自动回滚。'
+        else:
+            message += f'\n自动回滚未完成：{rollback_error}'
+        raise OSError(message) from exc
+    return backup
+
+
+def latest_backup():
+    backups = BASE / 'backups'
+    if not backups.is_dir():
+        return None
+    candidates = sorted(
+        (path for path in backups.iterdir()
+         if path.is_dir() and (path / 'backup.json').is_file()),
+        key=lambda path: path.name)
+    return candidates[-1] if candidates else None
+
+
+def restore_backup(card, identity, backup):
+    backup = Path(backup).resolve()
+    backups_root = (BASE / 'backups').resolve()
+    if not backup.is_relative_to(backups_root) or backup == backups_root:
+        raise ValueError('备份目录无效。')
+    info = json.loads((backup / 'backup.json').read_text(encoding='utf-8'))
+    files = info.get('files')
+    if not isinstance(files, dict) or not files:
+        raise ValueError('备份清单无效。')
+    if volume(str(card))['serial'] != identity['serial']:
+        raise ValueError('存储卡信息已变化。')
+    writes = {}
+    for name, record in files.items():
+        target = safe_path(card, name)
+        current = checksum(target.read_bytes()) if target.is_file() else None
+        if current != record.get('installed_sha256') and not (
+                current is None and record.get('before_sha256') is None):
+            raise ValueError('升级后的文件已变化，不能用该备份覆盖：' + name)
+        if record.get('before_sha256') is None:
+            writes[name] = None
+        else:
+            data = safe_path(backup, 'before/' + name).read_bytes()
+            if checksum(data) != record['before_sha256']:
+                raise ValueError('备份文件校验失败：' + name)
+            writes[name] = data
+    names = [name for name in writes
+             if name not in (RESTART, 'autoexec.sh', 'nx300m-mod/runtime-files.list')]
+    if 'nx300m-mod/runtime-files.list' in writes:
+        names.append('nx300m-mod/runtime-files.list')
+    if 'autoexec.sh' in writes:
+        names.append('autoexec.sh')
+    previous = {}
+    for name in writes:
+        target = safe_path(card, name)
+        previous[name] = target.read_bytes() if target.is_file() else None
+    written = []
+    try:
+        for name in names:
+            if volume(str(card))['serial'] != identity['serial']:
+                raise OSError('回滚期间磁盘已更换')
+            target = safe_path(card, name)
+            written.append(name)
+            if writes[name] is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                write_checked(target, writes[name])
+        restart = safe_path(card, RESTART)
+        written.append(RESTART)
+        write_checked(restart, ('rollback-' + uuid.uuid4().hex + '\n').encode('ascii'))
+    except Exception as exc:
+        try:
+            for name in reversed(written):
+                target = safe_path(card, name)
+                if previous.get(name, writes.get(name)) is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    write_checked(target, previous.get(name, writes.get(name)))
+        except Exception as rollback_exc:
+            raise OSError(f'{exc}\n回滚失败，备份仍位于：{backup}；{rollback_exc}') from exc
+        raise OSError(f'{exc}\n恢复中断，已还原到恢复前状态；备份：{backup}') from exc
     return backup
 
 
@@ -634,28 +774,37 @@ def import_cube(card, identity, source, label):
         raise ValueError('存储卡或风格目录发生变化，请重新操作。')
     key = 'import-' + uuid.uuid4().hex[:16]
     lookdir = safe_path(card, 'nx300m-mod/looks/' + key)
-    lookdir.mkdir()
     backup = BASE / 'backups' / (datetime.now().strftime('%Y%m%d-%H%M%S') + '-lut-' + uuid.uuid4().hex[:6])
     backup.mkdir(parents=True)
     write_checked(backup / 'looks.txt', original)
     write_checked(backup / 'source.cube', source_data)
     metadata = {'id': key, 'label': label, 'source_kind': 'user-cube', 'input_space': 'srgb',
                 'output_space': 'srgb', 'native_table': 'table.d4lut',
+                'source_sha256': checksum(source_data), 'source_name': source.name,
                 'native_format': {'grid': 9, 'channels': 3, 'bits': 10, 'bytes': 4380},
                 'calibration': {'camera': 'NX300M', 'status': 'unmeasured'},
                 'compiler': {'method': 'fit', 'tables': {'table.d4lut': checksum(direct)}}}
-    tables = [('table.d4lut', direct)]
+    tables = [('source.cube', source_data), ('table.d4lut', direct)]
     if still is not None:
         tables.append(('table-stock3d.d4lut', still))
         metadata['native_stock_3d_table'] = 'table-stock3d.d4lut'
         metadata['compiler']['tables']['table-stock3d.d4lut'] = checksum(still)
     tables.append(('look.json', (json.dumps(metadata, ensure_ascii=False, indent=2)+'\n').encode('utf-8')))
-    for name, data in tables:
-        write_checked(lookdir / name, data)
-    if volume(str(card))['serial'] != identity['serial'] or catalog(card)[0] != original:
-        raise ValueError('存储卡或风格目录发生变化；新风格尚未加入目录。')
-    line = (key + '|' + label + '|0|0|0|0|0|0|0\n').encode('utf-8')
-    write_checked(safe_path(card, 'nx300m-mod/looks.txt'), original.rstrip(b'\r\n') + b'\n' + line)
+    created = False
+    try:
+        lookdir.mkdir()
+        created = True
+        for name, data in tables:
+            write_checked(lookdir / name, data)
+        if volume(str(card))['serial'] != identity['serial'] or catalog(card)[0] != original:
+            raise ValueError('存储卡或风格目录发生变化；新风格尚未加入目录。')
+        line = (key + '|' + label + '|0|0|0|0|0|0|0\n').encode('utf-8')
+        write_checked(safe_path(card, 'nx300m-mod/looks.txt'), original.rstrip(b'\r\n') + b'\n' + line)
+    except Exception:
+        write_checked(safe_path(card, 'nx300m-mod/looks.txt'), original)
+        if created:
+            shutil.rmtree(lookdir, ignore_errors=True)
+        raise
     return key, backup
 
 
@@ -1373,17 +1522,19 @@ def create_blended_look(card, identity, source_a, source_b, amount_b, label,
         reference_image)
     if volume(str(card)) != identity or catalog(card)[0] != original:
         raise ValueError('存储卡或风格目录发生变化，请重新操作。')
-    backup = BASE / 'backups' / (
-        datetime.now().strftime('%Y%m%d-%H%M%S') + '-blend-' + uuid.uuid4().hex[:6])
-    backup.mkdir(parents=True)
-    write_checked(backup / 'looks.txt', original)
     lookdir = safe_path(card, 'nx300m-mod/looks/' + key)
     if lookdir.exists():
         raise FileExistsError('混合风格目标已存在：' + key)
     group_raw, group_state = _read_lut_groups(card, rows)
+    group = next((item for item in group_state['groups'] if item['label'] == '自制'), None)
+    if group is None and len(group_state['groups']) >= LUT_GROUP_LIMIT:
+        raise ValueError(f'相机端最多支持 {LUT_GROUP_LIMIT} 个自定义分组，无法再创建“自制”分组。')
     camera_groups_path = safe_path(card, LUT_GROUPS_CAMERA)
     camera_groups_raw = camera_groups_path.read_bytes() if camera_groups_path.is_file() else None
-    group = next((item for item in group_state['groups'] if item['label'] == '自制'), None)
+    backup = BASE / 'backups' / (
+        datetime.now().strftime('%Y%m%d-%H%M%S') + '-blend-' + uuid.uuid4().hex[:6])
+    backup.mkdir(parents=True)
+    write_checked(backup / 'looks.txt', original)
     groups_changed = False
     try:
         lookdir.mkdir()

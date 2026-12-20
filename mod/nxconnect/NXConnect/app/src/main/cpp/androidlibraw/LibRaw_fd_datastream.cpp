@@ -5,8 +5,15 @@
 #include "LibRaw_fd_datastream.h"
 
 #include <android/log.h>
-LibRaw_fd_datastream::LibRaw_fd_datastream(const int fd) {
+LibRaw_fd_datastream::LibRaw_fd_datastream(const int fd) : f(nullptr), _fsize(0) {
+    if (fd < 0) {
+        return;
+    }
     f = ::fdopen(fd, "r");
+    if (!f) {
+        ::close(fd);
+        return;
+    }
 
     struct stat fdinfo;
     if (!fstat(fd, &fdinfo)) {

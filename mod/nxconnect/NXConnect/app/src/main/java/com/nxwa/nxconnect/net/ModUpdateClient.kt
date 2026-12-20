@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package com.nxwa.nxconnect.net
 
+import android.net.Network
+import android.net.NetworkCapabilities
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
+import java.net.URLConnection
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
  * Reads releases for YeJianbo/nx300m-mod and caches upgrade packages on the
- * phone. Downloads use the system default network, which is reachable while
- * the phone still has internet; the camera hotspot is only used for camera
- * requests, so the package can also be fetched before joining it.
+ * phone. Downloads use a validated non-VPN internet network; the camera
+ * hotspot is only used for camera requests, so the package can also be
+ * fetched before joining it.
  *
  * Nothing here talks to the camera or writes to a card.
  */
@@ -95,7 +99,7 @@ class ModUpdateClient(
     }
 
     private fun open(url: String): HttpURLConnection {
-        val connection = URL(url).openConnection() as HttpURLConnection
+        val connection = openUrl(url, selectUpdateNetwork()) as HttpURLConnection
         connection.connectTimeout = 20_000
         connection.readTimeout = 30_000
         connection.instanceFollowRedirects = true
@@ -107,6 +111,24 @@ class ModUpdateClient(
         }
         return connection
     }
+
+    private fun selectUpdateNetwork(): Network? {
+        val ctx = NetworkBinder.appContext ?: return null
+        val cm = NetworkBinder.connectivity(ctx) ?: return null
+        val networks = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+        fun validated(network: Network): Boolean {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        return networks.firstOrNull { validated(it) && it != NetworkBinder.boundNetwork }
+            ?: networks.firstOrNull(::validated)
+    }
+
+    private fun openUrl(url: String, network: Network?): URLConnection =
+        if (network != null) network.openConnection(URL(url), Proxy.NO_PROXY)
+        else URL(url).openConnection(Proxy.NO_PROXY)
 
     private fun fetchText(url: String, limit: Long): String {
         val connection = open(url)

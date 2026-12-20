@@ -12,8 +12,8 @@ case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
     panel-session|panel-enable|panel-pause) ;;
     probe-once|test-identity) command=probe-once ;;
-    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
-    *) fail 'use enable-s2, sync, stock, status, stop, restore, diag-export or probe-once' ;;
+    enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|texture-sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
+    *) fail 'use enable-s2, sync, texture-sync, stock, status, stop, restore, diag-export or probe-once' ;;
 esac
 panel_scope=
 panel_owner=/var/run/nx300m-panel-preview-owner
@@ -57,6 +57,10 @@ if [ "$command" = sync ] &&
    [ ! -L "$sync_here/bin/ram_asset_verify.arm" ] &&
    [ -x "$sync_here/bin/ram_asset_verify.arm" ]; then
     unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH ENV BASH_ENV
+    # The loader snapshots .state/texture-<look> through this root; export the
+    # same value passed as argv so it survives launcher -> loader exec.
+    NX300M_MOD_SOURCE_ROOT="${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}"
+    export NX300M_MOD_SOURCE_ROOT
     exec "$sync_here/bin/smartfilter_probe_launcher.arm" --sync \
         "$sync_here" /tmp/nx300m-sf-job.sync \
         "${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}" \
@@ -83,6 +87,8 @@ if [ "$command" = sync-ram ] &&
    [ ! -e "$sync_here/IPCS_SESSION_PREVIEW" ] &&
    [ ! -L "$sync_here/IPCS_SESSION_PREVIEW" ]; then
     unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH ENV BASH_ENV
+    NX300M_MOD_SOURCE_ROOT="${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}"
+    export NX300M_MOD_SOURCE_ROOT
     exec "$sync_here/bin/smartfilter_probe_launcher.arm" --sync-ram \
         "$sync_here" /tmp/nx300m-sf-job.syncram \
         "${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}" \
@@ -119,6 +125,9 @@ if [ -e "$HERE/IPCS_SESSION_PREVIEW" ]; then
     session_preview=1
 fi
 source_root=${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}
+# Export the identity-verified root for the loader's texture lookup; the
+# value is rechecked against source_id below before any loader run.
+export NX300M_MOD_SOURCE_ROOT="$source_root"
 source_id=${NX300M_MOD_SOURCE_ID:-}
 state=${NX_STATE_DIR:-/tmp/nx300m-mfw/state}
 fixture=${NX_SF_PROBE_FIXTURE:-0}
@@ -149,6 +158,9 @@ backend_value() {
     fi
 }
 backend_value
+if [ "$command" = texture-sync ] && [ -n "$value" ] && [ "$value" != smartfilter ]; then
+    fail 'another preview backend is selected'
+fi
 panel_owns_preview() {
     [ -f "$panel_owner" ] && [ ! -L "$panel_owner" ] &&
         IFS= read -r owned_by < "$panel_owner" && [ "$owned_by" = "${NX300M_SF_PANEL_LEASE:-}" ]
@@ -191,6 +203,28 @@ camera_pid=$1
 camera_start=$2
 sf_stage identity
 job=$(mktemp -d /tmp/nx300m-sf-job.XXXXXX) || fail 'cannot allocate private RAM job'
+job_keep=0
+fd6_open=0
+fd9_open=0
+cleanup_job() {
+    if [ "${job_keep:-0}" = 0 ] && [ -n "${job:-}" ]; then
+        case $job in
+            /tmp/nx300m-sf-job.*)
+                if [ -d "$job" ] && [ ! -L "$job" ]; then rm -rf "$job" || :; fi ;;
+        esac
+    fi
+    if [ "${fd6_open:-0}" = 1 ]; then
+        flock -u 6 2>/dev/null || :
+        exec 6>&-
+        fd6_open=0
+    fi
+    if [ "${fd9_open:-0}" = 1 ]; then
+        flock -u 9 2>/dev/null || :
+        exec 9>&-
+        fd9_open=0
+    fi
+}
+trap 'cleanup_job' EXIT
 # The native copy verifier checks this private destination's RAM filesystem
 # before it creates any executable; no second stat process is needed here.
 copy_tool=$HERE/bin/ram_asset_verify.arm
@@ -213,6 +247,7 @@ sf_stage job-ready
 if [ "$command" = probe-once ]; then
     nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     [ "${#nonce}" -eq 32 ] || fail 'cannot obtain probe nonce'
+    job_keep=1
     "$job/launcher" --launch "$job" "$nonce" "$source_root" "$source_id" "$state" "$camera_pid" "$camera_start" || fail "collector not acknowledged; no retry; RAM=$job"
     printf '单帧探针已受理，不表示处理或存卡成功；RAM=%s/result\n' "$job"
     exit 0
@@ -221,6 +256,7 @@ fi
 # Caller-owned leases are not assumed, and no engine selection lock is taken.
 [ ! -L "$state/media-io.lock" ] || fail 'media lock is a symbolic link'
 exec 6>"$state/media-io.lock"
+fd6_open=1
 flock -s -n 6 || fail 'media access is paused or draining'
 [ ! -e "$state/media-paused" ] || fail 'media access is paused'
 [ ! -L "$source_root" ] && [ -d "$source_root" ] &&
@@ -262,7 +298,16 @@ if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ]; then
 fi
 [ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
 exec 9>/tmp/nx300m-smartfilter-preview.lock
-flock -n 9 || fail 'another preview operation is running'
+if ! flock -n 9; then
+    # The boot owner retries a busy preview lock only before admission.
+    if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ] &&
+       [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        printf 'SmartFilter preview: another preview operation is running\n' >&2
+        exit 6
+    fi
+    fail 'another preview operation is running'
+fi
+fd9_open=1
 if [ -e "$guard" ] || [ -L "$guard" ]; then
     case $open_diagnostic:$command in 1:restore|1:stop|1:pause) ;; *) fail 'previous operation is unresolved' ;; esac
 fi
@@ -289,6 +334,7 @@ operation=$command
 # only the preference write differs (handled in the preference case below).
 [ "$command" != stop ] || operation=restore
 [ "$command" != pause ] || operation=restore
+[ "$command" != texture-sync ] || operation=texture
 [ "$open_diagnostic:$command" != 1:diag-export ] || operation=open-export
 table=
 look=
@@ -339,6 +385,27 @@ case $command in
             strength=100
             operation=apply
         fi ;;
+    texture-sync)
+        # Still-texture sync has no table argument: the loader keeps the
+        # resident preview profile/table/strength and snapshots
+        # .state/texture-<look> for the current selection itself.
+        selection=/var/run/nx300m-lut-selection
+        [ ! -L "$selection" ] || fail 'selection is a symbolic link'
+        look=identity
+        if [ -e "$selection" ]; then
+            [ -f "$selection" ] && [ "$(stat -c '%u' "$selection")" = "$uid" ] || fail 'invalid current selection'
+            read -r generation selected strength extra < "$selection" || fail 'invalid current selection'
+            [ -z "${extra:-}" ] || fail 'unexpected selection fields'
+            case $generation in ''|*[!0-9]*) fail 'invalid generation' ;; esac
+            case $selected in "$source_root"/looks/*/table.d4lut) ;; *) fail 'selection belongs to another source' ;; esac
+            look=${selected#"$source_root"/looks/}; look=${look%/table.d4lut}
+            case $look in ''|*[!a-z0-9_-]*) fail 'invalid look ID' ;; esac
+            [ "${#look}" -le 63 ] || fail 'look ID too long'
+            case $strength in ''|*[!0-9]*) fail 'strength must be 0..100' ;; esac
+            [ "${#strength}" -le 3 ] && [ "$strength" -le 100 ] || fail 'strength must be 0..100'
+            [ ! -L "$source_root/looks" ] && [ ! -L "$source_root/looks/$look" ] || fail 'look directory is a symbolic link'
+        fi
+        ;;
     sync-ram)
         # HUD live preview: the engine composed this table in RAM. It must not
         # exist on the card, and the look ID is published separately because a
@@ -410,15 +477,20 @@ set -- "$operation" --pid "$camera_pid" --blob "$job/blob.bin"
 case $command in
     enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 0 ;;
     test-monochrome-timing) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 1 ;;
+    texture-sync) set -- "$@" --s2 ;;
     restore) set -- "$@" --keep-timing ;;
 esac
 if [ "$open_diagnostic" = 1 ]; then
     case $command in
         test-monochrome-timing) set -- "$@" --session 0 --calltrace 1 ;;
-        enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --session "$session_preview" --calltrace 0 ;;
+        enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram|texture-sync) set -- "$@" --session "$session_preview" --calltrace 0 ;;
     esac
 fi
-[ -z "$table" ] || set -- "$@" --table "$table_path" --look "$look" --strength "$strength"
+if [ -n "$table" ]; then
+    set -- "$@" --table "$table_path" --look "$look" --strength "$strength"
+elif [ "$command" = texture-sync ]; then
+    set -- "$@" --look "$look"
+fi
 [ "$fixture" != 1 ] || set -- "$@" --fixture
 if [ "$command" = diag-export ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
     [ "$NX_FN_KEY_LOG" = "$expected_diag_log" ] || fail 'diagnostic log belongs to another source'
@@ -457,6 +529,7 @@ if [ "$rc" -eq 76 ]; then
     exit 0
 fi
 if [ "$rc" -ne 0 ]; then
+    job_keep=1
     # The loader's stderr contains the actual rejection. Preserve it before
     # the user powers down; the menu output is bounded and RAM is transient.
     {
@@ -541,12 +614,6 @@ if [ -n "$preference" ] && [ -z "$panel_scope" ]; then
     "$HERE/bin/lut_engine.arm" save-preview "$preference" ||
         printf 'PERSIST-WARNING 预览已切换，但开机偏好未保存。\n' >&2
 fi
-if [ -n "$panel_scope" ]; then
-    # These calls finish synchronously and run on every panel visit.
-    rm -f "$job/launcher" "$job/loader.arm" "$job/blob.bin" "$job/collector.sh" \
-          "$job/table.d4lut" "$job/control.json" "$job/control.stderr"
-    rmdir "$job" 2>/dev/null || :
-fi
 if [ "$open_diagnostic:$command" = 1:test-monochrome-timing ]; then
     # Publish the backend before transferring the wrapper's preview lease.
     # The observer waits for a committed call after the menu returns.
@@ -560,6 +627,7 @@ if [ "$open_diagnostic:$command" = 1:test-monochrome-timing ]; then
         printf '%s\n' "$token" > "$job/kdd.expect"
         flock -u 9
         if [ "${#nonce}" = 32 ]; then
+            job_keep=1
             "$job/launcher" --launch "$job" "$nonce" "$source_root" "$source_id" "$state" "$camera_pid" "$camera_start" ||
                 printf 'KDD 短采样未启动；原 Open 诊断仍然有效。\n' >&2
         fi

@@ -10,6 +10,7 @@
 class AndroidLibRaw: public LibRaw {
 public:
     AndroidLibRaw(unsigned int flags = LIBRAW_OPTIONS_NONE);
+    ~AndroidLibRaw();
     jobject getBitmap(JNIEnv* env, jobject bitmapConfig);
     jboolean drawSurface(JNIEnv* env, jobject surface);
     int copyImage(uint32_t width, uint32_t height, uint32_t stride, uint32_t format, void *bufferPtr);
@@ -38,5 +39,6 @@ private:
 };
 
 AndroidLibRaw* getLibRaw(JNIEnv* env, jobject jLibRaw);
+extern jfieldID contextFieldID;
 
 #endif //ANDROIDLIBRAW_ANDROIDLIBRAW_H

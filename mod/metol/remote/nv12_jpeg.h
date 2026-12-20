@@ -99,6 +99,8 @@ struct nv12_jpeg_encoder {
     unsigned char *cb;
     unsigned char *cr;
     size_t chroma_cap;
+    unsigned char *yrow;
+    size_t yrow_cap;
     int created;
     int configured;
     unsigned last_w;
@@ -119,6 +121,7 @@ static void nv12_jpeg_encoder_free(struct nv12_jpeg_encoder *enc) {
     free(enc->output.data);
     free(enc->scaled);
     free(enc->cb);
+    free(enc->yrow);
     memset(enc,0,sizeof *enc);
 }
 
@@ -212,15 +215,23 @@ static int nv12_jpeg_run_cinfo(struct nv12_jpeg_encoder *enc,const unsigned char
         unsigned v=cinfo->max_v_samp_factor;
         if (v<1||v>MAX_SAMP_FACTOR) { jpeg_abort_compress(cinfo); enc->configured=0; return 0; }
         unsigned lines=v*DCTSIZE,chroma_lines=lines/2;
+        unsigned y_stride=(w+15)&~15U,c_stride=(cw+7)&~7U;
+        if(!nv12_jpeg_ensure(&enc->yrow,&enc->yrow_cap,(size_t)lines*y_stride)) {
+            jpeg_abort_compress(cinfo);enc->configured=0;return 0;
+        }
         for (unsigned row=0;row<h;row+=lines) {
             for (unsigned j=0;j<lines;j++) {
                 unsigned source_row=row+j<h?row+j:h-1;
-                y_rows[j]=(JSAMPROW)(y+(size_t)source_row*w);
+                unsigned char *dst=enc->yrow+(size_t)j*y_stride;
+                const unsigned char *src=y+(size_t)source_row*w;
+                memcpy(dst,src,w);
+                if(y_stride>w) memset(dst+w,src[w-1],y_stride-w);
+                y_rows[j]=dst;
             }
             for (unsigned j=0;j<chroma_lines;j++) {
                 unsigned source_row=row/2+j<ch?row/2+j:ch-1;
-                cb_rows[j]=(JSAMPROW)(enc->cb+(size_t)source_row*cw);
-                cr_rows[j]=(JSAMPROW)(enc->cr+(size_t)source_row*cw);
+                cb_rows[j]=(JSAMPROW)(enc->cb+(size_t)source_row*c_stride);
+                cr_rows[j]=(JSAMPROW)(enc->cr+(size_t)source_row*c_stride);
             }
             if (jpeg_write_raw_data(cinfo,planes,lines)!=lines) {
                 jpeg_abort_compress(cinfo);enc->configured=0;return 0;
@@ -244,15 +255,23 @@ static int nv12_jpeg_encoder_encode(struct nv12_jpeg_encoder *enc,const unsigned
     }
     if (!w||!h||(w&1U)||(h&1U)) return 0;
     unsigned cw=w/2,ch=h/2;
-    size_t chroma_bytes=(size_t)cw*ch;
-    if (!nv12_jpeg_ensure(&enc->cb,&enc->chroma_cap,chroma_bytes*2)) return 0;
-    enc->cr=enc->cb+chroma_bytes;
+    unsigned c_stride=(cw+7)&~7U;
+    size_t chroma_plane=(size_t)c_stride*ch;
+    if (!nv12_jpeg_ensure(&enc->cb,&enc->chroma_cap,chroma_plane*2)) return 0;
+    enc->cr=enc->cb+chroma_plane;
     {
         const unsigned char *c=y+(size_t)w*h;
         unsigned char *pb=enc->cb,*pr=enc->cr;
-        for (size_t i=0;i<chroma_bytes;i++,c+=2) {
-            pb[i]=c[0];
-            pr[i]=c[1];
+        for (unsigned row=0;row<ch;row++) {
+            for (unsigned x=0;x<cw;x++,c+=2) {
+                pb[x]=c[0];
+                pr[x]=c[1];
+            }
+            if (c_stride>cw) {
+                memset(pb+cw,pb[cw-1],c_stride-cw);
+                memset(pr+cw,pr[cw-1],c_stride-cw);
+            }
+            pb+=c_stride;pr+=c_stride;
         }
     }
     int clamped_quality=quality<1?1:quality>100?100:quality;

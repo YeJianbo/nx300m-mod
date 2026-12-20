@@ -30,13 +30,19 @@ case "$command" in
       iso-lock:0|iso-lock:6400) payload="7 $value" ;;
       *) exit 64 ;;
     esac ;;
-  auto-iso)
+  auto-iso|auto-iso-read)
     bridge=exposure
-    case "$value" in
-      3200) expected=003b000e ;; 6400) expected=003b000f ;;
-      12800) expected=003b0010 ;; 25600) expected=003b0011 ;; *) exit 64 ;;
-    esac
-    payload="1 0000003b $expected" ;;
+    if [ "$command" = auto-iso-read ]; then
+      operation=0
+      expected=003b000f
+      payload="0 0000003b 003b000f"
+    else
+      case "$value" in
+        3200) expected=003b000e ;; 6400) expected=003b000f ;;
+        12800) expected=003b0010 ;; 25600) expected=003b0011 ;; *) exit 64 ;;
+      esac
+      payload="1 0000003b $expected"
+    fi ;;
   shutter|shutter-read)
     bridge=shutter-limit
     case "$value" in 0|1|2|3|4|5|6|7|8|9) ;; *) exit 64 ;; esac
@@ -85,6 +91,7 @@ while [ "$attempt" -lt 180 ]; do
             iso-lock) [ "$4" = "$expected" ] ;;
           esac ;;
         auto-iso) { [ "$#" -eq 6 ] || [ "$#" -eq 12 ] || [ "$#" -eq 14 ] || [ "$#" -eq 15 ]; } && [ "$4" = "$expected" ] ;;
+        auto-iso-read) [ "$#" -eq 6 ] || [ "$#" -eq 12 ] || [ "$#" -eq 14 ] || [ "$#" -eq 15 ] ;;
         shutter) [ "$#" -eq 10 ] && [ "$3" = "$expected" ] ;;
         shutter-read) [ "$#" -eq 10 ] ;;
       esac || { echo "$bridge readback mismatch" >&2; exit 70; }

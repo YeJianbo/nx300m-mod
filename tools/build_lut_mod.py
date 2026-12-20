@@ -19,21 +19,37 @@ def build(include_diagnostics=False):
     module = PROJECT / 'outputs/firmware-runtime/lut_port.so'
     engine = PROJECT / 'outputs/metol/lut_engine.arm'
     ui = PROJECT / 'outputs/metol/nxui.arm'
+    body_status = PROJECT / 'outputs/metol/body_status_probe.arm'
     remote = PROJECT / 'outputs/metol/remote/nx-remote-controller.arm'
     live_loader = PROJECT / 'outputs/deployment/lut-live-loader/lut_live_loader.arm'
     blob = PROJECT / 'outputs/deployment/lut-live-loader/lut_ram_blob.bin'
-    dependencies = {path.name: arm_elf(path) for path in (module, engine, ui, remote, live_loader)}
+    dependencies = {path.name: arm_elf(path) for path in (module, engine, ui, body_status, remote, live_loader)}
+    ui_sources = sorted(str(path.relative_to(PROJECT))
+                        for path in (PROJECT / 'mod/metol').rglob('*')
+                        if path.is_file() and path.suffix in ('.c', '.h'))
+    for reference in (PROJECT / 'mod/metol/nxui_model.c',
+                      PROJECT / 'work/reference/metol/test_server/nxui/nxui_model.c',
+                      PROJECT / 'work/reference/metol/test_server/nxui/nxui_services.c'):
+        if reference.is_file():
+            relative = str(reference.relative_to(PROJECT))
+            if relative not in ui_sources:
+                ui_sources.append(relative)
     # A packaged old binary must not silently lag the current adapter/backend.
     for binary, sources in (
         (module, ('runtime/lut_port.c', 'mod/metol/mod_paths.h')),
         (engine, ('mod/metol/lut_engine.c', 'mod/metol/lut_engine_shared.h', 'mod/metol/lut_blend_cache.h', 'mod/metol/factory_lut.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'mod/metol/mod_paths.h')),
-        (ui, ('mod/metol/nxui.c', 'mod/metol/nxui_ximage.h', 'mod/metol/panel_input.h')),
+        (ui, tuple(ui_sources)),
+        (body_status, ('mod/metol/remote/body_status_probe.c', 'mod/metol/remote/body_status.h')),
         (live_loader, ('runtime/lut_live_loader.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/live_loader_core.h', 'tools/build_lut_live_loader.py')),
         (blob, ('runtime/lut_ram_blob.c', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h', 'runtime/lut_ram_blob.ld', 'tools/build_lut_ram_blob.py')),
         (remote, ('mod/metol/remote/remote.c', 'mod/metol/remote/nv12_jpeg.h',
                   'mod/metol/remote/jpeg8/jpeglib.h', 'mod/metol/remote/jpeg8/jmorecfg.h',
                   'mod/metol/remote/jpeg8/jconfig.h', 'mod/metol/remote/jpeg8/jerror.h',
                   'mod/metol/remote/liveview.js',
+                  'mod/metol/remote/body_status.h', 'mod/metol/remote/rec_key.h', 'mod/metol/remote/rec_gesture.h',
+                  'mod/metol/remote/http_auth.h', 'mod/metol/remote/look_import.h',
+                  'mod/metol/remote/looks.h', 'mod/metol/remote/system_time.h',
+                  'mod/metol/remote/wire_json.h', 'mod/metol/nx_atomic_write.h',
                   'mod/metol/lut_engine_shared.h', 'runtime/lut_ram_blob.h', 'runtime/lut_ram_blob_build.h')),
     ):
         if any((PROJECT / source).stat().st_mtime_ns > binary.stat().st_mtime_ns for source in sources):
@@ -60,7 +76,21 @@ def build(include_diagnostics=False):
         shutil.copyfile(lcd_capture, root / 'lib/lcd-capture.so')
     shutil.copyfile(engine, root / 'bin/lut_engine.arm')
     shutil.copyfile(ui, root / 'bin/nxui.arm')
+    shutil.copyfile(body_status, root / 'bin/body_status_probe.arm')
     shutil.copyfile(remote, root / 'bin/nx-remote-controller.arm')
+    # Feature payloads dispatched by mfw-panel-actions.sh (I01/I02/K01/N01/
+    # V01-V05/E02). The menu-only upgrade zip keeps its old format and does
+    # not carry these; they ship only with the complete bundle.
+    for source, staged in (
+        ('outputs/focus-ctl/focus_ctl.arm', 'bin/focus_ctl.arm'),
+        ('outputs/controls/back-focus-ram/back_focus_ram.arm', 'bin/back_focus_ram.arm'),
+        ('outputs/metol/interval_shutter.arm', 'bin/interval_shutter.arm'),
+        ('outputs/controls/view-assist/view_assist.arm', 'bin/view_assist.arm'),
+        ('outputs/controls/shutter-safe-ram/shutter_safe_ram.arm', 'bin/shutter_safe_ram.arm'),
+        ('outputs/controls/auto-iso-ram/auto_iso_ram.arm', 'bin/auto_iso_ram.arm'),
+        ('outputs/controls/high-iso-nr-ram/high_iso_nr_ram.arm', 'bin/high_iso_nr_ram.arm'),
+    ):
+        shutil.copyfile(PROJECT / source, root / staged)
     shutil.copyfile(PROJECT / 'outputs/controls/ram-asset-verify/ram_asset_verify.arm', root / 'bin/ram_asset_verify.arm')
     shutil.copyfile(PROJECT / 'outputs/controls/settings-runtime/settings_runtime.arm', root / 'bin/settings_runtime.arm')
     shutil.copyfile(live_loader, root / 'bin/lut_live_loader.arm')
@@ -78,6 +108,14 @@ def build(include_diagnostics=False):
                          ('mod/deployment/mfw/lut-cycle.sh', 'lut-cycle.sh'),
                          ('mod/deployment/mfw/lut-panel.sh', 'lut-panel.sh'),
                          ('mod/deployment/mfw/panel.sh', 'mfw-panel.sh'),
+                         ('mod/deployment/mfw/interval.sh', 'mfw-interval.sh'),
+                         ('mod/deployment/mfw/interval_power.sh', 'mfw-interval-power.sh'),
+                         ('mod/deployment/mfw/rec-key.sh', 'mfw-rec-key.sh'),
+                         ('mod/deployment/mfw/back-focus-control.sh', 'mfw-back-focus-control.sh'),
+                         ('mod/deployment/mfw/view-assist.sh', 'view-assist.sh'),
+                         ('mod/deployment/mfw/shutter-safe-control.sh', 'shutter-safe-control.sh'),
+                         ('mod/deployment/mfw/auto-iso-control.sh', 'auto-iso-control.sh'),
+                         ('mod/deployment/mfw/high-iso-nr-control.sh', 'high-iso-nr-control.sh'),
                          ('mod/deployment/mfw/fonts.conf.in', 'fonts/fonts.conf.in'),
                          ('mod/deployment/gui_looks.NX300M', 'gui_looks.NX300M'),
                          ('docs/LUT_MOD.md', 'LUT_MOD.md'),
@@ -119,13 +157,21 @@ def build(include_diagnostics=False):
             raise ValueError(f'Invalid or missing connected-service asset: {name}')
     runtime_files = set(baseline) | {'lut-panel.sh', 'lut-load.sh', 'lut-cycle.sh', 'gui_looks.NX300M', 'bin/lut_engine.arm', 'bin/lut_live_loader.arm', 'lib/lut_ram_blob.bin', 'fonts/mfw-font.charset'}
     runtime_files.add('bin/ram_asset_verify.arm')
+    runtime_files.add('bin/body_status_probe.arm')
     # The sleep guard is launched by nxui as <service>/bin/settings_runtime.arm.
     runtime_files.add('bin/settings_runtime.arm')
+    runtime_files.update({'mfw-interval.sh', 'mfw-interval-power.sh', 'mfw-rec-key.sh', 'mfw-back-focus-control.sh', 'bin/back_focus_ram.arm',
+                          'view-assist.sh', 'shutter-safe-control.sh', 'auto-iso-control.sh', 'high-iso-nr-control.sh',
+                          'bin/focus_ctl.arm',
+                          'bin/interval_shutter.arm', 'bin/view_assist.arm',
+                          'bin/shutter_safe_ram.arm', 'bin/auto_iso_ram.arm', 'bin/high_iso_nr_ram.arm'})
     runtime_files.update(compatibility_images)
     runtime_files.update(path.relative_to(root).as_posix() for path in (root / 'web_root').rglob('*') if path.is_file())
     (root / 'runtime-files.list').write_text(''.join(name + '\n' for name in sorted(runtime_files)), encoding='ascii', newline='\n')
     syntax_checks = []
-    for name in ('lut-load.sh', 'lut-panel.sh', 'lut-cycle.sh', 'mfw-panel.sh'):
+    for name in ('lut-load.sh', 'lut-panel.sh', 'lut-cycle.sh', 'mfw-panel.sh',
+                 'mfw-interval.sh', 'mfw-interval-power.sh', 'mfw-rec-key.sh', 'mfw-back-focus-control.sh',
+                 'view-assist.sh', 'shutter-safe-control.sh', 'auto-iso-control.sh', 'high-iso-nr-control.sh'):
         guest_script = wsl_path(root / name)
         syntax = subprocess.run(['wsl.exe', '-d', 'Debian', '-e', '/bin/sh', '-n', guest_script], capture_output=True)
         if syntax.returncode:

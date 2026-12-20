@@ -47,6 +47,8 @@ static int session_initialize(void) {
     a.trywait=c->api.trywait; a.post=c->api.post; a.open=session_open; a.close=session_close;
     a.tid=session_tid; a.ms=session_ms; a.wait=session_wait; a.wake=session_wake;
     nx_ips_init(&s->session,&a);
+    /* Lock protocol must stay fixed until the resident session is gone. */
+    s->session.legacy=c->capture_legacy&(NX_IPS_LEGACY_LOCK|NX_IPS_LEGACY_WAKE|NX_IPS_LEGACY_CLOCK);
     s->ipcs.api.open=preview_open;
     put(&s->session_initialized,2); return 0;
 }
@@ -103,19 +105,22 @@ static void capture_owner_free(struct nx_sfr_capture_owner *o) {
 }
 /* Record call count, cumulative ms and max ms once per stop/B2Y/start/refresh
  * boundary without touching per-frame fast paths. */
-static void record_elapsed_ms(unsigned start,unsigned *calls,unsigned *total_ms,unsigned *max_ms) {
+static unsigned record_elapsed_ms(unsigned start,unsigned *calls,unsigned *total_ms,unsigned *max_ms) {
     if(calls) __sync_fetch_and_add(calls,1);
-    unsigned ms=session_ms()-start;
+    unsigned end=session_ms();
+    if(!start||!end)return 0;
+    unsigned ms=end-start;
     if(ms) {
         __sync_fetch_and_add(total_ms,ms);
         unsigned prev;
         while(ms>(prev=__atomic_load_n(max_ms,__ATOMIC_ACQUIRE))&&
               !__sync_bool_compare_and_swap(max_ms,prev,ms)) {}
     }
+    return end;
 }
 /* Record drain frequency, active waits and millisecond latency once per
  * stop/B2Y boundary so device status/diag-export exposes real contention cost. */
-static int drain_observed(struct nx_sfr_runtime *s,unsigned *calls,unsigned *waits,
+static int drain_observed(struct nx_sfr_runtime *s,int capture,unsigned *calls,unsigned *waits,
                           unsigned *total_ms,unsigned *max_ms) {
     struct nx_ips *p=&s->session;
     unsigned st=__atomic_load_n(&p->state,__ATOMIC_ACQUIRE);
@@ -124,7 +129,8 @@ static int drain_observed(struct nx_sfr_runtime *s,unsigned *calls,unsigned *wai
         st==NX_IPS_OPENING||st==NX_IPS_DRAINING;
     if(might_wait) __sync_fetch_and_add(waits,1);
     unsigned start=session_ms();
-    int rc=nx_ips_drain(p,750);
+    int rc=capture&&!(nx_sfr_config.capture_legacy&NX_SFR_LEGACY_HANDOFF)?
+           nx_ips_capture_drain(p,750):nx_ips_drain(p,750);
     record_elapsed_ms(start,calls,total_ms,max_ms);
     return rc;
 }
@@ -141,8 +147,8 @@ int nx_sfr_b2y_open(void *self) {
         if(o->native) { ++o->skipped; leave(); return -16; }
         /* This is BEFORE the original takes +0x44. Prepare is too late. */
         nx_ips_hold(&s->session,NX_IPS_CAPTURE);
-        rc=drain_observed(s,&s->b2y_drain_calls,&s->b2y_drain_waits,&s->b2y_drain_total_ms,&s->b2y_drain_max_ms);
-        if(rc&&rc!=NX_IPS_TIMEOUT) {
+        rc=drain_observed(s,1,&s->b2y_drain_calls,&s->b2y_drain_waits,&s->b2y_drain_total_ms,&s->b2y_drain_max_ms);
+        if(rc&&rc!=NX_IPS_TIMEOUT&&rc!=NX_IPS_RETAINED) {
             ++o->skipped; nx_ips_release(&s->session,NX_IPS_CAPTURE); leave(); return rc;
         }
         /* Stock callers do not test Open's return before Prepare/Operate.
@@ -207,7 +213,7 @@ int nx_sfr_stop(void *self,unsigned state,unsigned flag) {
     if(get(&s->session_initialized)==2&&!was_stopped)
         nx_ips_hold(&s->session,NX_IPS_STREAM);
     if(get(&s->session_initialized)==2) {
-        int rc=drain_observed(s,&s->stop_drain_calls,&s->stop_drain_waits,&s->stop_drain_total_ms,&s->stop_drain_max_ms);
+        int rc=drain_observed(s,0,&s->stop_drain_calls,&s->stop_drain_waits,&s->stop_drain_total_ms,&s->stop_drain_max_ms);
         if(rc) {
             /* BringDownNode/videoStreamOff may retire buffers still used by
              * the in-flight worker. Keep admission stopped and do not enter

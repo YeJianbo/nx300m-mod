@@ -1985,6 +1985,7 @@ class MainWindow(QMainWindow):
         self.backend = backend
         self.checked = None
         self.workers = set()
+        self._busy = False
         self.setWindowTitle('NX300M MOD')
         self.setMinimumSize(1100, 820)
         self.resize(1320, 840)
@@ -2044,9 +2045,9 @@ class MainWindow(QMainWindow):
         self.card_combo.setMinimumWidth(360)
         self.card_combo.currentIndexChanged.connect(self.card_changed)
         header_layout.addWidget(self.card_combo, 1)
-        refresh = QPushButton('刷新设备')
-        refresh.clicked.connect(self.refresh_cards)
-        header_layout.addWidget(refresh)
+        self.refresh_button = QPushButton('刷新设备')
+        self.refresh_button.clicked.connect(self.refresh_cards)
+        header_layout.addWidget(self.refresh_button)
         self.card_status = QLabel('未选择')
         self.card_status.setObjectName('muted')
         header_layout.addWidget(self.card_status)
@@ -2089,10 +2090,13 @@ class MainWindow(QMainWindow):
         cards.setSpacing(14)
         card1 = self._action_card('首次安装', '写入启动入口、运行文件与首装清单。',
                                   '安装 MOD 到存储卡', self.first_install, primary=True)
+        self.first_install_button = card1.button
         card2 = self._action_card('升级维护', '识别已知版本，备份后更新运行文件。',
                                   '检查升级', self.check_upgrade)
+        self.check_upgrade_button = card2.button
         card3 = self._action_card('LUT 工作台', '批量导入、预览、收藏、重命名和删除备份。',
                                   '打开 LUT 工作台', lambda: self.show_page(1))
+        self.lut_page_button = card3.button
         cards.addWidget(card1, 1)
         cards.addWidget(card2, 1)
         cards.addWidget(card3, 1)
@@ -2115,13 +2119,16 @@ class MainWindow(QMainWindow):
         self.upgrade_button.setEnabled(False)
         self.upgrade_button.clicked.connect(self.upgrade)
         actions.addWidget(self.upgrade_button)
-        uninstall = QPushButton('卸载 MOD')
-        uninstall.setObjectName('danger')
-        uninstall.clicked.connect(self.uninstall)
-        actions.addWidget(uninstall)
-        logs = QPushButton('导出排错日志')
-        logs.clicked.connect(self.export_logs)
-        actions.addWidget(logs)
+        self.rollback_button = QPushButton('回滚上次升级')
+        self.rollback_button.clicked.connect(self.rollback_upgrade)
+        actions.addWidget(self.rollback_button)
+        self.uninstall_button = QPushButton('卸载 MOD')
+        self.uninstall_button.setObjectName('danger')
+        self.uninstall_button.clicked.connect(self.uninstall)
+        actions.addWidget(self.uninstall_button)
+        self.logs_button = QPushButton('导出排错日志')
+        self.logs_button.clicked.connect(self.export_logs)
+        actions.addWidget(self.logs_button)
         actions.addStretch()
         panel_layout.addLayout(actions)
         layout.addWidget(panel)
@@ -2153,6 +2160,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(text)
         layout.addStretch()
         layout.addWidget(button)
+        frame.button = button
         return frame
 
     def _diagnostics_page(self):
@@ -2175,6 +2183,8 @@ class MainWindow(QMainWindow):
         return page
 
     def show_page(self, index: int):
+        if self._busy:
+            return
         self.stack.setCurrentIndex(index)
         self.nav_buttons[index].setChecked(True)
         if index == 1:
@@ -2183,6 +2193,8 @@ class MainWindow(QMainWindow):
                 self.lut_workspace.set_card(card, identity)
 
     def refresh_cards(self):
+        if self._busy:
+            return
         previous = self.card_combo.currentData()
         self.card_combo.blockSignals(True)
         self.card_combo.clear()
@@ -2219,6 +2231,8 @@ class MainWindow(QMainWindow):
         return Path(data[0]), data[1]
 
     def card_changed(self):
+        if self._busy:
+            return
         data = self.card_combo.currentData()
         self.checked = None
         self.upgrade_button.setEnabled(False)
@@ -2242,20 +2256,41 @@ class MainWindow(QMainWindow):
         self.lut_workspace.set_card(Path(root), identity)
 
     def _run(self, function, success, busy_text):
+        if self._busy:
+            self.append_log('已有操作正在进行，请等待完成。')
+            return
+        self._set_busy(True)
         self.append_log(busy_text)
         worker = Worker(function)
         worker.setAutoDelete(False)
         self.workers.add(worker)
         worker.signals.result.connect(success)
         worker.signals.error.connect(lambda message: self._task_error(message))
+        worker.signals.finished.connect(lambda: self._set_busy(False))
         worker.signals.finished.connect(lambda worker=worker: self.workers.discard(worker))
         QThreadPool.globalInstance().start(worker)
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        for widget in (self.card_combo, self.refresh_button, self.first_install_button,
+                       self.check_upgrade_button, self.lut_page_button,
+                       self.upgrade_button, self.rollback_button,
+                       self.uninstall_button, self.logs_button):
+            widget.setEnabled(not busy)
+        for index, button in enumerate(self.nav_buttons):
+            button.setEnabled(not busy or index == self.stack.currentIndex())
+        self.lut_workspace.setEnabled(not busy)
+        self.diagnostics.setEnabled(not busy)
+        if not busy:
+            self.upgrade_button.setEnabled(bool(self.checked))
 
     def _task_error(self, message):
         self.append_log('操作失败：' + message)
         QMessageBox.critical(self, '操作失败', message)
 
     def first_install(self):
+        if self._busy:
+            return
         try:
             card, identity = self.selected_card()
             self.backend.prepare_first(card, identity)
@@ -2274,8 +2309,12 @@ class MainWindow(QMainWindow):
         self.append_log('首次安装完成。请安全弹出存储卡，放回相机后开机检查。')
         self.checked = None
         self.upgrade_button.setEnabled(False)
+        card, identity = self.selected_card(required=False)
+        self.lut_workspace.set_card(card, identity)
 
     def check_upgrade(self):
+        if self._busy:
+            return
         try:
             card, identity = self.selected_card()
             self.backend.prepare(card)
@@ -2288,6 +2327,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, '检查未通过', str(error))
 
     def upgrade(self):
+        if self._busy:
+            return
         try:
             card, identity = self.selected_card()
             if not self.checked or (str(card), identity) != self.checked:
@@ -2309,6 +2350,8 @@ class MainWindow(QMainWindow):
         self.append_log(f'升级完成，写入已回读。备份：{backup}')
 
     def uninstall(self):
+        if self._busy:
+            return
         try:
             card, identity = self.selected_card()
         except Exception as error:
@@ -2323,7 +2366,35 @@ class MainWindow(QMainWindow):
                   lambda backup: self.append_log(f'MOD 已从启动入口移除；文件保留在 {backup}。'),
                   '正在卸载 MOD…')
 
+    def rollback_upgrade(self):
+        if self._busy:
+            return
+        try:
+            card, identity = self.selected_card()
+            backup = self.backend.latest_backup()
+            if backup is None:
+                raise ValueError('没有可用的升级备份。')
+        except Exception as error:
+            QMessageBox.critical(self, '无法回滚', str(error))
+            return
+        if QMessageBox.question(
+                self, '回滚上次升级',
+                f'用备份 {backup.name} 恢复 {card}（{identity["serial"]}）？'
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run(lambda: self.backend.restore_backup(card, identity, backup),
+                  lambda restored: self._rollback_done(restored), '正在从备份回滚…')
+
+    def _rollback_done(self, backup):
+        self.checked = None
+        self.upgrade_button.setEnabled(False)
+        self.append_log(f'已从备份回滚并回读：{backup}')
+        card, identity = self.selected_card(required=False)
+        self.lut_workspace.set_card(card, identity)
+
     def export_logs(self):
+        if self._busy:
+            return
         try:
             card, identity = self.selected_card()
         except Exception as error:

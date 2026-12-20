@@ -30,14 +30,146 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.nxwa.nxconnect.NxApp
 import com.nxwa.nxconnect.R
+import com.nxwa.nxconnect.data.GeoTagStore
 import com.nxwa.nxconnect.data.MediaGroup
 import com.nxwa.nxconnect.databinding.ActivityGalleryBinding
 import com.nxwa.nxconnect.net.NxCamera
+import com.nxwa.nxconnect.transfer.CardOrigin
 import com.nxwa.nxconnect.transfer.DownloadQueueSnapshot
 import com.nxwa.nxconnect.transfer.DownloadQueueState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Card source frozen while a directory listing is read, before it is displayed. */
+internal data class FrozenListingSource(
+    val camera: NxCamera,
+    val cameraIdentity: String,
+    val cardId: String?,
+    val probeState: BatchDevelopRuntime.BatchProbeState,
+    val valid: Boolean,
+)
+
+/**
+ * A listing source freezes only when the probes bracketing the read agree:
+ * same support state, and for a supported probe the same card token. A
+ * failed probe or a token change mid-read freezes an invalid source — the
+ * displayed list keeps browsing, but no selection from it may be batched.
+ */
+internal fun freezeListingSource(
+    camera: NxCamera,
+    beforeState: BatchDevelopRuntime.BatchProbeState,
+    beforeCard: String?,
+    afterState: BatchDevelopRuntime.BatchProbeState,
+    afterCard: String?,
+): FrozenListingSource {
+    val valid = beforeState == afterState && when (beforeState) {
+        BatchDevelopRuntime.BatchProbeState.SUPPORTED -> beforeCard == afterCard
+        BatchDevelopRuntime.BatchProbeState.UNSUPPORTED -> true
+        BatchDevelopRuntime.BatchProbeState.FAILED -> false
+    }
+    return FrozenListingSource(
+        camera = camera,
+        cameraIdentity = camera.downloadIdentity,
+        cardId = if (afterState == BatchDevelopRuntime.BatchProbeState.SUPPORTED) afterCard else null,
+        probeState = afterState,
+        valid = valid,
+    )
+}
+
+/** A rebuilt screen may only reuse a restored selection on the frozen source it was made from. */
+internal fun restoredSourceMatches(
+    restoredIdentity: String?,
+    restoredCard: String?,
+    restoredState: BatchDevelopRuntime.BatchProbeState?,
+    restoredValid: Boolean,
+    frozen: FrozenListingSource,
+): Boolean =
+    restoredIdentity == frozen.cameraIdentity && restoredCard == frozen.cardId &&
+        restoredState == frozen.probeState && restoredValid == frozen.valid
+
+/**
+ * Click-time check of a displayed selection against its frozen listing
+ * source: a known frozen token must be re-seen by a supported fresh probe
+ * (loss, failure or a different token all reject); an explicitly
+ * unsupported listing only passes while the probe stays explicitly
+ * unsupported on the same connection.
+ */
+internal fun listingClickFailure(
+    source: FrozenListingSource?,
+    sameInstance: Boolean,
+    identityMatches: Boolean,
+    seenCard: String?,
+    probeState: BatchDevelopRuntime.BatchProbeState,
+): BatchDevelopRuntime.BatchSourceFailure? {
+    if (source == null || !sameInstance || !identityMatches) {
+        return BatchDevelopRuntime.BatchSourceFailure.CAMERA
+    }
+    if (!source.valid) return BatchDevelopRuntime.BatchSourceFailure.CARD
+    if (source.cardId != null) {
+        return if (
+            probeState == BatchDevelopRuntime.BatchProbeState.SUPPORTED && seenCard == source.cardId
+        ) {
+            null
+        } else {
+            BatchDevelopRuntime.BatchSourceFailure.CARD
+        }
+    }
+    if (probeState == BatchDevelopRuntime.BatchProbeState.FAILED) {
+        return BatchDevelopRuntime.BatchSourceFailure.UNVERIFIED
+    }
+    return when (source.probeState) {
+        BatchDevelopRuntime.BatchProbeState.UNSUPPORTED ->
+            if (probeState == BatchDevelopRuntime.BatchProbeState.UNSUPPORTED) null
+            else BatchDevelopRuntime.BatchSourceFailure.CARD
+        BatchDevelopRuntime.BatchProbeState.SUPPORTED ->
+            if (probeState == BatchDevelopRuntime.BatchProbeState.SUPPORTED && seenCard == null) null
+            else BatchDevelopRuntime.BatchSourceFailure.CARD
+        BatchDevelopRuntime.BatchProbeState.FAILED -> BatchDevelopRuntime.BatchSourceFailure.CARD
+    }
+}
+
+/** Card basis of a frozen listing, for ordinary downloads (batch develop keeps its own gate). */
+internal fun frozenCardOrigin(source: FrozenListingSource): CardOrigin = when {
+    source.cardId != null -> CardOrigin.BOUND
+    !source.valid -> CardOrigin.UNKNOWN
+    source.probeState == BatchDevelopRuntime.BatchProbeState.UNSUPPORTED -> CardOrigin.UNSUPPORTED
+    source.probeState == BatchDevelopRuntime.BatchProbeState.SUPPORTED -> CardOrigin.TOKENLESS
+    else -> CardOrigin.UNKNOWN
+}
+
+/** Ordinary-download binding to the frozen displayed listing; never the mutable card cache. */
+internal fun listingDownloadSource(source: FrozenListingSource?): MediaDownloads.DownloadSource? =
+    source?.let {
+        MediaDownloads.DownloadSource(
+            camera = it.camera,
+            cameraIdentity = it.cameraIdentity,
+            cardIdentity = it.cardId,
+            cardOrigin = frozenCardOrigin(it),
+            valid = it.valid,
+        )
+    }
+
+/**
+ * Whether a committing listing may keep the selection made on the previous
+ * displayed list: only the same frozen source (identity, token, probe state
+ * and validity) keeps it. A cross-source or invalid commit, or a commit
+ * flagged by a restored-source mismatch, clears the old selection instead.
+ */
+internal fun listingCommitKeepsSelection(
+    previous: FrozenListingSource?,
+    snapshot: FrozenListingSource,
+    clearsSelection: Boolean,
+): Boolean {
+    if (clearsSelection || !snapshot.valid) return false
+    if (previous == null) return true
+    return previous.cameraIdentity == snapshot.cameraIdentity &&
+        previous.cardId == snapshot.cardId &&
+        previous.probeState == snapshot.probeState &&
+        previous.valid == snapshot.valid
+}
 
 /** Camera browsing with platform app-bar scrolling and grouped photo rows. */
 class GalleryActivity : AppCompatActivity() {
@@ -55,6 +187,14 @@ class GalleryActivity : AppCompatActivity() {
     private var loading = false
     private var loaded = false
     private var pendingRestore: Bundle? = null
+    private var listingSource: FrozenListingSource? = null
+    private var pendingListingSource: FrozenListingSource? = null
+    private var pendingListingClearsSelection = false
+    private var hasRestoredListingSource = false
+    private var restoredListingIdentity: String? = null
+    private var restoredListingCard: String? = null
+    private var restoredListingState: BatchDevelopRuntime.BatchProbeState? = null
+    private var restoredListingValid = false
     private var appBarFraction = 0f
     private var appBarOffset = 0
     private var compactHeader = false
@@ -67,6 +207,16 @@ class GalleryActivity : AppCompatActivity() {
 
     private val photoPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) {
         LensMetadata.editCopies(this, it)
+    }
+    // Request coarse+fine together: on Android 12+ a fine-only request can be
+    // downgraded to approximate-only, which must still enable the track.
+    private val locationPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) {
+        if (GeoTagStore.hasPermission(this)) {
+            GeoTagStore.enable(this)
+            Toast.makeText(this, "照片定位已开启", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "定位未开启", Toast.LENGTH_SHORT).show()
+        }
     }
     private val viewerLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == RESULT_OK && requireBrowsingCamera() != null) load()
@@ -116,6 +266,18 @@ class GalleryActivity : AppCompatActivity() {
         }
 
         pendingRestore = savedInstanceState
+        if (
+            savedInstanceState?.getBoolean("gallerySourcePresent") == true &&
+                !savedInstanceState.getStringArrayList("gallerySelection").isNullOrEmpty()
+        ) {
+            hasRestoredListingSource = true
+            restoredListingIdentity = savedInstanceState.getString("gallerySourceIdentity")
+            restoredListingCard = savedInstanceState.getString("gallerySourceCard")
+            restoredListingState = savedInstanceState.getString("gallerySourceState")?.let {
+                runCatching { BatchDevelopRuntime.BatchProbeState.valueOf(it) }.getOrNull()
+            }
+            restoredListingValid = savedInstanceState.getBoolean("gallerySourceValid")
+        }
         tab = savedInstanceState?.getInt("galleryTab", 0)?.coerceIn(0, 2) ?: 0
         folder = savedInstanceState?.getString("galleryFolder")
         query = savedInstanceState?.getString("galleryQuery").orEmpty()
@@ -178,22 +340,69 @@ class GalleryActivity : AppCompatActivity() {
                 Toast.makeText(this, "所选项目中没有可编辑的 JPEG 或 SRW 照片", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            val sourceForDownload = listingDownloadSource(listingSource)
             LensMetadata.prompt(this, selected.size) { metadata ->
                 if (NxApp.camera !== camera) {
                     Toast.makeText(this, "相机连接已改变，请重新编辑", Toast.LENGTH_SHORT).show()
                     return@prompt
                 }
-                selected.forEach { PhotoEdits.update(this, it, metadata) }
-                MediaDownloads.choose(this, selected) { files, _ ->
+                // Edits land only under the source frozen at selection time: a
+                // card swapped while this prompt was open cannot claim them,
+                // and the choose() fresh check below still gates the download.
+                val editScope = sourceForDownload?.let { PhotoEdits.scope(it) }
+                selected.forEach { PhotoEdits.update(this, it, metadata, editScope) }
+                MediaDownloads.choose(this, selected, sourceForDownload) { files, _ ->
                     if (NxApp.camera !== camera) {
                         Toast.makeText(this, "修改已保存在本地，请重连后下载", Toast.LENGTH_SHORT).show()
                         return@choose
                     }
                     // Read each file's merged edits; a shared override would discard earlier adjustments.
-                    MediaDownloads.startDownload(this, camera, files, null, selected)
-                    mediaAdapter.clearSelection()
-                    renderSelection()
-                    Toast.makeText(this, "已加入下载队列，镜头信息将写入副本", Toast.LENGTH_SHORT).show()
+                    if (MediaDownloads.startDownload(this, camera, files, null, selected, sourceForDownload)) {
+                        mediaAdapter.clearSelection()
+                        renderSelection()
+                        Toast.makeText(this, "已加入下载队列，镜头信息将写入副本", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        b.btnBatchDevelop.setOnClickListener {
+            val camera = requireBrowsingCamera() ?: return@setOnClickListener
+            val srwGroups = mediaAdapter.selectedEntries().filter { group -> group.files.any { it.ext == "srw" } }
+            if (srwGroups.isEmpty()) {
+                Toast.makeText(this, "所选项目中没有 SRW", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val source = listingSource
+            if (source == null) {
+                Toast.makeText(this, "来源已改变，请重新选择照片", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val button = b.btnBatchDevelop
+            button.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val (probeState, seenCard) = probeListingCard(camera)
+                    ensureActive()
+                    if (requireBrowsingCamera() !== camera) return@launch
+                    val failure = listingClickFailure(
+                        source = source,
+                        sameInstance = source.camera === camera,
+                        identityMatches = camera.downloadIdentity == source.cameraIdentity,
+                        seenCard = seenCard,
+                        probeState = probeState,
+                    )
+                    if (failure != null) {
+                        Toast.makeText(this@GalleryActivity, "来源已改变，请重新选择照片", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    val session = com.nxwa.nxconnect.data.ViewerSessions.createBound(srwGroups, camera, source.cardId)
+                    startActivity(
+                        Intent(this@GalleryActivity, BatchDevelopActivity::class.java)
+                            .putExtra(BatchDevelopActivity.EXTRA_SESSION, session),
+                    )
+                } finally {
+                    button.isEnabled = true
                 }
             }
         }
@@ -201,12 +410,14 @@ class GalleryActivity : AppCompatActivity() {
         b.btnDownload.setOnClickListener {
             val camera = requireBrowsingCamera() ?: return@setOnClickListener
             val selectedGroups = mediaAdapter.selectedEntries()
-            MediaDownloads.choose(this, selectedGroups) { files, metadata ->
+            val sourceForDownload = listingDownloadSource(listingSource)
+            MediaDownloads.choose(this, selectedGroups, sourceForDownload) { files, metadata ->
                 if (requireBrowsingCamera() !== camera) return@choose
-                MediaDownloads.startDownload(this, camera, files, metadata, selectedGroups)
-                mediaAdapter.clearSelection()
-                renderSelection()
-                Toast.makeText(this, "已加入下载队列", Toast.LENGTH_SHORT).show()
+                if (MediaDownloads.startDownload(this, camera, files, metadata, selectedGroups, sourceForDownload)) {
+                    mediaAdapter.clearSelection()
+                    renderSelection()
+                    Toast.makeText(this, "已加入下载队列", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -256,6 +467,14 @@ class GalleryActivity : AppCompatActivity() {
             outState.putParcelable("galleryScroll", b.list.layoutManager?.onSaveInstanceState())
             outState.putBoolean("gallerySelecting", mediaAdapter.selectionMode)
             outState.putStringArrayList("gallerySelection", ArrayList(mediaAdapter.selected))
+            val src = listingSource
+            outState.putBoolean("gallerySourcePresent", src != null)
+            if (src != null) {
+                outState.putString("gallerySourceIdentity", src.cameraIdentity)
+                outState.putString("gallerySourceCard", src.cardId)
+                outState.putString("gallerySourceState", src.probeState.name)
+                outState.putBoolean("gallerySourceValid", src.valid)
+            }
         }
         super.onSaveInstanceState(outState)
     }
@@ -443,6 +662,27 @@ class GalleryActivity : AppCompatActivity() {
         }
     }
 
+    /** Fresh probe outcome as values; the camera's mutable card cache is never the freeze basis. */
+    private suspend fun probeListingCard(
+        camera: NxCamera,
+    ): Pair<BatchDevelopRuntime.BatchProbeState, String?> {
+        var state = BatchDevelopRuntime.BatchProbeState.SUPPORTED
+        var card: String? = null
+        try {
+            val snapshot = camera.mediaChanges()
+            if (snapshot == null) {
+                state = BatchDevelopRuntime.BatchProbeState.UNSUPPORTED
+            } else {
+                card = snapshot.cardId
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            state = BatchDevelopRuntime.BatchProbeState.FAILED
+        }
+        return state to card
+    }
+
     private fun load() {
         if (loading) return
         val camera = requireBrowsingCamera() ?: return
@@ -452,12 +692,30 @@ class GalleryActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             try {
+                val (beforeState, beforeCard) = probeListingCard(camera)
+                if (requireBrowsingCamera() !== camera) return@launch
                 val result = withContext(Dispatchers.IO) {
                     val names = camera.listFolders()
                     val files = names.flatMap { camera.listMedia(it) }
                     names to MediaGroup.group(files).sortedByDescending { it.key }
                 }
                 if (requireBrowsingCamera() !== camera) return@launch
+                val (afterState, afterCard) = probeListingCard(camera)
+                if (requireBrowsingCamera() !== camera) return@launch
+                val frozen = freezeListingSource(camera, beforeState, beforeCard, afterState, afterCard)
+                pendingListingClearsSelection = false
+                if (hasRestoredListingSource) {
+                    hasRestoredListingSource = false
+                    if (
+                        !restoredSourceMatches(
+                            restoredListingIdentity, restoredListingCard,
+                            restoredListingState, restoredListingValid, frozen,
+                        )
+                    ) {
+                        pendingListingClearsSelection = true
+                    }
+                }
+                pendingListingSource = frozen
                 folders = result.first
                 all = result.second
                 loaded = true
@@ -498,8 +756,22 @@ class GalleryActivity : AppCompatActivity() {
         }
         b.list.setPadding(if (albums) dp(8) else 0, headerContentPadding(), if (albums) dp(8) else 0, listBottomPadding())
         val targetAdapter: RecyclerView.Adapter<*> = if (albums) folderAdapter else mediaAdapter
+        val sourceForSubmit = pendingListingSource
+        val clearsForSubmit = pendingListingClearsSelection
         val onCommitted: () -> Unit = committed@{
             if (b.list.adapter !== targetAdapter) return@committed
+            var keepSelection = true
+            if (sourceForSubmit != null) {
+                keepSelection = listingCommitKeepsSelection(listingSource, sourceForSubmit, clearsForSubmit)
+                listingSource = sourceForSubmit
+                if (pendingListingSource === sourceForSubmit) pendingListingClearsSelection = false
+                if (!keepSelection) {
+                    if (::dragSelection.isInitialized) dragSelection.stop()
+                    mediaAdapter.clearSelection()
+                    pendingRestore = null
+                    renderSelection()
+                }
+            }
             if (animateContent) {
                 b.list.scrollToPosition(0)
                 b.list.animate().cancel()
@@ -509,7 +781,7 @@ class GalleryActivity : AppCompatActivity() {
                     b.list.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(PathInterpolator(.22f, .25f, 0f, 1f)).start()
                 } else { b.list.alpha = 1f; b.list.translationY = 0f }
             }
-            restoreBrowsingState()
+            if (keepSelection) restoreBrowsingState()
         }
 
         if (albums) {
@@ -576,6 +848,7 @@ class GalleryActivity : AppCompatActivity() {
         searchAction.isVisible = !selecting
         menuAction.isVisible = !selecting
         b.btnDownload.isEnabled = count > 0
+        b.btnBatchDevelop.isEnabled = mediaAdapter.selectedEntries().any { group -> group.files.any { it.ext == "srw" } }
         b.btnBatchLens.isEnabled = count > 0
         val allSelected = count > 0 && count == mediaAdapter.mediaCount
         b.selectAllControl.isEnabled = mediaAdapter.mediaCount > 0
@@ -711,6 +984,20 @@ class GalleryActivity : AppCompatActivity() {
             },
             "刷新照片" to { load() },
             "批量补充镜头源信息" to { photoPicker.launch(arrayOf("image/jpeg")) },
+            (if (GeoTagStore(this).isEnabled()) "照片定位：开" else "照片定位：关") to {
+                if (GeoTagStore(this).isEnabled()) {
+                    GeoTagStore.disable(this)
+                    Toast.makeText(this, "照片定位已关闭", Toast.LENGTH_SHORT).show()
+                } else if (GeoTagStore.hasPermission(this)) {
+                    GeoTagStore.enable(this)
+                    Toast.makeText(this, "照片定位已开启", Toast.LENGTH_SHORT).show()
+                } else {
+                    locationPermission.launch(arrayOf(
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                    ))
+                }
+            },
             "远程拍摄遥控" to { startActivity(Intent(this, RemoteActivity::class.java)) },
             "连接与外观设置" to { finish() }
         ))
@@ -720,9 +1007,11 @@ class GalleryActivity : AppCompatActivity() {
     private fun openViewer(group: MediaGroup) {
         val camera = requireBrowsingCamera() ?: return
         if (!group.isImage) {
-            MediaDownloads.choose(this, listOf(group)) { files, metadata ->
-                if (requireBrowsingCamera() === camera) {
-                    MediaDownloads.startDownload(this, camera, files, metadata, listOf(group))
+            val sourceForDownload = listingDownloadSource(listingSource)
+            MediaDownloads.choose(this, listOf(group), sourceForDownload) { files, metadata ->
+                if (requireBrowsingCamera() === camera &&
+                    MediaDownloads.startDownload(this, camera, files, metadata, listOf(group), sourceForDownload)
+                ) {
                     Toast.makeText(this, "已加入下载队列", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -731,7 +1020,14 @@ class GalleryActivity : AppCompatActivity() {
         val images = mediaAdapter.currentList.filter { it.isImage }
         val index = images.indexOfFirst { it.key == group.key }
         if (index < 0) return
-        val session = com.nxwa.nxconnect.data.ViewerSessions.create(images)
+        val frozen = listingSource
+        val session = if (frozen != null) {
+            com.nxwa.nxconnect.data.ViewerSessions.createBound(
+                images, camera, frozen.cardId, frozenCardOrigin(frozen), frozen.valid,
+            )
+        } else {
+            com.nxwa.nxconnect.data.ViewerSessions.create(images)
+        }
         try {
             viewerLauncher.launch(
                 Intent(this, ViewerActivity::class.java)

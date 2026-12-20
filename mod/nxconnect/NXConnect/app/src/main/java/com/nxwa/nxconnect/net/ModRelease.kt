@@ -46,6 +46,14 @@ object ModRelease {
         val replaces: Map<String, List<String>>,
         val payload: Map<String, String>,
         val menuSha256: String,
+        /** replaces 条目里出现过 JSON null 的文件：卡上可以不存在（基线尚未引入该文件）。 */
+        val replacesAllowAbsent: Set<String> = emptySet(),
+        /** 清单声明的 runtime_helpers；清单未声明（含显式 null）为 null，与 update_release_card.py 的 .get 语义一致。 */
+        val runtimeHelpers: List<String>? = null,
+        val model: String? = null,
+        val firmware: String? = null,
+        /** 负载字节（目标卡上路径 -> 内容），供 OTG 升级写入；检查摘要后保留。 */
+        val payloadBytes: Map<String, ByteArray> = emptyMap(),
     ) {
         val summary: String get() = buildString {
             append("升级包版本：$version\n")
@@ -155,19 +163,36 @@ object ModRelease {
         }
         if (requires.isEmpty()) throw NxException("升级清单没有基线文件，无法确认适用版本")
         val replaces = LinkedHashMap<String, List<String>>()
+        val allowAbsent = HashSet<String>()
         MiniJson.obj(root["replaces"])?.forEach { (name, value) ->
             validateTarget(name)
-            val accepted = MiniJson.stringList(value).map { hash ->
-                parseDigest(hash) ?: throw NxException("替换清单摘要无效：$name")
+            val items = MiniJson.arr(value) ?: throw NxException("替换清单无效：$name")
+            val accepted = items.mapNotNull { item ->
+                if (item == null) {
+                    allowAbsent += name
+                    null
+                } else {
+                    parseDigest(item as? String ?: throw NxException("替换清单摘要无效：$name"))
+                        ?: throw NxException("替换清单摘要无效：$name")
+                }
             }
-            if (accepted.isEmpty()) throw NxException("替换清单为空：$name")
+            if (accepted.isEmpty() && name !in allowAbsent) throw NxException("替换清单为空：$name")
             replaces[name] = accepted
         }
+        val runtimeHelpers: List<String>? = if (!root.containsKey("runtime_helpers")) {
+            null
+        } else {
+            val items = MiniJson.arr(root["runtime_helpers"])
+            if (items == null || items.any { it !is String }) emptyList()
+            else MiniJson.stringList(root["runtime_helpers"])
+        }
         val payload = LinkedHashMap<String, String>()
+        val payloadBytes = LinkedHashMap<String, ByteArray>()
         if (schema == 1) {
             val data = assets["payload/nxui.arm"] ?: throw NxException("升级包缺少菜单负载")
             if (sha256(data) != menuSha) throw NxException("菜单负载与清单摘要不一致")
             payload["nx300m-mod/bin/nxui.arm"] = menuSha
+            payloadBytes["nx300m-mod/bin/nxui.arm"] = data
         } else {
             MiniJson.obj(root["payload"])?.forEach { (name, value) ->
                 validateTarget(name)
@@ -179,13 +204,21 @@ object ModRelease {
                 val data = assets[asset] ?: throw NxException("升级包缺少负载：$asset")
                 if (sha256(data) != expected) throw NxException("负载校验失败：$name")
                 payload[name] = expected
+                payloadBytes[name] = data
             }
-            val menu = payload["nx300m-mod/bin/nxui.arm"]?.let { assets["payload/nxui.arm"] }
+            // 菜单负载按清单声明的 asset 取（发行包为 payload/bin/nxui.arm；
+            // schema 1 的扁平 payload/nxui.arm 只在上分支出现）。
+            val menu = payloadBytes["nx300m-mod/bin/nxui.arm"]
             if (payload.isEmpty() || menu == null || sha256(menu) != menuSha) {
                 throw NxException("升级包菜单负载不完整")
             }
         }
-        return Package(version, schema, requires, replaces, payload, menuSha)
+        return Package(
+            version, schema, requires, replaces, payload, menuSha,
+            allowAbsent, runtimeHelpers,
+            MiniJson.str(root, "model"), MiniJson.str(root, "firmware"),
+            payloadBytes,
+        )
     }
 
     private fun validateTarget(name: String) {

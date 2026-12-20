@@ -53,6 +53,26 @@ static int admission_file_hash_path(int,unsigned,const char *,const char *);
 #include "live_loader_core.h"
 #include "smartfilter_admission_cache.h"
 
+/* Scan the whole table for uniqueness, but read consecutive relocations
+ * together. The two stock tables contain 4,570 eight-byte entries. */
+static int unique_relocation(struct image *iq,uint32_t addr,unsigned bytes,
+                             uint32_t slot,unsigned type,uint32_t *symbol) {
+    Elf32_Rel entries[256];
+    int found=0;
+    if(!addr||!bytes||bytes%sizeof entries[0]||addr>UINT32_MAX-(bytes-1))return 0;
+    while(bytes){
+        unsigned n=bytes<sizeof entries?bytes:sizeof entries;
+        if(!file_vaddr(iq,entries,n,addr))return 0;
+        for(unsigned i=0;i<n/sizeof entries[0];i++){
+            if(entries[i].r_offset!=slot)continue;
+            if(found||ELF32_R_TYPE(entries[i].r_info)!=type)return 0;
+            *symbol=ELF32_R_SYM(entries[i].r_info);
+            found=1;
+        }
+        addr+=n;bytes-=n;
+    }
+    return found;
+}
 static int dynamic_abi(struct image *iq) {
     uint32_t rel=0,nrel=0,drel=0,ndrel=0,sym=0,str=0;int ended=0;
     for(unsigned i=0;i<iq->eh.e_phnum;i++)if(iq->ph[i].p_type==PT_DYNAMIC){
@@ -65,21 +85,16 @@ static int dynamic_abi(struct image *iq) {
             if(d.d_tag==DT_RELSZ)ndrel=d.d_un.d_val;
             if(d.d_tag==DT_SYMTAB)sym=d.d_un.d_ptr;
             if(d.d_tag==DT_STRTAB)str=d.d_un.d_ptr;}}
-    if(!ended||!rel||!nrel||nrel%sizeof(Elf32_Rel)||nrel>65536||!sym||!str)return 0;
-    unsigned found=0;
-    for(unsigned i=0;i<nrel/sizeof(Elf32_Rel);i++){Elf32_Rel r;if(!file_vaddr(iq,&r,sizeof r,rel+i*sizeof r))return 0;
-        if(r.r_offset==0x3c2ab4){Elf32_Sym s;char name[12];
-            if(ELF32_R_TYPE(r.r_info)!=R_ARM_JUMP_SLOT || !file_vaddr(iq,&s,sizeof s,sym+ELF32_R_SYM(r.r_info)*sizeof s)||
-               !file_vaddr(iq,name,sizeof name,str+s.st_name)||memcmp(name,"ipcs_3d_lut",12))return 0;
-            found++;}}
-    if(!drel||!ndrel||ndrel%sizeof(Elf32_Rel)||ndrel>1024*1024)return 0;
-    unsigned vfound=0;
-    for(unsigned i=0;i<ndrel/sizeof(Elf32_Rel);i++){Elf32_Rel r;if(!file_vaddr(iq,&r,sizeof r,drel+i*sizeof r))return 0;
-        if(r.r_offset==0x3bfd08){Elf32_Sym s;char name[34];
-            if(ELF32_R_TYPE(r.r_info)!=R_ARM_ABS32 || !file_vaddr(iq,&s,sizeof s,sym+ELF32_R_SYM(r.r_info)*sizeof s)||
-               s.st_value!=0x350dc0 || !file_vaddr(iq,name,sizeof name,str+s.st_name)||memcmp(name,"_ZN17CIpcParameterNode6UpdateEPv",32))return 0;
-            vfound++;}}
-    uint32_t value;return found==1 && vfound==1 && file_vaddr(iq,&value,4,0x3bfd08) && value==0;
+    if(!ended||!sym||!str||nrel>65536||ndrel>1024*1024)return 0;
+    uint32_t index,value;
+    Elf32_Sym s;char name[32];
+    if(!unique_relocation(iq,rel,nrel,0x3c2ab4,R_ARM_JUMP_SLOT,&index)||
+       !file_vaddr(iq,&s,sizeof s,sym+index*sizeof s)||
+       !file_vaddr(iq,name,12,str+s.st_name)||memcmp(name,"ipcs_3d_lut",12))return 0;
+    if(!unique_relocation(iq,drel,ndrel,0x3bfd08,R_ARM_ABS32,&index)||
+       !file_vaddr(iq,&s,sizeof s,sym+index*sizeof s)||s.st_value!=0x350dc0||
+       !file_vaddr(iq,name,32,str+s.st_name)||memcmp(name,"_ZN17CIpcParameterNode6UpdateEPv",32))return 0;
+    return file_vaddr(iq,&value,4,0x3bfd08) && value==0;
 }
 static int stock_writer_slot(int mem,const struct image *iq,const struct image *udd,uint32_t value) {
     if(value==udd->bias+0x955c8) return 1;
@@ -218,7 +233,7 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
     int rc=3,mem=-1,iq_ok=0,udd_ok=0,libc_ok=0,patched=0,state_written=0;
     const char *stage="process-identity";
     uint32_t owned_region=0,owned_size=0;
-    int mapping_reused=0,already_installed=0,reuse_enabled=0;
+    int mapping_reused=0,already_installed=0,reuse_enabled=0,restore_not_started=0;
     uint32_t restore_prev_a=0,restore_prev_b=0,restore_cache=0;int restore_attempted=0;
     struct image iq={0},udd={0},libc={0};iq.fd=udd.fd=libc.fd=-1;
     struct stopped *main_thread=NULL;
@@ -256,7 +271,10 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
         admission_cache_skipped_bytes,admission_cache_hashed_bytes);
     if(abort_requested)goto done;
     stopped_at=now_ms();
-    if(!attach_all(pid)){fprintf(stderr,"Thread admission/attach failed; no slot write.\n");goto done;}
+    if(!attach_all(pid)){
+        restore_not_started=restoring&&!known&&state.start==start;
+        fprintf(stderr,"Thread admission/attach failed; no slot write.\n");goto done;
+    }
     main_thread=pick_syscall_thread(pid,before,nstops);
     if(!main_thread||!task_identity(pid,pid,&identity)||identity.start!=start||!load_maps(pid))goto done;
     snprintf(path,sizeof path,"/proc/%u/exe",pid);appfd=open(path,O_RDONLY|O_CLOEXEC);
@@ -425,7 +443,9 @@ done:
     if(!detach_all()){clear_markers(pid);fprintf(stderr,"FATAL: not all TIDs detached.\n");return 5;}
     if(stopped_at)fprintf(stderr,"Still target stop window: %llu ms; file verification ran before attach.\n",now_ms()-stopped_at);
     if(known&&!rc){state_path(pid,path,sizeof path);unlink(path);}
-    if(restoring||rc)clear_markers(pid);
+    /* A refused restore has not touched either slot. After clean detach
+     * keep its owner record so the next Off actually retries restoration. */
+    if((restoring||rc)&&!restore_not_started)clear_markers(pid);
     if(restoring&&!rc)printf("{\"command\":\"restore\",\"pid\":%u,\"restored\":true,\"mapping_retained\":true,\"cache_invalidated\":%s,\"ready\":false,\"image_verified\":false}\n",pid,restore_cache?"true":"false");
     if(!restoring&&!rc){
         if(!publish_markers(pid,&state,root)){clear_markers(pid);fprintf(stderr,"Hooks installed, marker publication failed; restore required.\n");return 6;}
@@ -572,9 +592,72 @@ done:
     if(libc.fd>=0)close(libc.fd);
     return rc;
 }
+/* Read-only readiness checks. Inspect comm only for exact executable matches,
+ * and keep the full process scan so a second camera cannot be overlooked. */
+static unsigned boot_camera_pid(int fixture) {
+    const char *expected=fixture?"/mnt/mmc/bin/smartfilter_fixture.arm":"/usr/bin/di-camera-app-nx300";
+    DIR *dir=opendir("/proc");if(!dir)return 0;
+    unsigned pid=0;
+    char path[64],exe[128],comm[32];
+    for(;;){
+        errno=0;
+        struct dirent *e=readdir(dir);
+        if(!e){if(errno)pid=0;break;}
+        unsigned id;
+        if(!decimal(e->d_name,&id)||id<=1)continue;
+        snprintf(path,sizeof path,"/proc/%u/exe",id);
+        ssize_t n=readlink(path,exe,sizeof exe-1);
+        if(n<=0)continue;
+        exe[n]=0;
+        if(strcmp(exe,expected))continue;
+        if(pid){pid=0;break;}
+        pid=id;
+    }
+    closedir(dir);
+    if(!pid)return 0;
+    snprintf(path,sizeof path,"/proc/%u/comm",pid);
+    FILE *f=fopen(path,"r");if(!f)return 0;
+    int ok=fgets(comm,sizeof comm,f)!=NULL;
+    fclose(f);
+    if(!ok)return 0;
+    comm[strcspn(comm,"\n")]=0;
+    if(strcmp(comm,fixture?"smartfilter_fix":"di-camera-app-n"))return 0;
+    snprintf(path,sizeof path,"/proc/%u/maps",pid);
+    f=fopen(path,"r");if(!f)return 0;
+    char line[1024];int iq=0,udd=0;
+    while(fgets(line,sizeof line,f)){
+        if(strstr(line,"/libiq-fw-slpcam.so"))iq=1;
+        if(strstr(line,"/libudd.so.3.1"))udd=1;
+        if(iq&&udd)break;
+    }
+    ok=iq&&udd&&!ferror(f);
+    fclose(f);
+    return ok?pid:0;
+}
+static int wait_camera(int fixture) {
+    unsigned long long start=now_ms();
+    unsigned waited=0;
+    for(;;){
+        unsigned pid=boot_camera_pid(fixture);
+        if(pid){printf("%u\n",pid);return 0;}
+        /* Poll more closely during the usual first seconds of cold start.
+         * Bound the wait even if the clock cannot advance. */
+        unsigned long long elapsed=now_ms()-start;
+        if(elapsed>=30000||waited>=30000)return 1;
+        unsigned delay=waited<4000?200:500;
+        if(delay>30000-elapsed)delay=(unsigned)(30000-elapsed);
+        struct timespec pause={0,delay*1000000L};
+        nanosleep(&pause,NULL);
+        waited+=delay;
+    }
+}
 int main(int argc,char **argv) {
     const char *command="status";unsigned pid=0;int next=1;
     if(argc>1&&argv[1][0]!='-'){command=argv[1];next=2;}
+    if(!strcmp(command,"wait-camera")){
+        if(argc!=2&&(argc!=3||strcmp(argv[2],"--fixture")))goto usage;
+        return wait_camera(argc==3);
+    }
     if(strcmp(command,"status")&&strcmp(command,"admission-prewarm")&&strcmp(command,"apply")&&strcmp(command,"restore")&&strcmp(command,"restore-known")){fprintf(stderr,"usage: lut_live_loader.arm [status|admission-prewarm|apply|restore|restore-known] --pid PID\n");return 64;}
     const char *blob=NULL,*root=NULL;int fixture=0;
     for(int i=next;i<argc;i++){
@@ -595,5 +678,6 @@ int main(int argc,char **argv) {
     if(!strcmp(command,"apply")&&!wait_for_liveview("RAM LUT",pid,12000,fixture))return 75;
     return supervised_mutate(pid,command,blob,root,fixture);
 usage:
-    fprintf(stderr,"usage: lut_live_loader.arm [status|admission-prewarm|apply|restore|restore-known] --pid PID [--blob FILE --root DIR] [--fixture]\n");return 64;
+    fprintf(stderr,"usage: lut_live_loader.arm [status|admission-prewarm|apply|restore|restore-known] --pid PID [--blob FILE --root DIR] [--fixture]\n"
+                   "       lut_live_loader.arm wait-camera [--fixture]\n");return 64;
 }

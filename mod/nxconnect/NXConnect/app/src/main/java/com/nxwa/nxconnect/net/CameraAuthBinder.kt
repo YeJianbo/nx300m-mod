@@ -2,6 +2,7 @@
 package com.nxwa.nxconnect.net
 
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 
 /** Credentials stay on the two explicitly selected MOD endpoints. */
@@ -43,4 +44,6 @@ class CameraAuthBinder(
     }
 
     override fun openConnection(url: URL): HttpURLConnection = delegate.openConnection(url).also(::bind)
+
+    override fun bindSocket(socket: Socket) = delegate.bindSocket(socket)
 }

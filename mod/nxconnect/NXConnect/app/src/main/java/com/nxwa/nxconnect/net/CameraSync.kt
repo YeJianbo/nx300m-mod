@@ -15,22 +15,32 @@ object CameraSync {
         class Failed(val reason: String) : SyncResult()
     }
 
+    /**
+     * [expectedCard] is the frozen listing card token for a bound source: it
+     * is forwarded to the upload so the camera can refuse a card mismatch
+     * (409) and the write is gated on `card_guard` support. Null keeps the
+     * legacy tokenless shape.
+     */
     suspend fun syncToCamera(
         entry: MediaEntry,
         localFile: File,
         camera: NxCamera? = NxApp.camera,
+        expectedCard: String? = null,
         onProgress: (String) -> Unit = {},
     ): SyncResult = withContext(Dispatchers.IO) {
         try {
             check(camera != null && NxApp.camera === camera) { "相机连接已改变，请重新同步" }
             require(entry.ext in setOf("jpg", "jpeg")) { "只支持 JPEG，RAW 文件不会修改" }
             onProgress("正在保留原始备份并上传 JPEG…")
-            camera.uploadMedia(entry, localFile) { sent, total ->
+            camera.uploadMedia(entry, localFile, expectedCard) { sent, total ->
                 if (total > 0) onProgress("正在上传 JPEG：${sent * 100 / total}%")
             }
             onProgress("正在从相机读回并核对文件…")
+            val editStatus = camera.galleryEditStatus(entry)
+            check(editStatus.backupAvailable) { "相机未确认原始备份，请检查文件状态" }
+            val readbackSize = editStatus.size.takeIf { it > 0L } ?: localFile.length()
             localFile.inputStream().buffered().use { expected ->
-                camera.downloadMedia(entry, { _, _ -> }) { bytes, count ->
+                camera.downloadMediaExpected(entry, readbackSize, { _, _ -> }) { bytes, count ->
                     val buffer = ByteArray(count)
                     var filled = 0
                     while (filled < count) {
@@ -44,7 +54,6 @@ object CameraSync {
                 }
                 check(expected.read() == -1) { "相机读回文件不完整，原始备份仍保留" }
             }
-            check(camera.galleryEditStatus(entry).backupAvailable) { "相机未确认原始备份，请检查文件状态" }
             NxApp.log("JPEG 信息已同步并完整读回：${entry.relPath}")
             SyncResult.Success
         } catch (e: CancellationException) {

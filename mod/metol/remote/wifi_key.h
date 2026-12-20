@@ -90,6 +90,25 @@ static int wifi_key_class(Display *display,Window window) {
     }
     return match;
 }
+static int wifi_key_window_is_mod_panel(Display *display,Window window) {
+    char *name=NULL;int is_mod=0;
+    if(XFetchName(display,window,&name) && name)
+        is_mod=!strcmp(name,"Metol-NX300M");
+    if(name)XFree(name);
+    return is_mod;
+}
+static int wifi_key_focus_mod_panel(Display *display,Window window) {
+    Window focus;int revert;XGetInputFocus(display,&focus,&revert);
+    for(unsigned i=0;i<16;i++) {
+        if(focus==window)return 0;
+        if(focus==None || focus==PointerRoot || focus==DefaultRootWindow(display))return 0;
+        if(wifi_key_window_is_mod_panel(display,focus))return 1;
+        Window root,parent,*children=NULL;unsigned count;
+        if(!XQueryTree(display,focus,&root,&parent,&children,&count))return 0;
+        if(children)XFree(children);focus=parent;
+    }
+    return 0;
+}
 static int wifi_key_focus(Display *display,Window window);
 static void wifi_key_find(Display *display,Window root,int depth,Window *found,unsigned *count) {
     if(depth>4)return;
@@ -117,6 +136,7 @@ static int wifi_key_focus(Display *display,Window window) {
     for(unsigned i=0;i<16;i++) {
         if(focus==window)return 1;
         if(focus==None || focus==PointerRoot || focus==DefaultRootWindow(display))return 0;
+        if(wifi_key_window_is_mod_panel(display,focus))return 0;
         Window root,parent,*children=NULL;unsigned count;
         if(!XQueryTree(display,focus,&root,&parent,&children,&count))return 0;
         if(children)XFree(children);focus=parent;
@@ -249,7 +269,7 @@ static void wifi_key_child(int fd,pid_t parent) {
     XEvent pressed={0};
     int active=0,cancelled=0,waiting=0,shutter_clear=0;
     int assigned_mode=wifi_key_service.mode;
-    long long beat=0,window_check=0;
+    long long beat=0,window_check=0,focus_check=0;
     signal(SIGINT,SIG_DFL);signal(SIGTERM,SIG_DFL);signal(SIGCHLD,SIG_DFL);
     struct sigaction deadline={0};deadline.sa_handler=wifi_key_deadline;
     sigemptyset(&deadline.sa_mask);sigaction(SIGALRM,&deadline,NULL);alarm(2);
@@ -378,6 +398,10 @@ static void wifi_key_child(int fd,pid_t parent) {
                  * same wlan0 belongs to MOD. A refused S1/modifier press also
                  * stays consumed so no stock edge can enter its menu. */
                 message.blocked++;
+            } else if(!cancelled && wifi_key_focus_mod_panel(display,window)) {
+                /* The MOD panel took focus during the hold; never forward the
+                 * captured pair to stock behind the panel. */
+                message.cancelled++;
             } else if(!cancelled) {
                 /* Not eligible: hand the exact stock pair back so the key keeps
                  * whatever meaning it had in this state. */
@@ -387,6 +411,30 @@ static void wifi_key_child(int fd,pid_t parent) {
             } else message.cancelled++;
         }
         if(wifi_key_x_error)break;
+        /* Keep the passive grab unregistered while focus is outside the stock
+         * hierarchy (MOD panel or elsewhere) so panel keys reach the panel
+         * directly; re-register when stock focus returns. Only between
+         * transactions: a live grab is never touched. */
+        if(!active && !waiting && now-focus_check>=200) {
+            focus_check=now;
+            int stocked=wifi_key_focus(display,window);
+            if(registered && !stocked) {
+                for(unsigned i=0;i<ncodes;i++)
+                    if(registered&(1u<<i))XUngrabKey(display,codes[i],AnyModifier,window);
+                XSync(display,False);registered=0;
+            } else if(!registered && stocked) {
+                unsigned mask=0;int failed=0;
+                for(unsigned i=0;i<ncodes;i++) {
+                    if(!wifi_key_grab(display,window,codes[i])){failed=1;break;}
+                    mask|=(1u<<i);
+                }
+                if(failed) {
+                    for(unsigned i=0;i<ncodes;i++)
+                        if(mask&(1u<<i))XUngrabKey(display,codes[i],AnyModifier,window);
+                    XSync(display,False);wifi_key_x_error=0;focus_check=now+800;
+                } else registered=mask;
+            }
+        }
         if(now-window_check>=5000 && !active) {
             Window current=None;unsigned count=0;
             wifi_key_find(display,DefaultRootWindow(display),0,&current,&count);
@@ -472,6 +520,7 @@ static void wifi_key_hotspot_toggle(int stop) {
         setsid();
         int fd=open("/dev/null",O_RDWR);
         if(fd>=0){dup2(fd,0);dup2(fd,1);dup2(fd,2);if(fd>2)close(fd);}
+        close_inherited_fds();
         execl("/bin/sh","sh",launcher,stop?"hotspot-stop":"hotspot-toggle",(char *)NULL);
         _exit(127);
     }
@@ -493,30 +542,8 @@ static void wifi_key_trigger(long long triggered_at) {
 static void wifi_key_poll(void) {
     long long now=now_ms();
     if(!wifi_key_service.enabled)return;
-    int mode=wifi_key_service.mode;
-    if(now>=wifi_key_service.hotspot_at) {
-        mode=wifi_key_read_mode();
-        wifi_key_service.hotspot_owned=wifi_key_hotspot_owned();
-        wifi_key_service.hotspot_at=now+NX_WIFI_KEY_HOTSPOT_POLL_MS;
-    }
-    if(mode!=wifi_key_service.mode) {
-        /* Mode change is a real state transition: drop the current helper so
-         * the grab is released by its connection close before the next mode
-         * takes effect. An invalid value, such as the observed -3, remains
-         * failed instead of being silently reported as stock mode 0. */
-        wifi_key_service.mode=mode;
-        wifi_key_service.state_at=now;
-        if(wifi_key_service.pid)wifi_key_shutdown();
-        fprintf(stderr,"NX_WIFI_KEY_MODE mode=%d\n",mode);
-        fn_log("wifi key mode=%d hotspot=%d",mode,wifi_key_service.hotspot_owned);
-    }
-    if(mode<=0 && !wifi_key_service.hotspot_owned) {
-        if(wifi_key_service.pid)wifi_key_shutdown();
-        wifi_key_service.state=WK_FAILED;wifi_key_service.reason=mode<0?8:0;
-        return;
-    }
-    if(mode<0)wifi_key_service.reason=8;
-    else wifi_key_service.reason=0;
+    /* Reap the helper before any mode/ownership return so mode 0 and a
+     * stopped hotspot cannot strand a zombie and pin the service pid. */
     if(wifi_key_service.pid) {
         int status;pid_t reaped=waitpid(wifi_key_service.pid,&status,WNOHANG);
         if(reaped==wifi_key_service.pid || (reaped<0 && errno==ECHILD)) {
@@ -542,10 +569,34 @@ static void wifi_key_poll(void) {
             wifi_key_service.retry=now+NX_WIFI_KEY_RETRY_MS;
         }
     }
+    int mode=wifi_key_service.mode;
+    if(now>=wifi_key_service.hotspot_at) {
+        mode=wifi_key_read_mode();
+        wifi_key_service.hotspot_owned=wifi_key_hotspot_owned();
+        wifi_key_service.hotspot_at=now+NX_WIFI_KEY_HOTSPOT_POLL_MS;
+    }
+    if(mode!=wifi_key_service.mode) {
+        /* Mode change is a real state transition: drop the current helper so
+         * the grab is released by its connection close before the next mode
+         * takes effect. An invalid value, such as the observed -3, remains
+         * failed instead of being silently reported as stock mode 0. */
+        wifi_key_service.mode=mode;
+        wifi_key_service.state_at=now;
+        if(wifi_key_service.pid)wifi_key_shutdown();
+        fprintf(stderr,"NX_WIFI_KEY_MODE mode=%d\n",mode);
+        fn_log("wifi key mode=%d hotspot=%d",mode,wifi_key_service.hotspot_owned);
+    }
+    if(mode<=0 && !wifi_key_service.hotspot_owned) {
+        if(wifi_key_service.pid)wifi_key_shutdown();
+        wifi_key_service.state=WK_FAILED;wifi_key_service.reason=mode<0?8:0;
+        return;
+    }
+    if(mode<0)wifi_key_service.reason=8;
+    else wifi_key_service.reason=0;
     if(stopping || (media_paused && !wifi_key_service.hotspot_owned)) {
         wifi_key_shutdown();return;
     }
-    if(wifi_key_service.pid) {
+    if(wifi_key_service.pid && !wifi_key_service.terminating) {
         struct wifi_key_message message;
         for(unsigned i=0;i<32;i++) {
             ssize_t size=recv(wifi_key_service.fd,&message,sizeof message,MSG_DONTWAIT);

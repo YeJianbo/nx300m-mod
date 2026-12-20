@@ -33,7 +33,11 @@ static void sha_block(struct sha *s, const unsigned char *block) {
     uint32_t w[64],a=s->h[0],b=s->h[1],c=s->h[2],d=s->h[3],e=s->h[4],f=s->h[5],g=s->h[6],h=s->h[7];
     for(unsigned i=0;i<16;i++) w[i]=(uint32_t)block[4*i]<<24 | (uint32_t)block[4*i+1]<<16 |
         (uint32_t)block[4*i+2]<<8 | block[4*i+3];
+    /* Four rounds per loop reduce ARM register shuffling on cold admission
+     * without expanding the entire compression function. */
+#pragma GCC unroll 4
     for(unsigned i=16;i<64;i++) {uint32_t x=w[i-15],y=w[i-2];w[i]=w[i-16]+(rotr(x,7)^rotr(x,18)^(x>>3))+w[i-7]+(rotr(y,17)^rotr(y,19)^(y>>10));}
+#pragma GCC unroll 4
     for(unsigned i=0;i<64;i++) {uint32_t t=h+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i];
         uint32_t u=(rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b)^(a&c)^(b&c));h=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;}
     s->h[0]+=a;s->h[1]+=b;s->h[2]+=c;s->h[3]+=d;s->h[4]+=e;s->h[5]+=f;s->h[6]+=g;s->h[7]+=h;

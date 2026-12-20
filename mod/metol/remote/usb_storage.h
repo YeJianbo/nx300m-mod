@@ -91,7 +91,10 @@ static void usb_storage_mount(struct usb_storage_sample *sample) {
         char mountpoint[PATH_MAX],*end;
         if (!usb_storage_unescape(fields[4],mountpoint,sizeof mountpoint)) continue;
         size_t length=strlen(mountpoint);
-        if (!length || mountpoint[0]!='/' || strncmp(media_root,mountpoint,length) ||
+        /* "/" is an ancestor of media_root on every system (the rootfs), so
+         * it must never be taken as the card mount when the card is gone:
+         * a mountinfo reduced to "/" means no card, not rootfs-as-card. */
+        if (!length || length==1 || mountpoint[0]!='/' || strncmp(media_root,mountpoint,length) ||
             (length>1 && media_root[length] && media_root[length]!='/') || length<longest) continue;
         errno=0;long id=strtol(fields[0],&end,10);
         if (errno || *end || id<=0 || id>INT_MAX || strlen(fields[2])>=sizeof sample->device ||
@@ -102,6 +105,19 @@ static void usb_storage_mount(struct usb_storage_sample *sample) {
     }
     int failed=ferror(file);fclose(file);
     if (failed) sample->mount_known=0;
+}
+/* Fresh read-only /proc/self/mountinfo parse for callers that must bind an
+ * answer to the mount session live at request time. No sysfs is touched
+ * here, and the USB worker keeps owning backing/cable/mode sampling; this
+ * only reuses the mountinfo parser above. Returns 0 when no non-root mount
+ * covers media_root or the parse is uncertain. The id is a per-mount kernel
+ * generation, not a persistent card serial: callers must not store it as
+ * one (the card token hashes it with the per-process session salt). */
+static int usb_storage_live_mount_id(void) {
+    struct usb_storage_sample live;
+    memset(&live,0,sizeof live);
+    usb_storage_mount(&live);
+    return live.mount_known && live.mount_id>0?live.mount_id:0;
 }
 static void usb_storage_collect(struct usb_storage_sample *sample) {
     memset(sample,0,sizeof *sample);sample->backing=sample->cable=sample->mode=-1;

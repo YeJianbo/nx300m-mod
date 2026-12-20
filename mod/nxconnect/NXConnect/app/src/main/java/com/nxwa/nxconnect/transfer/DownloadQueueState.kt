@@ -33,6 +33,11 @@ data class DownloadTask(
     val ip: String,
     val attempt: Long = 0L,
     val cameraIdentity: String? = null,
+    val cardIdentity: String? = null,
+    /** Card basis frozen at selection/enqueue time; retained across retries. */
+    val cardOrigin: CardOrigin = CardOrigin.UNKNOWN,
+    /** Per-connection-instance token; only tokenless tasks are bound to it. */
+    val connectionToken: String? = null,
     val displayName: String = entry.name,
     val groupLabel: String? = null,
     val lensMetadata: String? = null,
@@ -140,6 +145,9 @@ open class DownloadQueueStore(
         lensMetadataByPath: Map<String, String?> = emptyMap(),
         groupLabelsByPath: Map<String, String?> = emptyMap(),
         cameraIdentity: String? = null,
+        cardIdentity: String? = null,
+        cardOrigin: CardOrigin = CardOrigin.UNKNOWN,
+        connectionToken: String? = null,
     ): List<DownloadTask> {
         if (entries.isEmpty()) return emptyList()
         synchronized(lock) {
@@ -148,18 +156,30 @@ open class DownloadQueueStore(
             if (!hasActive || batchSeq == 0L) {
                 batchSeq++
             }
+            // De-duplication is per source: a bound task keys on its card token;
+            // a tokenless task keys on its origin plus connection instance, so
+            // the same path from another card/connection/origin never collides.
+            fun sourceKey(
+                identity: String?, taskIp: String, card: String?,
+                origin: CardOrigin, conn: String?,
+            ): String = (identity ?: ("ip:" + taskIp)) + "|" +
+                if (card != null) "card:$card"
+                else "origin:${origin.name}|conn:${conn.orEmpty()}"
             val activeKeys = tasks.filter { it.isActive }
-                .map { (it.cameraIdentity ?: "ip:${it.ip}") to it.entry.relPath }
+                .map { sourceKey(it.cameraIdentity, it.ip, it.cardIdentity, it.cardOrigin, it.connectionToken) to it.entry.relPath }
                 .toMutableSet()
             val added = mutableListOf<DownloadTask>()
             for (entry in entries.distinctBy { it.relPath }) {
-                if (!activeKeys.add((cameraIdentity ?: "ip:$ip") to entry.relPath)) continue
+                if (!activeKeys.add(sourceKey(cameraIdentity, ip, cardIdentity, cardOrigin, connectionToken) to entry.relPath)) continue
                 val task = DownloadTask(
                     id = "dl-${idSeq.incrementAndGet()}",
                     batchId = batchSeq,
                     entry = entry,
                     ip = ip,
                     cameraIdentity = cameraIdentity,
+                    cardIdentity = cardIdentity,
+                    cardOrigin = cardOrigin,
+                    connectionToken = connectionToken,
                     displayName = entry.name,
                     groupLabel = groupLabelsByPath[entry.relPath],
                     lensMetadata = lensMetadataByPath[entry.relPath],
@@ -177,6 +197,21 @@ open class DownloadQueueStore(
             return added
         }
     }
+
+    /** Binds a task queued without a card token to the card seen at its first attempt. */
+    fun bindCardIdentity(taskId: String, cardId: String, expectedAttempt: Long? = null): Boolean =
+        synchronized(lock) {
+            val idx = tasks.indexOfFirst { it.id == taskId }
+            if (idx < 0 || cardId.isBlank()) return@synchronized false
+            val existing = tasks[idx]
+            if (existing.cardIdentity != null ||
+                (expectedAttempt != null && existing.attempt != expectedAttempt) ||
+                !existing.isActive || taskId in cancelRequestedIds
+            ) return@synchronized false
+            tasks[idx] = existing.copy(cardIdentity = cardId, cardOrigin = CardOrigin.BOUND)
+            publishLocked()
+            true
+        }
 
     fun nextPendingTask(): DownloadTask? = synchronized(lock) {
         tasks.firstOrNull { it.status == DownloadTaskStatus.PENDING && it.id !in cancelRequestedIds }
@@ -611,6 +646,19 @@ open class DownloadQueueStore(
         const val SPEED_MIN_SPAN_MS = 200L
         const val SPEED_RECALC_THROTTLE_MS = 200L
     }
+}
+
+/**
+ * Stable per-connection-instance tokens. One token per camera instance for
+ * the life of that instance; a reconnect (new instance) gets a new token.
+ * Used only to keep tokenless tasks on their originating connection.
+ */
+object DownloadConnectionTokens {
+    private val tokens = java.util.WeakHashMap<Any, String>()
+
+    @Synchronized
+    fun tokenFor(connection: Any): String =
+        tokens.getOrPut(connection) { "conn:" + java.util.UUID.randomUUID().toString() }
 }
 
 object DownloadQueueState : DownloadQueueStore() {

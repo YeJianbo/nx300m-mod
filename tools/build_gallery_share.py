@@ -116,7 +116,7 @@ ref=work/reference/metol/test_server/nxui
         commands=script.split('"$cc" $base $link ')
         if len(commands)!=4: raise ValueError('Unexpected native build command layout')
         script=commands[0]+'"$cc" $base $link '+commands[3]
-    result=subprocess.run(['wsl.exe','-u','root','-e','sh','-s'],input=script.encode(),capture_output=True)
+    result=subprocess.run(['wsl.exe','-d','Debian','-u','root','-e','sh','-s'],input=script.encode(),capture_output=True)
     (OUT/'build.stdout.log').write_bytes(result.stdout)
     (OUT/'build.stderr.log').write_bytes(result.stderr)
     if result.returncode:

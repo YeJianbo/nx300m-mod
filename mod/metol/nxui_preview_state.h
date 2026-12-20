@@ -43,9 +43,20 @@ static int nx_preview_state(const char *data_root) {
     if(f){if(!fgets(text,sizeof text,f))text[0]=0;fclose(f);}
     if(!strcmp(text,"smartfilter\n")||!strcmp(text,"smartfilter"))return NX_PREVIEW_ON;
     if(snprintf(path,sizeof path,"%s/.state/lut-preview",data_root)>=(int)sizeof path)return NX_PREVIEW_FAILED;
-    char preference[64]="";f=fopen(path,"r");
-    if(f){if(!fgets(preference,sizeof preference,f))preference[0]=0;fclose(f);}
-    int pref_on=!strcmp(preference,"1\n")||!strcmp(preference,"1");
+    int pref_on=0;
+    {
+        int pfd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);struct stat64 pst;char preference[3];size_t got=0;
+        if(pfd>=0&&!__fxstat64(3,pfd,&pst)&&S_ISREG(pst.st_mode)){
+            while(got<sizeof preference){
+                ssize_t n=read(pfd,preference+got,sizeof preference-got);
+                if(n<0&&errno==EINTR)continue;
+                if(n<=0)break;
+                got+=(size_t)n;
+            }
+            if(got==2&&preference[0]=='1'&&preference[1]=='\n')pref_on=1;
+        }
+        if(pfd>=0)close(pfd);
+    }
     int lut_applied=nx_preview_lut_applied(data_root);
     if(!lut_applied&&pref_on)return NX_PREVIEW_SUSPENDED;
     if(snprintf(path,sizeof path,"%s/lut-boot.status",state)>=(int)sizeof path)return NX_PREVIEW_FAILED;

@@ -26,6 +26,8 @@ data class MediaEntry(
     val size: Long = -1L,
     /** 相机端给的修改时间原文（如 "06-Feb-2026 02:43"）；来自 mongoose 目录页 */
     val modified: String? = null,
+    /** Epoch milliseconds from the native dirlist; -1 when the listing has none. */
+    val mtimeMs: Long = -1L,
 ) {
     val ext: String get() = name.substringAfterLast('.', "").lowercase()
 
@@ -128,6 +130,18 @@ data class CameraStatus(
     val hevc: String? = null,
     /** 相机通过 UDP 广播发现的其它相机（daemon 把结果透出在这里） */
     val cameras: List<String> = emptyList(),
+    /** 机身计数：只读，相机端确认读到才非空，旧固件为 null。 */
+    val shutterCount: Long? = null,
+    val captureReleaseCount: Long? = null,
+    /** power_supply capacity 原始整数，单位未知（不是百分比、不是电压）。 */
+    val batteryCapacityRaw: Long? = null,
+    /** 温度（整度）：仅手动刷新后相机端才采样，平时为 null。 */
+    val temperatureC: Int? = null,
+    val dspTemperatureC: Int? = null,
+    /** 真实电池电压（mV）：仅相机端按 power_supply ABI 确认后非空，旧固件/无源为 null。 */
+    val voltageMv: Int? = null,
+    /** 相机端后台计数采样尚未完成时为 true；旧固件无此字段，恒 false。 */
+    val countersPending: Boolean = false,
     val raw: String = "",
 )
 
@@ -142,4 +156,6 @@ data class DirListing(
     val sizes: Map<String, Long> = emptyMap(),
     /** 文件名 → 修改时间原文 */
     val modified: Map<String, String> = emptyMap(),
+    /** File name → modification time in epoch milliseconds (native dirlist only). */
+    val mtimes: Map<String, Long> = emptyMap(),
 )

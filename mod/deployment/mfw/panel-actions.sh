@@ -4,7 +4,7 @@ set -eu
 set -f
 [ "$#" -eq 1 ] || exit 64
 case $1 in
-    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|preview-stop|preview-restore|preview-status|preview-diag-export|preview-panel-configure|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable) action=$1 ;;
+    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|texture-sync|preview-stop|preview-restore|preview-status|preview-diag-export|preview-panel-configure|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable|body-status|view-assist-sync|view-assist-status|interval-start|interval-stop|interval-status|keepawake-on|keepawake-off|highiso-nr-0|highiso-nr-1|highiso-nr-2|back-focus-on|back-focus-off|back-focus-status) action=$1 ;;
     fw-*) action=$1 ;;
     *) exit 64 ;;
 esac
@@ -91,32 +91,116 @@ case $action in
         case $action in fw-mode-lock-on|fw-mode-lock-off)
             if [ -f "$mode_x11" ] && [ ! -L "$mode_x11" ] && [ -x "$mode_x11" ]; then mode_x11_action=1; fi ;;
         esac
-        if [ "$mode_x11_action" = 0 ] && [ "$animation_ram_action" = 0 ]; then
+        # The RAM animation helper owns the dial entries only when it can
+        # inspect stock or its own blob entries. The firmware-mod preload
+        # patches the same two entries at load, so a present helper file
+        # proves nothing: probe the live owner and let the bridge path
+        # below decide when the helper cannot inspect the entries.
+        if [ "$animation_ram_action" = 1 ]; then
+            "$animation_ram" status >/dev/null 2>&1 || animation_ram_action=0
+        fi
+        shutter_safe_action=0
+        case $action in fw-shutter-safe-0|fw-shutter-safe-1|fw-shutter-safe-2|fw-shutter-safe-3|fw-shutter-safe-4|fw-shutter-safe-5) shutter_safe_action=1 ;; esac
+        auto_iso_action=0
+        case $action in fw-auto-iso-max-6400|fw-auto-iso-max-12800|fw-auto-iso-max-25600|fw-auto-iso-max-3200) auto_iso_action=1 ;; esac
+        if [ "$mode_x11_action" = 0 ] && [ "$animation_ram_action" = 0 ] && [ "$shutter_safe_action" = 0 ] && [ "$auto_iso_action" = 0 ]; then
             [ -f "$control" ] && [ ! -L "$control" ] || { printf 'camera_control.sh 不在安装目录\n' >&2; exit 69; }
         fi
         case $action in
-            fw-auto-iso-max-6400|fw-auto-iso-max-12800|fw-auto-iso-max-25600|fw-auto-iso-max-3200)
-                # Distinct bridge: the exposure module (not firmware-mod) owns
-                # the Auto ISO ceiling. 0x003b000e/10/11 are verified stock
-                # enums (auto-iso-policy-probe); 3200 restores the stock
-                # ceiling (software "off" for the extension). The readback
-                # must confirm the exact raw value.
-                case $action in
-                    fw-auto-iso-max-6400)  ceiling_value=6400;  ceiling_raw=003b000f; text='Auto ISO 上限已设为 6400' ;;
-                    fw-auto-iso-max-12800) ceiling_value=12800; ceiling_raw=003b0010; text='Auto ISO 上限已设为 12800' ;;
-                    fw-auto-iso-max-25600) ceiling_value=25600; ceiling_raw=003b0011; text='Auto ISO 上限已设为 25600' ;;
-                    fw-auto-iso-max-3200)  ceiling_value=3200;  ceiling_raw=003b000e; text='Auto ISO 上限已恢复原厂 3200' ;;
+            fw-shutter-safe-0|fw-shutter-safe-1|fw-shutter-safe-2|fw-shutter-safe-3|fw-shutter-safe-4|fw-shutter-safe-5)
+                # Distinct bridge: shutter_safe.so owns the P/A Auto ISO
+                # minimum shutter. The acknowledged control client verifies
+                # the live camera PID, the loaded module, and the exact
+                # read-back (fixed Tv16/us table, or the focal snapshot for
+                # the equivalent-focal choice) before anything is saved.
+                safe_value=${action##*-}
+                safe_control=${NX300M_MOD_ROOT:-$(dirname "$0")}/shutter-safe-control.sh
+                [ -f "$safe_control" ] && [ ! -L "$safe_control" ] || { printf '安全快门控制脚本不在安装目录\n' >&2; exit 69; }
+                line=$(/bin/sh "$safe_control" "$safe_value") || exit 1
+                set -- $line
+                [ "$#" -eq 10 ] || { printf '安全快门响应格式异常\n' >&2; exit 70; }
+                [ "$3" = "$safe_value" ] || { printf '安全快门读回不一致：%s\n' "$3" >&2; exit 70; }
+                case $safe_value in
+                    0) text='安全快门已关闭' ;;
+                    1) text='安全快门已设为 1/60' ;;
+                    2) text='安全快门已设为 1/125' ;;
+                    3) text='安全快门已设为 1/250' ;;
+                    4) text='安全快门已设为 1/500' ;;
+                    5) if [ "$6" -ge 1 ] 2>/dev/null; then text="安全快门已设为焦距 · 等效 $6 mm"; else text='安全快门已设为焦距 · 焦距未读回'; fi ;;
                 esac
-                # Release the separate legacy lock before asking the exposure
-                # bridge for a different ceiling. The ceiling readback still
-                # decides success; a stale ready marker cannot fake it.
-                if [ "$ceiling_value" != 6400 ] && [ -f /var/run/nx300m-firmware-mod-ready ]; then
+                data=${NX300M_MOD_SOURCE_ROOT:-${NX300M_MOD_ROOT:-}}
+                case $data in
+                    /*) if mkdir -p "$data/.state" 2>/dev/null &&
+                           [ -d "$data/.state" ] && [ ! -L "$data/.state" ]; then
+                            target="$data/.state/fw-shutter-safe"
+                            if [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; }; then
+                                tmp="$data/.state/fw-shutter-safe.tmp.$$"
+                                if printf '%s\n' "$safe_value" > "$tmp" 2>/dev/null &&
+                                   rm -f "$target" 2>/dev/null &&
+                                   mv "$tmp" "$target" 2>/dev/null &&
+                                   [ -f "$target" ] && [ ! -L "$target" ]; then
+                                    printf 'FW_MOD %s · 原厂读回 %s\n' "$text" "$3"
+                                    exit 0
+                                fi
+                                rm -f "$tmp" 2>/dev/null || :
+                            fi
+                        fi ;;
+                esac
+                printf 'FW_MOD PERSIST-WARNING: %s · 原厂读回 %s（已应用、未保存）\n' "$text" "$3"
+                exit 75 ;;
+            fw-auto-iso-max-6400|fw-auto-iso-max-12800|fw-auto-iso-max-25600|fw-auto-iso-max-3200)
+                # auto-iso-control.sh owns both live bridges: the exposure
+                # preload (firmware installs) and the pure-MFW RAM blob.
+                # 0x003b000e/10/11 are verified stock enums
+                # (auto-iso-policy-probe); 3200 restores the stock ceiling
+                # (software "off" for the extension). The extended codes
+                # are bridge codes only and never enter the stock
+                # preference: UserData stays at 003b000f for them while IQ
+                # parameter 37 carries the real ceiling. Success requires
+                # the effective code, the IQ readback and the stock
+                # preference readback to agree.
+                case $action in
+                    fw-auto-iso-max-6400)  ceiling_value=6400;  ceiling_raw=003b000f; ceiling_stock_raw=003b000f; text='Auto ISO 上限已设为 6400' ;;
+                    fw-auto-iso-max-12800) ceiling_value=12800; ceiling_raw=003b0010; ceiling_stock_raw=003b000f; text='Auto ISO 上限已设为 12800' ;;
+                    fw-auto-iso-max-25600) ceiling_value=25600; ceiling_raw=003b0011; ceiling_stock_raw=003b000f; text='Auto ISO 上限已设为 25600' ;;
+                    fw-auto-iso-max-3200)  ceiling_value=3200;  ceiling_raw=003b000e; ceiling_stock_raw=003b000e; text='Auto ISO 上限已恢复原厂 3200' ;;
+                esac
+                iso_control=${NX300M_MOD_ROOT:-$(dirname "$0")}/auto-iso-control.sh
+                [ -f "$iso_control" ] && [ ! -L "$iso_control" ] || { printf 'Auto ISO 控制脚本不在安装目录\n' >&2; exit 69; }
+                # Release the separate legacy lock before asking for a ceiling
+                # other than 6400. The ceiling readback still decides success;
+                # a failed preload can leave its ready marker behind, so only
+                # a live stock camera process owning that marker still counts.
+                legacy_preload_owner_alive() {
+                    marker=/var/run/nx300m-firmware-mod-ready
+                    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+                    legacy_pid=; legacy_rest=
+                    IFS=' ' read -r legacy_pid legacy_rest < "$marker" || :
+                    case $legacy_pid in ''|*[!0-9]*) return 1 ;; esac
+                    [ "$legacy_pid" -gt 1 ] || return 1
+                    kill -0 "$legacy_pid" 2>/dev/null || return 1
+                    legacy_exe=$(readlink "/proc/$legacy_pid/exe" 2>/dev/null) || return 1
+                    case $legacy_exe in
+                        /usr/bin/di-camera-app|/usr/bin/di-camera-app-nx300) return 0 ;;
+                    esac
+                    return 1
+                }
+                if [ "$ceiling_value" != 6400 ] && legacy_preload_owner_alive; then
+                    [ -f "$control" ] && [ ! -L "$control" ] || { printf 'camera_control.sh 不在安装目录\n' >&2; exit 69; }
                     /bin/sh "$control" iso-lock 0 >/dev/null || exit 1
                 fi
-                line=$(/bin/sh "$control" auto-iso "$ceiling_value") || exit 1
+                line=$(/bin/sh "$iso_control" "$ceiling_value") || exit 1
                 set -- $line
                 case $# in 6|12|14|15) ;; *) printf '曝光桥响应格式异常\n' >&2; exit 70 ;; esac
                 [ "$4" = "$ceiling_raw" ] || { printf 'Auto ISO 读回不一致：%s\n' "$4" >&2; exit 70; }
+                # 15-field responses also prove the IQ parameter 37 value and
+                # that no extended code was written to the stock preference.
+                # Shorter legacy responses already derive field 4 from the IQ
+                # value inside the bridge, so field 4 remains their proof.
+                if [ "$#" -eq 15 ]; then
+                    [ "$9" = "$ceiling_value" ] || { printf 'Auto ISO IQ 读回不一致：%s\n' "$9" >&2; exit 70; }
+                    [ "${13}" = "$ceiling_stock_raw" ] || { printf 'Auto ISO 原厂偏好读回不一致：%s\n' "${13}" >&2; exit 70; }
+                fi
                 printf 'FW_MOD %s · 原厂读回 %s\n' "$text" "$4"
                 data=${NX300M_MOD_SOURCE_ROOT:-${NX300M_MOD_ROOT:-}}
                 case $data in
@@ -162,6 +246,12 @@ case $action in
         if [ "$op:$value" = iso-lock:6400 ]; then pref='fw-auto-iso-lock fw-auto-iso-max'; fi
         readback_label='原厂读回'
         if [ "$mode_x11_action" = 1 ]; then
+            # A manual choice wins over a pending cold-start restore.
+            if [ -f "$STATE/dial-boot.pending" ]; then
+                exec 8>"$STATE/dial-boot.lock"
+                flock -x 8 || exit 69
+                rm -f "$STATE/dial-boot.pending"
+            fi
             case $value in 1) request=on ;; 0) request=off ;; *) exit 64 ;; esac
             actual=$("$mode_x11" "$request") || exit 1
             [ "$actual" = "$value" ] || { printf '模式拨盘 X11 映射读回不一致\n' >&2; exit 70; }
@@ -255,7 +345,7 @@ esac
 # obtains them after READY/ACK; no wait for apply or export belongs to the UI.
 continuous=0
 case $action in
-    preview-toggle|preview-s2-enable|preview-enable|preview-monochrome|preview-monochrome-timing|preview-sync)
+    preview-toggle|preview-s2-enable|preview-enable|preview-monochrome|preview-monochrome-timing|preview-sync|texture-sync)
         # Capability belongs to the installed backend, not a visible test button.
         script=$ROOT/smartfilter-preview.sh
         if [ -f "$script" ] && [ ! -L "$script" ] &&
@@ -264,7 +354,7 @@ case $action in
         fi ;;
 esac
 case $action in
-    preview-toggle|preview-enable|preview-monochrome|preview-monochrome-timing|preview-sync)
+    preview-toggle|preview-enable|preview-monochrome|preview-monochrome-timing|preview-sync|texture-sync)
         if [ "$action" = preview-enable ] || [ "$continuous" != 1 ]; then
             printf '探针包拒绝 S1、持续和非零 LUT 入口；请使用独立连续 S2 候选。\n' >&2
             exit 1
@@ -273,6 +363,329 @@ case $action in
         script=$ROOT/smartfilter-preview.sh
         [ -r "$script" ] && [ ! -L "$script" ] || { printf 'RAM preview wrapper unavailable\n' >&2; exit 1; }
         exec /bin/sh "$script" probe-once ;;
+esac
+# Body status (H04): one explicit panel refresh runs the read-only helper
+# once. --temperature is part of that same manual press, so the thermister
+# device is touched only here, never by merely opening the page; the
+# helper's prefman children stay inside the helper process while the panel
+# itself keeps its event loop. Unknowns print as `unknown` (see
+# body_status_probe.c --panel); nothing here writes camera or card state,
+# so the action runs before the media-lease section below.
+case $action in
+    body-status)
+        helper=$ROOT/bin/body_status_probe.arm
+        [ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || { printf '机身状态读取程序不可用\n' >&2; exit 69; }
+        exec "$helper" --panel --temperature ;;
+esac
+# View-assist overlay (V01-V05): sync the resident daemon with the saved
+# .state/view-* switches. RAM state only, like body-status above; the
+# sync script itself decides start/stop from the preferences.
+case $action in
+    view-assist-sync|view-assist-status)
+        script=$ROOT/view-assist.sh
+        [ -r "$script" ] && [ ! -L "$script" ] || { printf '取景辅助控制脚本不可用\n' >&2; exit 69; }
+        case $action in
+            view-assist-sync) exec /bin/sh "$script" sync ;;
+            *) exec /bin/sh "$script" status ;;
+        esac ;;
+esac
+# Interval shooting / temporary keep-awake (I01/I02) and high-ISO NR (N01).
+# All three run before the media lease lock: the interval daemon detaches
+# with its own log redirection and must never inherit the lock fd.
+# Missing helpers fail closed (exit 69) so a partial install never shows a
+# working switch. The interval config is the nxui-written .state file on
+# the data root; daemon state lives under the runtime $STATE/interval.
+case $action in
+    interval-start|interval-stop|interval-status)
+        script=$ROOT/mfw-interval.sh
+        [ -r "$script" ] && [ ! -L "$script" ] || { printf '间隔拍摄控制脚本不可用\n' >&2; exit 69; }
+        export NX_INTERVAL_STATE="$STATE/interval"
+        export NX300M_MOD_ROOT="$ROOT"
+        case $action in
+            interval-start)
+                data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+                config=$data/.state/interval.conf
+                [ -f "$config" ] && [ ! -L "$config" ] || { printf '间隔拍摄配置不可用\n' >&2; exit 69; }
+                exec /bin/sh "$script" start "$config" ;;
+            interval-stop) exec /bin/sh "$script" stop ;;
+            *) exec /bin/sh "$script" status ;;
+        esac ;;
+    keepawake-on|keepawake-off)
+        script=$ROOT/mfw-interval-power.sh
+        [ -r "$script" ] && [ ! -L "$script" ] || { printf '防休眠控制脚本不可用\n' >&2; exit 69; }
+        export NX300M_MOD_ROOT="$ROOT"
+        # pid=0 lease: trusted until its 1800 s expiry. The daemon and the
+        # panel's own power guard renew their own holders separately;
+        # this lease only survives while its expiry is in the future.
+        case $action in
+            keepawake-on)
+                /bin/sh "$script" acquire panel-ui 1800 0 || exit 1
+                printf '临时防休眠已开\n'
+                exit 0 ;;
+            *)
+                /bin/sh "$script" release panel-ui || exit 1
+                printf '临时防休眠已关\n'
+                exit 0 ;;
+        esac ;;
+    highiso-nr-0|highiso-nr-1|highiso-nr-2)
+        level=${action##*-}
+        script=$ROOT/high-iso-nr-control.sh
+        [ -r "$script" ] && [ ! -L "$script" ] || { printf '高感降噪控制脚本不可用\n' >&2; exit 69; }
+        line=$(/bin/sh "$script" "$level") || exit 1
+        set -- $line
+        [ "$#" -eq 9 ] && [ "${3:-}" = "$level" ] || { printf '高感降噪读回不一致\n' >&2; exit 70; }
+        case $level in
+            0) text='高感降噪已关' ;;
+            1) text='高感降噪已设为轻' ;;
+            *) text='高感降噪已设为强' ;;
+        esac
+        data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
+        case $data in
+            /*) if mkdir -p "$data/.state" 2>/dev/null &&
+                   [ -d "$data/.state" ] && [ ! -L "$data/.state" ]; then
+                    target="$data/.state/fw-highiso-nr"
+                    if [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; }; then
+                        tmp="$data/.state/fw-highiso-nr.tmp.$$"
+                        if printf '%s\n' "$level" > "$tmp" 2>/dev/null &&
+                           rm -f "$target" 2>/dev/null &&
+                           mv "$tmp" "$target" 2>/dev/null &&
+                           [ -f "$target" ] && [ ! -L "$target" ]; then
+                            printf 'FW_MOD %s\n' "$text"
+                            exit 0
+                        fi
+                        rm -f "$tmp" 2>/dev/null || :
+                    fi
+                fi ;;
+        esac
+        printf 'FW_MOD PERSIST-WARNING: %s（已应用、未保存）\n' "$text"
+        exit 75 ;;
+esac
+# REC back-focus (K02): a RAM-only switch for the current boot, never a
+# persisted preference. Enabling runs the verified blob control first and
+# publishes /var/run/nx300m-back-focus-enabled (the REC helper's contract:
+# "<stock pid> <start ticks>\n") only after a status read-back proves the
+# blob enabled; a failed publish disables the blob again so the switch and
+# the hardware cannot disagree. Disabling removes the marker first, so the
+# saved REC gestures resume even when the blob cleanup then fails.
+bf_enabled_file=/var/run/nx300m-back-focus-enabled
+bf_parse_status() {
+    [ "$#" -eq 18 ] && [ "${2:-}" = 0 ] || return 1
+    case "${3:-}" in 0|1) ;; *) return 1 ;; esac
+    case "${4:-}" in 0|1|2|3|5|6|7) ;; *) return 1 ;; esac
+    case "${15:-}" in 0|1) ;; *) return 1 ;; esac
+    case "${16:-}" in 0|1) ;; *) return 1 ;; esac
+    case "${17:-}" in 0|1) ;; *) return 1 ;; esac
+    case "${18:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${18:-0}" -gt 1 ] || return 1
+    bf_enabled=$3; bf_phase=$4; bf_release_intent=${15}; bf_start_unresolved=${16}
+    bf_installed=${17}; bf_pid=${18}
+}
+# Publishable right after enable: installed, enabled, a stable phase
+# (ON, or an already-held press), and no release/cleanup outstanding.
+# FAILED, STUCK and RELEASING are never published as on.
+bf_usable_on() {
+    [ "$bf_installed" = 1 ] && [ "$bf_enabled" = 1 ] || return 1
+    case "$bf_phase" in 1|2|3) ;; *) return 1 ;; esac
+    [ "$bf_release_intent" = 0 ] && [ "$bf_start_unresolved" = 0 ]
+}
+# A clean off: disabled, phase OFF, and no release or unresolved start
+# still outstanding. The never-installed loader line (all zero) passes too.
+bf_clean_off() {
+    [ "$bf_enabled" = 0 ] && [ "$bf_phase" = 0 ] &&
+        [ "$bf_release_intent" = 0 ] && [ "$bf_start_unresolved" = 0 ]
+}
+# Exceptional for the status action: FAILED/STUCK at any enabled value,
+# an enabled claim without an installed stable phase, or a disabled
+# claim whose cleanup has not finished. A normal press hold (2/3) and
+# the transient release (6 while still enabled) are not exceptional.
+bf_exceptional() {
+    case "$bf_phase" in 5|7) return 0 ;; esac
+    if [ "$bf_enabled" = 1 ]; then
+        [ "$bf_installed" = 1 ] && [ "$bf_phase" != 0 ] || return 0
+        return 1
+    fi
+    bf_clean_off || return 0
+    return 1
+}
+# Undo a just-succeeded enable: drop this boot's marker, disable the
+# blob, and prove the clean-off read-back. Any step short of that proof
+# fails, so a caller must never claim the rollback recovered.
+# Bounded status re-read for recovery paths: a transient unreadable
+# first read gets up to 20 tries (about 2 s); persistent failure is
+# returned as-is, never upgraded to a proven state.
+bf_read_status() {
+    bf_status_rc=1; bf_try=0
+    while [ "$bf_try" -lt 20 ]; do
+        bf_try=$((bf_try + 1)); bf_status_rc=0
+        line=$(/bin/sh "$script" status 2>/dev/null) || bf_status_rc=$?
+        if [ "$bf_status_rc" = 0 ]; then
+            set -- $line
+            if bf_parse_status "$@"; then return 0; fi
+            bf_status_rc=70
+        fi
+        [ "$bf_try" -lt 20 ] && sleep 0.1
+    done
+    return 1
+}
+bf_rollback() {
+    rm -f "$bf_enabled_file" 2>/dev/null || :
+    /bin/sh "$script" disable >/dev/null 2>&1 || return 1
+    bf_read_status || return 1
+    bf_clean_off
+}
+# Pre-enable snapshot: whether the blob was already enabled (and for
+# which stock pid) before this invocation sent anything. A rollback
+# must never clear a switch that predates this click, and a repeat
+# click on an already-on switch must stay on.
+bf_capture_pre() {
+    bf_pre_known=0; bf_pre_enabled=0; bf_pre_published=0; bf_pre_pid=0; bf_pre_rc=0
+    line=$(/bin/sh "$script" status 2>/dev/null) || bf_pre_rc=$?
+    if [ "$bf_pre_rc" != 0 ]; then return 0; fi
+    set -- $line
+    if ! bf_parse_status "$@"; then bf_pre_rc=70; return 0; fi
+    bf_pre_known=1; bf_pre_enabled=$bf_enabled; bf_pre_pid=$bf_pid
+    if bf_published; then bf_pre_published=1; fi
+    return 0
+}
+# End state after a failed enable, by fresh read-back:
+#   0 = verified clean off (nothing live to undo)
+#   3 = a pre-existing on-switch was restored and re-published
+#   1 = rollback was attempted but the clean off is unproven
+#   2 = unreadable, a different stock pid, or a pre-existing
+#       on-switch left untouched
+# Identity first: the pid must still be the pre-capture process.
+# A different pid is a different process — its state was not started
+# by this invocation, so it is never rolled back or published over;
+# a verified clean off there still needs no undo. A disable is
+# issued only against the captured pid this invocation may have
+# freshly enabled — never against a switch already on before.
+bf_restore_after_fail() {
+    bf_read_status || return 2
+    if [ "$bf_pid" != "$bf_pre_pid" ]; then
+        if [ "$bf_enabled" = 0 ] && bf_clean_off; then return 0; fi
+        return 2
+    fi
+    if [ "$bf_enabled" = 0 ]; then
+        if bf_clean_off; then return 0; fi
+        if [ "$bf_pre_enabled" = 1 ]; then return 2; fi
+        bf_rollback || return 1
+        return 0
+    fi
+    if [ "$bf_pre_enabled" = 1 ]; then
+        if bf_usable_on && bf_publish; then return 3; fi
+        return 2
+    fi
+    bf_rollback || return 1
+    return 0
+}
+bf_published() {
+    ticks=$(process_start "$bf_pid") || return 1
+    [ -f "$bf_enabled_file" ] && [ ! -L "$bf_enabled_file" ] || return 1
+    [ "$(awk 'END { print NR }' "$bf_enabled_file" 2>/dev/null)" = 1 ] || return 1
+    [ "$(cat "$bf_enabled_file" 2>/dev/null)" = "$bf_pid $ticks" ]
+}
+bf_publish() {
+    ticks=$(process_start "$bf_pid") || return 1
+    [ ! -d "$bf_enabled_file" ] || return 1
+    tmp="$bf_enabled_file.tmp.$$"
+    if ! printf '%s %s\n' "$bf_pid" "$ticks" > "$tmp" 2>/dev/null ||
+       ! mv "$tmp" "$bf_enabled_file" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || :
+        return 1
+    fi
+    bf_published
+}
+case $action in
+    back-focus-on|back-focus-off|back-focus-status)
+        script=$ROOT/mfw-back-focus-control.sh
+        if [ ! -r "$script" ] || [ -L "$script" ]; then
+            if [ "$action" = back-focus-off ]; then
+                rm -f "$bf_enabled_file" 2>/dev/null || :
+            fi
+            printf '后键对焦控制脚本不可用\n' >&2
+            exit 69
+        fi
+        case $action in
+            back-focus-on)
+                bf_capture_pre
+                if [ "$bf_pre_known" != 1 ]; then
+                    # No valid prior evidence: fail this click without
+                    # touching the marker or sending enable. A clean
+                    # off (including never-installed) is valid evidence
+                    # and reaches the enable below.
+                    printf 'REC 后键对焦状态未读回\n' >&2
+                    exit "${bf_pre_rc:-1}"
+                fi
+                rm -f "$bf_enabled_file" 2>/dev/null || :
+                bf_ok=1; bf_rc=1; bf_msg='REC 后键对焦开启失败'
+                bf_enable_rc=0
+                /bin/sh "$script" enable >/dev/null || bf_enable_rc=$?
+                if [ "$bf_enable_rc" != 0 ]; then
+                    # Unknown outcome, not a clean failure: the enable
+                    # may have been queued (send timeout, or the settle
+                    # wait timed out while a late LockOn was in flight
+                    # and lands afterwards). The restore path below
+                    # rolls back only what this invocation may have
+                    # started and proves the end state by read-back;
+                    # the nonzero result is preserved either way.
+                    bf_ok=0; bf_rc=$bf_enable_rc
+                else
+                    # Enable succeeded: every read-back or publish
+                    # failure below takes the same restore path
+                    # (marker off, disable when ours, clean-off proof)
+                    # and keeps its nonzero code.
+                    bf_status_rc=0
+                    line=$(/bin/sh "$script" status) || bf_status_rc=$?
+                    if [ "$bf_status_rc" != 0 ]; then
+                        bf_ok=0; bf_rc=$bf_status_rc; bf_msg='REC 后键对焦状态未读回'
+                    else
+                        set -- $line
+                        if ! bf_parse_status "$@"; then
+                            bf_ok=0; bf_rc=70; bf_msg='REC 后键对焦状态未读回'
+                        elif ! bf_usable_on; then
+                            bf_ok=0
+                        elif ! bf_publish; then
+                            bf_ok=0
+                        fi
+                    fi
+                fi
+                if [ "$bf_ok" != 1 ]; then
+                    bf_restore_rc=0
+                    bf_restore_after_fail || bf_restore_rc=$?
+                    case $bf_restore_rc in
+                        3) printf 'REC 后键对焦已开\n' ;;
+                        1) printf '%s，撤回失败\n' "$bf_msg" >&2; exit "$bf_rc" ;;
+                        *) printf '%s\n' "$bf_msg" >&2; exit "$bf_rc" ;;
+                    esac
+                else
+                    printf 'REC 后键对焦已开\n'
+                fi ;;
+            back-focus-off)
+                rm -f "$bf_enabled_file" 2>/dev/null || :
+                /bin/sh "$script" disable >/dev/null || { printf 'REC 后键对焦关闭失败\n' >&2; exit 1; }
+                line=$(/bin/sh "$script" status) || { printf 'REC 后键对焦状态未读回\n' >&2; exit 1; }
+                set -- $line
+                bf_parse_status "$@" || { printf 'REC 后键对焦状态未读回\n' >&2; exit 70; }
+                # enabled=0 alone is not off: a release or start the
+                # blob has not finished cleaning up must stay a failure
+                # the user can retry, never a reported 已关.
+                bf_clean_off || { printf 'REC 后键对焦关闭失败\n' >&2; exit 1; }
+                printf 'REC 后键对焦已关\n' ;;
+            *)
+                line=$(/bin/sh "$script" status) || { printf 'REC 后键对焦状态未读回\n' >&2; exit 1; }
+                set -- $line
+                bf_parse_status "$@" || { printf 'REC 后键对焦状态未读回\n' >&2; exit 70; }
+                if bf_published; then published=1; else published=0; fi
+                printf 'enabled=%s phase=%s installed=%s published=%s pid=%s\n' \
+                    "$bf_enabled" "$bf_phase" "$bf_installed" "$published" "$bf_pid"
+                # Exceptional reads stay nonzero so callers (the panel
+                # probe) keep the switch at 未确认 instead of 开/关.
+                if bf_exceptional; then
+                    printf 'REC 后键对焦状态异常\n' >&2
+                    exit 1
+                fi ;;
+        esac
+        exit 0 ;;
 esac
 # Hotspot and Telnet controls (2026-11-11). These own RAM runtime state only;
 # the hotspot driver/hostapd path is camera-side and the toggle never writes
@@ -321,7 +734,7 @@ esac
 # Serialize explicit preview changes with the finite boot restore. Keep the
 # descriptor in this parent only: loader/engine descendants must not inherit it.
 case $action in
-    preview-toggle|preview-s2-enable|preview-stop|preview-restore|preview-sync|preview-panel-configure)
+    preview-toggle|preview-s2-enable|preview-stop|preview-restore|preview-sync|texture-sync|preview-panel-configure)
         exec 5>"$STATE/lut-boot.lock" || fail 'cannot open boot restore lock'
         case $action in
             preview-s2-enable|preview-toggle)
@@ -372,7 +785,7 @@ case $action in
         esac ;;
 esac
 case $action in
-    preview-*)
+    preview-*|texture-sync)
         script=$ROOT/smartfilter-preview.sh
         [ -r "$script" ] && [ ! -L "$script" ] || fail 'preview script unavailable'
         case $action in
@@ -388,6 +801,7 @@ case $action in
             preview-monochrome) operation=test-monochrome ;;
             preview-monochrome-timing) operation=test-monochrome-timing ;;
             preview-sync) operation=sync ;;
+            texture-sync) operation=texture-sync ;;
             preview-stop) operation=stop ;;
             preview-panel-configure) operation=pause ;;
             preview-restore) operation=restore ;;
@@ -587,11 +1001,12 @@ done
 set -f
 if [ "$camera_count" -eq 1 ] && [ -r "/proc/$camera_pid/maps" ]; then
     modules=$(awk '
-        BEGIN { n=split("lut_port.so ui_mod.so exposure_controls.so shutter_limit.so color-style.so lcd-capture.so service-loader.so gallery-share.so camera_firmware_mod.so", names, " ") }
+        BEGIN { n=split("lut_port.so ui_mod.so exposure_controls.so shutter_limit.so shutter_safe.so color-style.so lcd-capture.so service-loader.so gallery-share.so camera_firmware_mod.so", names, " ") }
         { path=$6; for (i=1;i<=n;i++) if (path == names[i] || (length(path)>length(names[i]) && substr(path,length(path)-length(names[i])) == "/" names[i])) found[i]=1 }
-        END { count=0; for (i=1;i<=n;i++) count+=found[i]; print count }
+        END { count=0; for (i=1;i<=n;i++) count+=found[i]; print count, n }
     ' "/proc/$camera_pid/maps") || exit 1
-    printf '相机扩展模块：%s/9 已加载\n' "$modules"
+    set -- $modules
+    printf '相机扩展模块：%s/%s 已加载\n' "${1:-0}" "${2:-9}"
 else
     printf '相机扩展模块：当前进程无法确认\n'
 fi

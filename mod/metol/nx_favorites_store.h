@@ -30,12 +30,12 @@
  * buffers small enough for the UI process stack. */
 #define NX_FAVORITES_MAX_KEYS 256
 #define NX_FAVORITES_BODY_MAX (NX_FAVORITES_MAX_KEYS*NX_FAVORITES_KEY_MAX+1)
-/* Same key grammar as the panel's fscanf("%63s") reader: printable, no
- * whitespace or control characters, never empty. */
+/* Same strict look-id grammar as the catalogue, engine and tune store. */
 static inline int nx_favorites_key_valid(const char *key,size_t length) {
     if(!length||length>=NX_FAVORITES_KEY_MAX)return 0;
+    if(!((key[0]>='a'&&key[0]<='z')||(key[0]>='0'&&key[0]<='9')))return 0;
     for(size_t i=0;i<length;i++){unsigned char c=(unsigned char)key[i];
-        if(c<=32||c==127)return 0;}
+        if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'))return 0;}
     return 1;
 }
 static inline int nx_favorites_body_valid(const char *body,size_t length) {
@@ -86,7 +86,7 @@ static inline int nx_favorites_legacy_read(const char *path,char *body,size_t si
     size_t n=fread(raw,1,sizeof raw-1,in);
     int overflow=fgetc(in)!=EOF,failed=ferror(in);fclose(in);
     raw[n]=0;
-    if(overflow||failed||!n)return 0;
+    if(overflow||failed)return 0;
     size_t length=0;int count=0;
     for(char *p=raw;*p;) {
         while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;

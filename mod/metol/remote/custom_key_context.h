@@ -45,8 +45,14 @@ static int custom_key_context_fail(struct custom_key_context *context,int failur
 }
 static int custom_key_context_start(int pid,char value[32]) {
     char path[64],line[2048];snprintf(path,sizeof path,"/proc/%d/stat",pid);
-    FILE *f=fopen(path,"r");if(!f)return 0;
-    int ok=fgets(line,sizeof line,f)!=NULL;fclose(f);if(!ok)return 0;
+    /* procfs supplies a single short stat record. Reject a partial read
+     * rather than comparing a truncated process start time. */
+    int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return 0;
+    ssize_t got;
+    do got=read(fd,line,sizeof line-1);while(got<0&&errno==EINTR);
+    close(fd);
+    if(got<=0||line[got-1]!='\n')return 0;
+    line[got]=0;
     char *p=strrchr(line,')');if(!p || p[1]!=' ' || p[2]=='Z')return 0;p+=2;
     for(int field=3;field<22;field++){p=strchr(p,' ');if(!p)return 0;p++;}
     size_t n=strcspn(p," \n");if(!n || n>=32)return 0;
@@ -79,20 +85,35 @@ static int custom_key_context_open(struct custom_key_context *context) {
     if(!S_ISREG(stock.st_mode))return custom_key_context_fail(context,CKC_EXECUTABLE,0,0);
     DIR *directory=opendir("/proc");if(!directory)return custom_key_context_fail(context,CKC_PROC,errno,0);
     struct dirent *entry;unsigned matches=0;
-    while((entry=readdir(directory))) {
-        char *end;long pid=strtol(entry->d_name,&end,10);
-        if(!*entry->d_name || *end || pid<=1 || pid>INT_MAX)continue;
-        char path[64];struct stat64 candidate;
-        snprintf(path,sizeof path,"/proc/%ld/exe",pid);
+    char path[64]="/proc/";
+    for(;;) {
+        errno=0;entry=readdir(directory);
+        if(!entry){
+            int error=errno;closedir(directory);
+            if(error)return custom_key_context_fail(context,CKC_PROC,error,0);
+            break;
+        }
+        /* Keep procfs's decimal spelling. Only a matching executable needs
+         * its PID converted to an integer, but still check the whole list. */
+        const char *name=entry->d_name;
+        if(name[0]<'1'||name[0]>'9')continue;
+        size_t len=1;
+        while(name[len]>='0'&&name[len]<='9')len++;
+        if(name[len]||len>10||(len==1&&name[0]=='1'))continue;
+        memcpy(path+6,name,len);
+        memcpy(path+6+len,"/exe",sizeof "/exe");
+        struct stat64 candidate;
         if(!custom_key_context_stat(path,&candidate) && candidate.st_dev==stock.st_dev && candidate.st_ino==stock.st_ino) {
+            errno=0;long pid=strtol(name,NULL,10);
+            if(errno==ERANGE||pid>INT_MAX)continue;
             context->pid=(int)pid;matches++;
         }
     }
-    closedir(directory);if(matches!=1)return custom_key_context_fail(context,CKC_COUNT,0,0);
+    if(matches!=1)return custom_key_context_fail(context,CKC_COUNT,0,0);
     context->device=stock.st_dev;context->inode=stock.st_ino;
     errno=0;
     if(!custom_key_context_start(context->pid,context->start))return custom_key_context_fail(context,CKC_START,errno,0);
-    char path[64];snprintf(path,sizeof path,"/proc/%d/mem",context->pid);
+    snprintf(path,sizeof path,"/proc/%d/mem",context->pid);
     context->fd=open(path,O_RDONLY|O_CLOEXEC);if(context->fd<0)return custom_key_context_fail(context,CKC_MEM,errno,0);
     unsigned char actual[256];
     for(unsigned i=0;i<sizeof custom_key_stock/sizeof custom_key_stock[0];i++) {
@@ -111,7 +132,7 @@ static int custom_key_context_open(struct custom_key_context *context) {
 /* The singleton application inherits CSAFStateMachine at offset zero. Its
  * getCurrentState reads [this+8]; never execute code in the camera process. */
 static int custom_key_context_ready(struct custom_key_context *context,int allow_playback) {
-    uint32_t application,preview,state,again,run;
+    uint32_t application,preview,state,again,run,ui=0,again_ui=0;
     return custom_key_context_identity(context) &&
         custom_key_context_read(context,0x4c9c5c,&application,4) && application==0x24c0b8 &&
         /* Stock Playback is an inline singleton, returned directly by its
@@ -121,7 +142,161 @@ static int custom_key_context_ready(struct custom_key_context *context,int allow
         custom_key_context_read(context,0x4c9c64,&state,4) &&
             ((state==0x4c9f04 && custom_key_context_read(context,0x4c9f04,&preview,4) &&
                 preview==0x24c838) || (allow_playback && state==0x4da0f0)) &&
+        /* Capture UI state 10 is AF-point selection: its Custom key
+         * (internal 12) is the stock centre-frame action, so the panel
+         * grab must stand down there and forward the press to stock
+         * instead of opening the panel over the selection UI (K02). */
+        custom_key_context_read(context,0x4de4d4,&ui,4) && ui!=10 &&
         custom_key_context_read(context,0x4de4d8,&run,4) && !(run&0x200) &&
-        custom_key_context_read(context,0x4c9c64,&again,4) && state==again;
+        custom_key_context_read(context,0x4c9c64,&again,4) && state==again &&
+        custom_key_context_read(context,0x4de4d4,&again_ui,4) && ui==again_ui;
+}
+/* Movie-recording flag for the REC remap (K01): the stock byte behind
+ * CAPPGUIPreviewView::IsRecordingStarted (m_bIsRecordingStarted at
+ * 0x31f0b0 in the 1.15 ELF; StartMovieRecordMode stores 1 there, init
+ * stores 0). While it reads nonzero the REC press must keep its stock
+ * stop-recording meaning, so capture-idle requires it to be zero. An
+ * unreadable byte fails closed (not idle), never as "not recording". */
+static int custom_key_context_recording(struct custom_key_context *context,
+                                        unsigned char *recording) {
+    unsigned char value=0;
+    if(!custom_key_context_read(context,0x31f0b0,&value,1))return 0;
+    *recording=value;return 1;
+}
+/* Photo-liveview idle for REC remapping: ready(0) plus not recording,
+ * with the app state re-read stable like ready(). Busy capture (run bit
+ * 0x200), playback, menu transitions and an active movie recording all
+ * fail, so the caller leaves those contexts to the stock REC action. */
+static int custom_key_context_ready_capture_idle(struct custom_key_context *context) {
+    uint32_t application,preview,state,again,run,ui=0,again_ui=0;unsigned char recording=1;
+    return custom_key_context_identity(context) &&
+        custom_key_context_read(context,0x4c9c5c,&application,4) && application==0x24c0b8 &&
+        custom_key_context_read(context,0x4c9c64,&state,4) && state==0x4c9f04 &&
+        custom_key_context_read(context,0x4c9f04,&preview,4) && preview==0x24c838 &&
+        /* Liveview only (UI state 1): AF selection (10) and every other
+         * capture sub-state keep the stock REC action untouched. */
+        custom_key_context_read(context,0x4de4d4,&ui,4) && ui==1 &&
+        custom_key_context_read(context,0x4de4d8,&run,4) && !(run&0x200) &&
+        custom_key_context_recording(context,&recording) && !recording &&
+        custom_key_context_read(context,0x4c9c64,&again,4) && state==again &&
+        custom_key_context_read(context,0x4de4d4,&again_ui,4) && ui==again_ui;
+}
+/* Stock 1.15 playback identity. 0x4de4d4 is UI_Get_State(2), the capture
+ * UI state (mapper 0x1bc498 item 2); its value is stale across playback and
+ * must not be used to prove a playback page (a real camera in playback had
+ * ui=7 while the old ui==18 assumption rejected it). The verified
+ * CAPPGUIPlaybackState singleton at 0x4da0f0 is the playback state; the
+ * thumbnail grid, playback menu, photo edit and popup are separate state
+ * objects (e.g. ThumbNailState 0x4d9fe8, PopupState 0x4c9bbc).
+ *
+ * Playback evidence (state + capture-not-busy, both reads stable) is enough
+ * to open the SRW picker manually, but never proves a still photo: use
+ * ready_playback_photo for that gate. Single-photo identity additionally
+ * requires PB state 205 == 0 at 0x4de5c0 (protected/uploading sub-states
+ * excluded), UI_Get_Value(502) at 0x4db294 in the still-image set (the
+ * single-view OK handler @190bc4 sends 2/3 to Movie, 1/4/5/6/7 are still
+ * images and 8 is empty), and in-range DCF folder/number globals at
+ * 0x4db3b4/0x4db3b8. Every sample is double-read. */
+static int custom_key_context_playback_values(uint32_t application,uint32_t state,
+        uint32_t run,uint32_t again_state,uint32_t again_run) {
+    return application==0x24c0b8 && state==0x4da0f0 && !(run&0x200) &&
+        again_state==state && again_run==run;
+}
+static int custom_key_context_playback_photo_page_values(uint32_t application,uint32_t state,
+        uint32_t run,uint32_t pb_state,uint32_t media_value,
+        uint32_t again_state,uint32_t again_run,uint32_t again_pb_state,
+        uint32_t again_media_value) {
+    return custom_key_context_playback_values(application,state,run,again_state,again_run) &&
+        pb_state==0 && (media_value==1||media_value==4||media_value==5||
+                        media_value==6||media_value==7) &&
+        again_pb_state==pb_state && again_media_value==media_value;
+}
+static int custom_key_context_playback_photo_id_values(uint32_t application,uint32_t state,
+        uint32_t run,uint32_t pb_state,uint32_t media_value,
+        uint32_t folder,uint32_t number,uint32_t again_state,uint32_t again_run,
+        uint32_t again_pb_state,uint32_t again_media_value,uint32_t again_folder,
+        uint32_t again_number) {
+    return custom_key_context_playback_photo_page_values(application,state,run,pb_state,
+            media_value,again_state,again_run,again_pb_state,again_media_value) &&
+        folder>=1 && folder<=999 && number>=1 && number<=9999 &&
+        again_folder==folder && again_number==number;
+}
+/* Reliable playback evidence without claiming a single photo or a locatable
+ * image: a still image is excluded here only by the photo-page helper. */
+static int custom_key_context_ready_playback(struct custom_key_context *context) {
+    uint32_t application=0,state=0,run=0,again_state=0,again_run=0;
+    return custom_key_context_identity(context) &&
+        custom_key_context_read(context,0x4c9c5c,&application,4) &&
+        custom_key_context_read(context,0x4c9c64,&state,4) && state==0x4da0f0 &&
+        custom_key_context_read(context,0x4de4d8,&run,4) &&
+        custom_key_context_read(context,0x4c9c64,&again_state,4) &&
+        custom_key_context_read(context,0x4de4d8,&again_run,4) &&
+        custom_key_context_playback_values(application,state,run,again_state,again_run);
+}
+/* Playback still-photo page: excludes video (media 2/3), empty (8), protected
+ * PB205!=0, liveview, thumbnail grid, menus, popup and photo edit. Folder/
+ * number may be unreadable/invalid; callers then open the manual SRW list. */
+static int custom_key_context_ready_playback_photo(struct custom_key_context *context) {
+    uint32_t application=0,state=0,run=0,pb_state=0,media_value=0;
+    uint32_t again_state=0,again_run=0,again_pb_state=0,again_media_value=0;
+    return custom_key_context_identity(context) &&
+        custom_key_context_read(context,0x4c9c5c,&application,4) &&
+        custom_key_context_read(context,0x4c9c64,&state,4) && state==0x4da0f0 &&
+        custom_key_context_read(context,0x4de4d8,&run,4) &&
+        custom_key_context_read(context,0x4de5c0,&pb_state,4) &&
+        custom_key_context_read(context,0x4db294,&media_value,4) &&
+        custom_key_context_read(context,0x4c9c64,&again_state,4) &&
+        custom_key_context_read(context,0x4de4d8,&again_run,4) &&
+        custom_key_context_read(context,0x4de5c0,&again_pb_state,4) &&
+        custom_key_context_read(context,0x4db294,&again_media_value,4) &&
+        custom_key_context_playback_photo_page_values(application,state,run,pb_state,
+            media_value,again_state,again_run,again_pb_state,again_media_value);
+}
+/* Playback-photo check reporting the stable folder/number so a caller
+ * can detect an image change during a hold
+ * (page/current-image switch must not inherit a trigger earned on the
+ * previous image). Outputs are written only on success. */
+static int custom_key_context_ready_playback_photo_id(struct custom_key_context *context,
+        uint32_t *folder_out,uint32_t *number_out) {
+    uint32_t application=0,state=0,run=0,pb_state=0,media_value=0;
+    uint32_t folder=0,number=0,again_state=0,again_run=0,again_pb_state=0;
+    uint32_t again_media_value=0,again_folder=0,again_number=0;
+    /* Most polls occur during live view. Reject it before reading the
+     * playback fields, keeping both full identity samples for a photo. */
+    int ready=custom_key_context_identity(context) &&
+        custom_key_context_read(context,0x4c9c64,&state,4) && state==0x4da0f0 &&
+        custom_key_context_read(context,0x4c9c5c,&application,4) &&
+        custom_key_context_read(context,0x4de4d8,&run,4) &&
+        custom_key_context_read(context,0x4de5c0,&pb_state,4) &&
+        custom_key_context_read(context,0x4db294,&media_value,4) &&
+        custom_key_context_read(context,0x4db3b4,&folder,4) &&
+        custom_key_context_read(context,0x4db3b8,&number,4) &&
+        custom_key_context_read(context,0x4c9c64,&again_state,4) &&
+        custom_key_context_read(context,0x4de4d8,&again_run,4) &&
+        custom_key_context_read(context,0x4de5c0,&again_pb_state,4) &&
+        custom_key_context_read(context,0x4db294,&again_media_value,4) &&
+        custom_key_context_read(context,0x4db3b4,&again_folder,4) &&
+        custom_key_context_read(context,0x4db3b8,&again_number,4) &&
+        custom_key_context_playback_photo_id_values(application,state,run,pb_state,
+            media_value,folder,number,again_state,again_run,again_pb_state,
+            again_media_value,again_folder,again_number);
+    if(ready) {
+        if(folder_out)*folder_out=folder;
+        if(number_out)*number_out=number;
+    }
+    return ready;
+}
+/* Distinguishes "readable stock context, definitely not a photo-single"
+ * from "context could not be read at all" (camera process gone, identity
+ * mismatch, short read). Callers that treat not-photo as a positive
+ * decision (configured Fn-long dispatch) must require this, so an
+ * unreadable camera falls back to stock instead of firing an action. */
+static int custom_key_context_playback_readable(struct custom_key_context *context) {
+    uint32_t application=0,state=0,ui=0;
+    return custom_key_context_identity(context) &&
+        custom_key_context_read(context,0x4c9c5c,&application,4) &&
+        application==0x24c0b8 &&
+        custom_key_context_read(context,0x4c9c64,&state,4) &&
+        custom_key_context_read(context,0x4de4d4,&ui,4);
 }
 #endif

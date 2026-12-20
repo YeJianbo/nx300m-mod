@@ -35,6 +35,12 @@ data class CameraProfile(
     val galleryWriteback: Boolean = false,
     val galleryOriginalBackup: Boolean = false,
     val httpAuth: Boolean = false,
+    /** Wireless single-look import (POST /api/v1/looks/import) plus the baseline table endpoint. Older services omit it. */
+    val looksImport: Boolean = false,
+    /** Body status fields on /api/v1/camera/status (counters, raw capacity, manual temperature refresh). Older services omit it. */
+    val bodyStatus: Boolean = false,
+    /** Cheap read-only media-change probe (/api/v1/media-changes) with card-session token and closed-file records. Older services omit it. */
+    val mediaChanges: Boolean = false,
 ) {
     val screenOnly: Boolean get() = screenMirroring && !sensorLiveview && !liveviewMjpeg
     val hasBodySettings: Boolean get() = isoControls || shutterLimit || dialLock || colorStyle || pictureWizard || looks || recipes || recipeStyle
@@ -71,7 +77,8 @@ data class CameraProfile(
                 cap("picture_wizard", false), cap("looks", false), cap("lut_selection", false),
                 cap("gallery_preview", false), cap("recipes", false), cap("recipe_style", false),
                 cap("gallery_writeback", false), cap("gallery_original_backup", false),
-                MiniJson.bool(info, "http_auth") == true)
+                MiniJson.bool(info, "http_auth") == true,
+                cap("looks_import", false), cap("body_status", false), cap("media_changes", false))
         }
     }
 }

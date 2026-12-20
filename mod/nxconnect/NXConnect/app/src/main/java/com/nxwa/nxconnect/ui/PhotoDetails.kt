@@ -31,14 +31,31 @@ data class SourcePhotoInfo(
 )
 
 object PhotoDetails {
+    private const val EXIF_PREFIX_BYTES = 256 * 1024
+
     suspend fun read(camera: NxCamera, group: MediaGroup, cache: File, edits: String? = null): SourcePhotoInfo = withContext(Dispatchers.IO) {
         val source = group.jpeg ?: group.primary
         val temp = File.createTempFile("source-exif-", ".${source.name.substringAfterLast('.')}", cache)
         try {
             val header = if (source.ext in setOf("jpg", "jpeg")) camera.fetchJpegMetadata(source) else null
             if (header != null) temp.writeBytes(header.bytes)
-            else temp.outputStream().use { output ->
-                camera.downloadMedia(source, { _, _ -> }, onChunk = { bytes, count -> output.write(bytes, 0, count) })
+            else {
+                if (source.ext !in setOf("jpg", "jpeg")) {
+                    val prefix = runCatching {
+                        camera.fetchMediaPrefix(source, EXIF_PREFIX_BYTES)
+                    }.getOrNull()
+                    if (prefix != null && prefix.isNotEmpty()) {
+                        temp.writeBytes(prefix)
+                        val parsed = runCatching { parse(temp, edits) }.getOrNull()
+                        if (parsed != null && parsed.resolution.isNotEmpty() &&
+                            parsed.date != "拍摄时间未记录" && parsed.camera != "相机型号未记录") {
+                            return@withContext parsed
+                        }
+                    }
+                }
+                temp.outputStream().use { output ->
+                    camera.downloadMedia(source, { _, _ -> }, onChunk = { bytes, count -> output.write(bytes, 0, count) })
+                }
             }
             parse(temp, edits)
         } finally {

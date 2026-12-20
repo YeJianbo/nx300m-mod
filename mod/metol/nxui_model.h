@@ -2,6 +2,12 @@
 #define NXUI_MODEL_H
 #include <stddef.h>
 #define NXUI_MAX_RECIPES 256
+/* LUT panel capacity: the backend catalogue (NX_LUT_MAX_LOOKS) holds 256
+ * looks, and the panel additionally keeps the __off row in slot 0, so every
+ * array indexed by a LUT-panel row needs one slot more than the looks cap.
+ * Plain recipes keep NXUI_MAX_RECIPES; only the LUT choices use this. */
+#define NXUI_MAX_LUT_LOOKS NXUI_MAX_RECIPES
+#define NXUI_MAX_LUT_CHOICES (NXUI_MAX_LUT_LOOKS+1)
 #define NXUI_MAX_ITEMS 64
 #define NXUI_PATH 512
 #define NXUI_DEBOUNCE_MS 150

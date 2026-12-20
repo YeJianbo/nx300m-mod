@@ -323,15 +323,18 @@ class MainActivity : AppCompatActivity() {
         home.btnLensMetadata.setOnClickListener { photoPicker.launch(arrayOf("image/jpeg", "image/x-samsung-srw", "application/octet-stream")) }
         val modes = intArrayOf(-1, 1, 2)
         val labels = arrayOf("跟随系统", "浅色", "深色")
-        val mode = getSharedPreferences("appearance", 0).getInt("mode", -1)
-        home.btnAppearance.text = "外观 · " + labels[modes.indexOf(mode).coerceAtLeast(0)]
+        val initialMode = getSharedPreferences("appearance", 0).getInt("mode", -1)
+        home.btnAppearance.text = "外观 · " + labels[modes.indexOf(initialMode).coerceAtLeast(0)]
         home.btnAppearance.setOnClickListener {
+            val mode = getSharedPreferences("appearance", 0).getInt("mode", -1)
             NxDialogBuilder(this)
                 .setTitle("外观")
                 .setSingleChoiceItems(labels, modes.indexOf(mode).coerceAtLeast(0)) { dialog, which ->
-                    getSharedPreferences("appearance", 0).edit().putInt("mode", modes[which]).apply()
+                    val selectedMode = modes[which]
+                    getSharedPreferences("appearance", 0).edit().putInt("mode", selectedMode).apply()
+                    home.btnAppearance.text = "外观 · " + labels[which]
                     dialog.dismiss()
-                    androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(modes[which])
+                    androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(selectedMode)
                 }.setNegativeButton("取消", null).show()
         }
         manual.btnSimulator.visibility = if (Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("Emulator") || Build.MODEL.contains("sdk_gphone")) View.VISIBLE else View.GONE

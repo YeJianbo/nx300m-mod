@@ -19,37 +19,33 @@ ROOT=${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}
 NX300M_MOD_SOURCE_ROOT=$ROOT
 NX300M_MOD_SOURCE_ID=$(stat -c '%d:%i' "$ROOT")
 export NX300M_MOD_SOURCE_ROOT NX300M_MOD_SOURCE_ID
+# The catalogue follows the card. Both executables belong to the active runtime.
+if [ -z "${NX300M_MOD_ROOT:-}" ]; then
+    case $0 in
+        */*) NX300M_MOD_ROOT=$(CDPATH= cd -P "${0%/*}" && pwd -P) || exit 1 ;;
+        *) note 'lut cycle: runtime root missing'; exit 1 ;;
+    esac
+fi
+export NX300M_MOD_ROOT
 feedback() {
     text=$1
     note "lut cycle feedback: $text"
     lifetime=${2:-650}
-    # Prefer the launcher beside this script: from the RAM stage the panel
-    # binaries are hard-linked instead of copied and compared from SD.
-    panel_script=$ROOT/lut-panel.sh
-    script_dir=
-    case $0 in
-        */*) script_dir=$(CDPATH= cd -P "${0%/*}" 2>/dev/null && pwd -P) || script_dir= ;;
+    panel_script=$NX300M_MOD_ROOT/lut-panel.sh
+    case $NX300M_MOD_ROOT in
+        */runtime)
+            NX300M_MFW_RAM_BASE=${NX300M_MFW_RAM_BASE:-${NX300M_MOD_ROOT%/runtime}}
+            export NX300M_MFW_RAM_BASE ;;
     esac
-    if [ -n "$script_dir" ] && [ -f "$script_dir/lut-panel.sh" ]; then
-        panel_script=$script_dir/lut-panel.sh
-        case $script_dir in
-            */runtime)
-                if [ -z "${NX300M_MFW_RAM_BASE:-}" ]; then
-                    NX300M_MFW_RAM_BASE=${script_dir%/runtime}
-                    export NX300M_MFW_RAM_BASE
-                fi
-                ;;
-        esac
-    fi
     # Feedback is read-only: do not reload the hook or overwrite panel backup.
     if ! NXUI_LOCK_TAG=-flash NXUI_LUT_NOTICE="$text" NX300M_MOD_SOURCE_ROOT="$ROOT" /bin/sh "$panel_script" --dry-run --lifetime-ms "$lifetime"; then
         note 'lut cycle: feedback panel unavailable'
         printf 'NX300M LUT: %s (feedback panel unavailable)\n' "$text" >&2
     fi
 }
-engine=$ROOT/bin/lut_engine.arm
+engine=$NX300M_MOD_ROOT/bin/lut_engine.arm
 [ -x "$engine" ] || { note 'lut cycle: engine binary missing'; feedback '切换失败：缺少 LUT 后端'; exit 1; }
-if ! NX300M_MOD_ROOT="$ROOT" "$engine" restore-selection; then
+if ! "$engine" restore-selection; then
     note 'lut cycle: saved selection unavailable; continuing with current selection'
 fi
 strength=100
@@ -122,7 +118,7 @@ label=$(awk -F'|' -v k="$next" '$1==k{print $2; exit}' "$ROOT/looks.txt" 2>/dev/
 # warning/failure outcomes this flash must not claim.
 ( feedback "$label" 400 ) &
 result=0
-output=$(NX300M_MOD_ROOT="$ROOT" "$engine" apply "$next" "$strength" 2>&1) || result=$?
+output=$("$engine" apply "$next" "$strength" 2>&1) || result=$?
 printf '%s\n' "$output"
 note "lut cycle engine: $output"
 note "lut cycle engine exit=$result next=$next"

@@ -57,8 +57,61 @@ fw_restore() { # preference-name command allowed-values...
 }
 if [ -f "$state/fw-mode-lock" ] || [ -f "$state/fw-animation" ] || [ -f "$state/fw-auto-iso-lock" ]; then
     if wait_bridge firmware-mod; then
-        fw_restore fw-mode-lock mode-lock 0 1
-        fw_restore fw-animation animation 0 1 2
+        # Same live-owner rule as panel-actions.sh, judged by status output
+        # rather than helper presence: mode_dial_x11 status prints the live
+        # mapping (0/1), and settings_animation status prints
+        # "<pid> <mode> <installed>" where installed=1 only when the RAM
+        # blob owns the dial entries. A bare exit 0 also answers for
+        # untouched stock entries, which proves nothing about ownership.
+        # Poll up to ~35 s (the RAM restore scripts wait up to 30 s for
+        # liveview) for the RAM owner to take effect, then let the bridge
+        # replay the saved value instead of losing it when neither side
+        # became ready. A status refusal (the bridge already owns the
+        # entries) breaks out at once. This keeps the bridge and
+        # animation-restore.sh from writing the dial entries twice.
+        mode_ram_ready=0
+        if [ -f "$root/bin/mode_dial_x11.arm" ] && [ ! -L "$root/bin/mode_dial_x11.arm" ] && [ -x "$root/bin/mode_dial_x11.arm" ]; then
+            i=0
+            while [ "$i" -lt 70 ]; do
+                # Re-read each pass: a manual choice during the wait wins.
+                saved_mode=
+                [ -f "$state/fw-mode-lock" ] && [ ! -L "$state/fw-mode-lock" ] && IFS= read -r saved_mode < "$state/fw-mode-lock"
+                case $saved_mode in 0|1) ;; *) break ;; esac
+                actual_mode=$("$root/bin/mode_dial_x11.arm" status 2>/dev/null)
+                status_rc=$?
+                if [ "$status_rc" = 0 ] && [ "$actual_mode" = "$saved_mode" ]; then
+                    mode_ram_ready=1; break
+                fi
+                # rc 0 with a stale mapping: RAM restore still pending.
+                # rc 75: another transaction holds the helper lock.
+                [ "$status_rc" = 0 ] || [ "$status_rc" = 75 ] || break
+                i=$((i+1)); sleep 0.5
+            done
+        fi
+        [ "$mode_ram_ready" = 1 ] || fw_restore fw-mode-lock mode-lock 0 1
+        animation_ram_ready=0
+        if [ -f "$root/bin/settings_animation.arm" ] && [ ! -L "$root/bin/settings_animation.arm" ] && [ -x "$root/bin/settings_animation.arm" ]; then
+            i=0
+            while [ "$i" -lt 70 ]; do
+                animation_status=$("$root/bin/settings_animation.arm" status 2>/dev/null)
+                animation_rc=$?
+                if [ "$animation_rc" = 0 ]; then
+                    set -- $animation_status
+                    [ "$#" -eq 3 ] || break
+                    if [ "$3" = 1 ]; then animation_ram_ready=1; break; fi
+                    # Stock entries with saved mode 0 are already effective;
+                    # the RAM helper installs nothing for mode 0.
+                    saved_animation=
+                    [ -f "$state/fw-animation" ] && [ ! -L "$state/fw-animation" ] && IFS= read -r saved_animation < "$state/fw-animation"
+                    if [ "$saved_animation" = 0 ] && [ "$2" = 0 ]; then animation_ram_ready=1; break; fi
+                else
+                    # rc 75: another transaction holds the helper lock.
+                    [ "$animation_rc" = 75 ] || break
+                fi
+                i=$((i+1)); sleep 0.5
+            done
+        fi
+        [ "$animation_ram_ready" = 1 ] || fw_restore fw-animation animation 0 1 2
         # A saved explicit ceiling supersedes the older 6400 lock. Otherwise
         # replaying both settings silently pins a requested 12800/25600 to
         # 6400 inside the firmware-mod SetUserData hook.

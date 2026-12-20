@@ -21,6 +21,14 @@ data class CameraOverview(
     val batteryLevel: Int? = null,
     val batteryPercent: Int? = null,
     val charging: Boolean? = null,
+    val shutterCount: Long? = null,
+    val captureReleaseCount: Long? = null,
+    val batteryCapacityRaw: Long? = null,
+    val temperatureC: Int? = null,
+    val dspTemperatureC: Int? = null,
+    val voltageMv: Int? = null,
+    /** 相机端计数采样未完成时为 true（首帧可能尚无计数行）。 */
+    val countersPending: Boolean = false,
     val mode: String? = null,
     val drive: String? = null,
     // ---- 来自 shell（装了 mod 才有 telnet）----

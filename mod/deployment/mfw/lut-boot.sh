@@ -7,7 +7,55 @@ HERE=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 source_root=${NX300M_MOD_SOURCE_ROOT:-/mnt/mmc/nx300m-mod}
 fixture=${NX_SF_PROBE_FIXTURE:-0}
 case $fixture:$source_root in 0:/mnt/mmc/nx300m-mod|1:/perf) ;; *) exit 1 ;; esac
+state=${NX_SERVICE_STATE_DIR:-${NX_STATE_DIR:-/tmp/nx300m-mfw/state}}
+# A RAM task can outlive the card it started on. Check the kernel's
+# mount table before touching the card; dev:ino can repeat after remount.
+boot_mount() {
+    if [ "$fixture" = 1 ]; then printf 'fixture\n'; return; fi
+    awk '$5=="/mnt/mmc" { id=$1; rw=($6 ~ /(^|,)rw(,|$)/) }
+         END { if (!id || !rw) exit 1; print id }' /proc/self/mountinfo
+}
+boot_mount_id=$(boot_mount) || { printf 'LUT_BOOT no writable SD mount\n' >&2; exit 75; }
+[ ! -e "$state/media-paused" ] || { printf 'LUT_BOOT media paused\n' >&2; exit 75; }
 source_id=$(stat -c '%d:%i' "$source_root") || exit 1
+[ "${NX300M_MOD_SOURCE_ID:-$source_id}" = "$source_id" ] ||
+    { printf 'LUT_BOOT staged SD source changed\n' >&2; exit 75; }
+boot_same_card() {
+    [ ! -e "$state/media-paused" ] &&
+        [ "$(boot_mount)" = "$boot_mount_id" ] &&
+        [ "$(stat -c '%d:%i' "$source_root")" = "$source_id" ]
+}
+boot_media_check() {
+    # Still and preview may each have spent seconds waiting. A camera
+    # that was idle on entry can now be blocked in the kernel.
+    if [ "$fixture" = 0 ] && [ "${1:-}" != before-idle ]; then
+        camera_wait=0
+        while :; do
+            camera_stat=
+            IFS= read -r camera_stat 2>/dev/null < "$camera/stat" || :
+            camera_state=${camera_stat##*) }
+            camera_state=${camera_state%% *}
+            case $camera_state in
+                S|R) break ;;
+                D|t|T)
+                    # SD scans and another control's short stop can straddle
+                    # prewarm. Only proceed once the camera is running again.
+                    if [ "$camera_wait" -lt 8 ]; then
+                        camera_wait=$((camera_wait+1))
+                        sleep 0.1 2>/dev/null || sleep 1
+                        continue
+                    fi ;;
+            esac
+            printf 'LUT_BOOT camera unavailable or blocked; stopping restore\n' >&2
+            exit 75
+        done
+    fi
+    boot_same_card && return 0
+    boot_card_lost=1
+    printf 'LUT_BOOT media unavailable or changed; stopping restore\n' >&2
+    exit 75
+}
+boot_card_lost=0
 export NX300M_MOD_SOURCE_ROOT="$source_root" NX300M_MOD_SOURCE_ID="$source_id"
 export NX300M_MOD_ROOT="$HERE" NX_MOD_ROOT="$HERE"
 # The engine reads the dual-slot choice store plus the legacy files; this
@@ -19,7 +67,6 @@ for candidate in "$source_root/.state/lut-choice.0" "$source_root/.state/lut-cho
 done
 [ -n "$saved" ] || exit 0
 case $(stat -f -c '%T' "$HERE") in tmpfs|ramfs) ;; *) exit 1 ;; esac
-state=${NX_SERVICE_STATE_DIR:-${NX_STATE_DIR:-/tmp/nx300m-mfw/state}}
 boot_diag=${NX_BOOT_DIAG:-1}
 boot_serialize=${NX_BOOT_SERIALIZE:-1}
 boot_milestone_sync=${NX_BOOT_MILESTONE_SYNC:-0}
@@ -56,6 +103,7 @@ if [ "$boot_serialize" != 0 ] && [ ! -L "$state/boot-restore.active" ]; then
         rm -f "$state/boot-restore.active.$$" 2>/dev/null || :
 fi
 boot_milestone_sync() {
+    [ "$boot_card_lost" = 0 ] || return 0
     [ "$boot_milestone_sync" = 1 ] ||
         { [ -f "$source_root/BOOT_MILESTONE_SYNC" ] && [ ! -L "$source_root/BOOT_MILESTONE_SYNC" ]; } ||
         return 0
@@ -68,6 +116,7 @@ boot_status() {
 boot_note() {
     note="$(date -u '+%Y-%m-%dT%H:%M:%SZ') LUT_BOOT $*"
     printf '%s\n' "$note"
+    [ "$boot_card_lost" = 0 ] || return 0
     # Bounded control-event evidence survives battery removal. No frame I/O.
     log=$source_root/logs/fn-key.log
     if [ -f "$log" ] && [ ! -L "$log" ]; then printf '%s\n' "$note" >> "$log" || :; fi
@@ -116,7 +165,8 @@ boot_done=0
 # inside that window turned the restore into a 7 s first-screen stall and made
 # a user-opened panel miss its submit window. Wait, read-only and bounded, for
 # the main thread to look idle before the heavy boot restore. This never
-# blocks the stock UI (it only yields CPU) and falls through at the deadline.
+# blocks the stock UI. A runnable thread may continue at the deadline;
+# a thread still blocked in uninterruptible sleep must not be attached.
 # Revert with NX_BOOT_IDLE_WAIT=0.
 boot_idle_wait() {
     [ "$fixture" = 0 ] || return 0
@@ -150,7 +200,7 @@ boot_idle_wait() {
             set -- $idle_sc
             idle_syscall=${1:--}
         fi
-        if [ "$idle_state" = R ] && [ "$idle_syscall" = running ]; then
+        if [ "$idle_state" = D ] || { [ "$idle_state" = R ] && [ "$idle_syscall" = running ]; }; then
             idle_seen=0
         else
             idle_seen=$((idle_seen+1))
@@ -159,10 +209,15 @@ boot_idle_wait() {
         sleep 0.1 2>/dev/null || sleep 1
         idle_waited=$((idle_waited+100))
     done
+    if [ "$idle_state" = D ]; then
+        boot_card_lost=1
+        printf 'LUT_BOOT camera blocked in D state after %s ms; stopping restore\n' "$idle_waited" >&2
+        return 75
+    fi
     boot_note "idle-wait state=$idle_state syscall=$idle_syscall waited_ms=$idle_waited idle=$idle_seen"
 }
 # Foreground admission prewarm: once the main thread is idle, fill the shared
-# /var/run cache under nice 19 so `lut_engine boot` hits cached file identity
+# /var/run cache below camera priority so `lut_engine boot` hits cached file identity
 # and its ptrace window covers only the slot write, not the 8.4 MB hash. The
 # background prewarm uses the same lock, so the two never hash in parallel.
 # Revert with NX_BOOT_PREWARM=0.
@@ -184,8 +239,8 @@ boot_prewarm_admission() {
         # while this loop waited for it.
         if [ ! -e "$state/lut-admission-prewarmed" ]; then
             prewarm_at=$(date +%s)
-            if nice -n 19 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
-                --pid "$1" >/dev/null 2>&1; then
+            if nice -n 5 "$HERE/bin/lut_live_loader.arm" admission-prewarm \
+                --pid "$1" 5>&- >/dev/null 2>&1; then
                 : > "$state/lut-admission-prewarmed" 2>/dev/null || :
                 boot_note "prewarm admission elapsed_s=$(( $(date +%s) - prewarm_at ))"
             else
@@ -220,7 +275,7 @@ boot_wait_smartfilter_prewarm() {
     if [ "$prewarm_lock" = 1 ]; then
         if [ ! -e "$state/admission-prewarmed" ]; then
             prewarm_sf_at=$(date +%s)
-            if nice -n 19 /bin/sh "$HERE/smartfilter-preview.sh" admission-prewarm >/dev/null 2>&1; then
+            if nice -n 5 /bin/sh "$HERE/smartfilter-preview.sh" admission-prewarm 5>&- >/dev/null 2>&1; then
                 : > "$state/admission-prewarmed" 2>/dev/null || :
                 boot_note "prewarm smartfilter elapsed_s=$(( $(date +%s) - prewarm_sf_at ))"
             else
@@ -239,61 +294,63 @@ boot_exit() {
     boot_restore_clear || :
     if [ "$boot_done" != 1 ]; then
         boot_status failed || :
-        boot_note "failed rc=$rc; preference retained" || :
-        boot_milestone_sync || :
+        # RAM logs vanish on power-off. Only report to the original live mount.
+        if [ "$boot_card_lost" = 0 ] && boot_same_card; then
+            boot_note "failed stage=$boot_phase rc=$rc camera_wait=${camera_wait:-0} camera_state=${camera_state:--}; preference retained" || :
+        else
+            printf 'LUT_BOOT failed stage=%s rc=%s; preference retained\n' "$boot_phase" "$rc"
+        fi
     fi
     exit "$rc"
 }
+boot_phase=camera
 trap boot_exit EXIT
 boot_status restoring
 boot_note 'begin'
 boot_milestone_sync
-# Library presence is a readiness gate, not proof of image processing. Only
-# one admitted installation is attempted; unresolved loader errors are kept.
-attempt=0
-while [ "$attempt" -lt 30 ]; do
-    camera=
-    count=0
-    for process in /proc/[0-9]*; do
-        # comm is a cheap built-in read and Linux truncates it to 15 bytes.
-        # It only narrows candidates; the executable remains the identity gate.
-        IFS= read -r camera_comm 2>/dev/null < "$process/comm" || continue
-        if [ "$fixture" = 1 ]; then
-            [ "$camera_comm" = smartfilter_fix ] || continue
-        else
-            [ "$camera_comm" = di-camera-app-n ] || continue
-        fi
-        executable=$(readlink "$process/exe" 2>/dev/null) || continue
-        if [ "$fixture" = 1 ]; then
-            [ "$executable" = /mnt/mmc/bin/smartfilter_fixture.arm ] || continue
-        else
-            [ "$executable" = /usr/bin/di-camera-app-nx300 ] || continue
-        fi
-        count=$((count+1)); camera=$process
-    done
-    if [ "$count" = 1 ] && awk '
-        index($0,"/libiq-fw-slpcam.so") { iq=1 }
-        index($0,"/libudd.so.3.1") { udd=1 }
-        END { exit !(iq && udd) }
-    ' "$camera/maps"; then break; fi
-    attempt=$((attempt+1)); sleep 1
-done
-[ "$attempt" -lt 30 ] || { printf 'LUT_BOOT camera readiness timeout\n' >&2; exit 1; }
+# Library presence is a readiness gate, not proof of image processing.
+set -- wait-camera
+[ "$fixture" != 1 ] || set -- "$@" --fixture
+camera_pid=$("$HERE/bin/lut_live_loader.arm" "$@" 5>&-) || {
+    printf 'LUT_BOOT camera readiness failed or timed out\n' >&2
+    exit 1
+}
+case $camera_pid in ''|0|1|*[!0-9]*) exit 1 ;; esac
+camera=/proc/$camera_pid
+boot_media_check before-idle
 boot_diag_sample pre-boot "$camera"
 boot_idle_wait "${camera##*/}"
+boot_phase=still
+boot_media_check
 boot_prewarm_admission "${camera##*/}"
+boot_media_check
 still_rc=0
-NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot || still_rc=$?
-if [ "$still_rc" -eq 75 ]; then
-    # The Still loader timed out before attaching to the cold liveview.
-    # It gives each attempt its own readiness check and process admission.
-    boot_note 'Still liveview not ready; retrying once'
+NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot 5>&- || still_rc=$?
+if [ "$still_rc" -eq 75 ] || [ "$still_rc" -eq 3 ]; then
     sleep 1
+    boot_media_check
+    # A concurrent menu install can briefly own the camera threads. Exit 3
+    # also covers permanent failures: require a fresh, successful read-only
+    # admission with stable, untraced threads and both original slots.
+    if [ "$still_rc" -eq 3 ]; then
+        guard=/tmp/nx300m-smartfilter-preview.uncertain
+        [ ! -e "$guard" ] && [ ! -L "$guard" ] || exit 3
+        status_json=$("$HERE/bin/lut_live_loader.arm" status --pid "${camera##*/}" 5>&-) || exit 3
+        case $status_json in
+            *'"rw_slots_original":true,"ram_hooks_installed":false,'*) ;;
+            *) exit 3 ;;
+        esac
+        unset status_json
+    fi
+    boot_media_check
+    boot_note "Still retry once rc=$still_rc"
     still_rc=0
-    NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot || still_rc=$?
+    NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$HERE/bin/lut_engine.arm" boot 5>&- || still_rc=$?
 fi
 [ "$still_rc" -eq 0 ] || exit "$still_rc"
+boot_media_check
 boot_note 'Still restored'
+boot_phase=liveview
 boot_milestone_sync
 boot_diag_sample post-boot "$camera"
 preview=0
@@ -312,7 +369,7 @@ case $preview in
             # One bounded process repeats the same read-only judgement every
             # 500 ms. An engine without this control returns 2 immediately, so
             # the per-sample loop below keeps the old contract for it.
-            "$HERE/bin/lut_engine.arm" wait-liveview 120000 >/dev/null 2>&1 || lv_rc=$?
+            "$HERE/bin/lut_engine.arm" wait-liveview 120000 5>&- >/dev/null 2>&1 || lv_rc=$?
             case $lv_rc in
                 0) : ;;
                 3) lv_wait=240 ;;
@@ -324,16 +381,23 @@ case $preview in
                     lv_rc=0
                     while [ "$lv_wait" -lt 240 ]; do
                         lv_rc=0
-                        "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
-                        if [ "$lv_rc" = 0 ] || [ "$lv_rc" = 2 ] || [ -e /var/run/nx300m-preview-backend ]; then
+                        "$HERE/bin/lut_engine.arm" liveview-ready 5>&- >/dev/null 2>&1 || lv_rc=$?
+                        if [ "$lv_rc" = 0 ] || [ -e /var/run/nx300m-preview-backend ]; then
                             break
                         fi
+                        [ "$lv_rc" = 3 ] || exit "$lv_rc"
                         lv_wait=$((lv_wait+1))
                         sleep 0.5 2>/dev/null || sleep 1
                     done ;;
             esac
+            boot_media_check
             boot_diag_sample post-lv "$camera" "lv_wait=$lv_wait lv_rc=$lv_rc"
+            if [ "$lv_wait" -ge 240 ]; then
+                boot_note 'liveview not ready; skipping preview'
+                exit 75
+            fi
         fi
+        preview=0
         if [ -f "$source_root/.state/lut-preview" ] && [ ! -L "$source_root/.state/lut-preview" ]; then
             IFS= read -r preview < "$source_root/.state/lut-preview" || preview=0
         fi
@@ -342,18 +406,35 @@ case $preview in
             # even if no LUT is applied yet (identity passthrough keeps liveview ready).
             if [ -f /var/run/nx300m-preview-backend ]; then
                 IFS= read -r current_backend < /var/run/nx300m-preview-backend || current_backend=
-                [ "$current_backend" != smartfilter ] || restored_preview=1
+                if [ "$current_backend" = smartfilter ]; then
+                    # A snapshot can retain the backend but not the current
+                    # table. Boot staged Still with preview sync suppressed.
+                    if [ -f /var/run/nx300m-lut-selection ] &&
+                       [ ! -e /var/run/nx300m-panel-preview-owner ]; then
+                        NX300M_LUT_SKIP_PREVIEW_SYNC=0 "$HERE/bin/lut_engine.arm" sync-preview 5>&-
+                        boot_note 'resident preview sync requested'
+                    fi
+                    restored_preview=1
+                fi
             fi
             if [ "$restored_preview" != 1 ]; then
                 if [ "$fixture" = 1 ]; then
-                    /bin/sh "$HERE/smartfilter-preview.sh" enable-s2
+                    /bin/sh "$HERE/smartfilter-preview.sh" enable-s2 5>&-
                     restored_preview=1
                 else
+                    boot_phase=preview-prewarm
                     boot_wait_smartfilter_prewarm
                     boot_try=0
                     while [ "$boot_try" -lt 3 ]; do
+                        boot_phase=preview-check
+                        boot_media_check
+                        # A user can turn preview off during prewarm/retry.
+                        pref=$source_root/.state/lut-preview
+                        [ -f "$pref" ] && [ ! -L "$pref" ] &&
+                            IFS= read -r preview < "$pref" && [ "$preview" = 1 ] || break
                         boot_rc=0
-                        /bin/sh "$HERE/smartfilter-preview.sh" enable-s2 || boot_rc=$?
+                        boot_phase=enable-s2
+                        /bin/sh "$HERE/smartfilter-preview.sh" enable-s2 5>&- || boot_rc=$?
                         if [ "$boot_rc" -eq 0 ]; then
                             restored_preview=1
                             break
@@ -378,11 +459,14 @@ case $preview in
                             wait_retry=0
                             while [ "$wait_retry" -lt 60 ]; do
                                 lv_rc=0
-                                "$HERE/bin/lut_engine.arm" liveview-ready >/dev/null 2>&1 || lv_rc=$?
-                                [ "$lv_rc" != 0 ] && [ "$lv_rc" != 2 ] || break
+                                "$HERE/bin/lut_engine.arm" liveview-ready 5>&- >/dev/null 2>&1 || lv_rc=$?
+                                [ "$lv_rc" != 0 ] || break
+                                [ "$lv_rc" = 3 ] || exit "$lv_rc"
                                 wait_retry=$((wait_retry+1))
                                 sleep 0.5 2>/dev/null || sleep 1
                             done
+                            boot_media_check
+                            [ "$wait_retry" -lt 60 ] || exit 75
                         fi
                     done
                 fi
@@ -391,6 +475,8 @@ case $preview in
     0) : ;;
     *) printf 'LUT_BOOT invalid preview preference; Still retained\n' >&2; exit 1 ;;
 esac
+boot_phase=finish
+boot_media_check
 boot_restore_clear
 boot_status ready
 boot_done=1

@@ -78,13 +78,15 @@ static unsigned int patch_entry(const char *symbol, unsigned int address,
     bridge[3] = (unsigned int)(entry + 8);
     flush_code(bridge, bridge + 4);
     if (mprotect(bridge, 4096, 5)) { munmap(bridge, 4096); return 0; }
-    void *page = (void *)((unsigned int)entry & ~4095u);
-    if (mprotect(page, 4096, 7)) { munmap(bridge, 4096); return 0; }
+    unsigned int page_start = (unsigned int)entry & ~4095u;
+    unsigned int page_end = ((unsigned int)entry + 8u + 4095u) & ~4095u;
+    unsigned int page_span = page_end - page_start;
+    if (mprotect((void *)page_start, page_span, 7)) { munmap(bridge, 4096); return 0; }
     *fallback = bridge;
     unsigned int words[2] = {0xe51ff004, (unsigned int)replacement};
     memcpy(entry, words, 8);
     flush_code(entry, entry + 8);
-    if (mprotect(page, 4096, 5)) abort();
+    if (mprotect((void *)page_start, page_span, 5)) abort();
     return 1;
 }
 
@@ -101,6 +103,7 @@ static void animation_start(void *self, double interval) {
     __atomic_add_fetch(&animation_calls, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&animation_mode, __ATOMIC_RELAXED)) {
         void (*stop)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView14ani_timer_stopEv");
+        if (!stop) { stock_animation_start(self, interval); return; }
         stop(self);
         __atomic_add_fetch(&animation_suppressed, 1, __ATOMIC_RELAXED);
         return;
@@ -112,10 +115,14 @@ static void mode_draw(void *self) {
     unsigned int selected = __atomic_load_n(&animation_mode, __ATOMIC_RELAXED);
     void (*stop)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView14ani_timer_stopEv");
     if (selected == 2) {
-        stop(self);
         void (*clear)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView13ClearModeDialEv");
-        clear(self);
-        __atomic_add_fetch(&animation_suppressed, 1, __ATOMIC_RELAXED);
+        if (stop && clear) {
+            stop(self);
+            clear(self);
+            __atomic_add_fetch(&animation_suppressed, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        stock_mode_draw(self);
         return;
     }
     stock_mode_draw(self);
@@ -128,6 +135,7 @@ static void mode_draw(void *self) {
         void (*move)(int, int, int) = dlsym((void *)0, "osd_move_item_direct");
         void (*update)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView23update_center_mode_iconEv");
         void (*frame)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView17draw_modedial_aniEv");
+        if (!geometry || !move || !update || !frame) return;
         geometry(0x35c, &x, &y, (int *)0, (int *)0);
         move(0x35c, *((unsigned char *)self + 8) ? -22 : 103, y);
         update(self);
@@ -234,6 +242,7 @@ static int exercise_entry(unsigned int selected) {
         if (!mode_locked || !(patch_mask & 1)) return -114;
         void (*entry)(void *) = dlsym((void *)0, NX_MODE_EVENT_SYMBOL);
         unsigned int event[4] = {0};
+        if (!entry) return -100;
         entry(event);
         return 0;
     }
@@ -242,7 +251,7 @@ static int exercise_entry(unsigned int selected) {
         void *(*instance)(void) = dlsym((void *)0, "_ZN15CAPPGUIModeView11getInstanceEv");
         void (*entry)(void *) = dlsym((void *)0, NX_MODE_DRAW_SYMBOL);
         void *view = instance ? instance() : (void *)0;
-        if (!view) return -100;
+        if (!view || !entry) return -100;
         entry(view);
         return 0;
     }
@@ -254,6 +263,7 @@ static int exercise_entry(unsigned int selected) {
         if (code) return code;
         void (*entry)(void *) = dlsym((void *)0, NX_CUSTOM_SYMBOL);
         unsigned int event[4] = {0};
+        if (!entry) return -100;
         entry(event);
         return 0;
     }
@@ -262,7 +272,7 @@ static int exercise_entry(unsigned int selected) {
         void *(*instance)(void) = dlsym((void *)0, "_ZN22CDataManagementService11GetInstanceEv");
         int (*entry)(void *, int, int) = dlsym((void *)0, NX_ISO_SET_SYMBOL);
         void *service = instance ? instance() : (void *)0;
-        return service ? entry(service, 0x3b, 0x003b000e) : -100;
+        return service && entry ? entry(service, 0x3b, 0x003b000e) : -100;
     }
     return -102;
 }
@@ -326,6 +336,18 @@ int nx_switch_mode_dial(int mode) {
     return 0;
 }
 
+/* Raw ARM EABI clock_gettime(CLOCK_MONOTONIC) keeps state-machine
+ * deadlines monotonic even if the phone wall clock is stepped. */
+static unsigned int monotonic_seconds(void) {
+    struct nx_timespec { long tv_sec, tv_nsec; } ts = {0, 0};
+    register long r0 __asm__("r0") = 1; /* CLOCK_MONOTONIC */
+    register long r1 __asm__("r1") = (long)&ts;
+    register long r7 __asm__("r7") = 263; /* __NR_clock_gettime */
+    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r7) : "memory");
+    if (r0 < 0 || ts.tv_sec < 0) return 0;
+    return (unsigned int)ts.tv_sec;
+}
+
 static void respond(unsigned int id, int code) {
     void *file = fopen(RESPONSE ".tmp", "w");
     if (!file) return;
@@ -343,10 +365,10 @@ static void respond(unsigned int id, int code) {
 static int firmware_mod_poll(void *unused) {
     (void)unused;
     if (getpid() != owner_pid) return 0;
-    unsigned int now = (unsigned int)time((long *)0);
+    unsigned int now = monotonic_seconds();
     if (pending_id) {
         int code = current_mode() == pending_mode ? 0 : -109;
-        if (code == 0 || now > pending_expiry) {
+        if (code == 0 || (int)(now - pending_expiry) > 0) {
             respond(pending_id, code);
             pending_id = 0;
         }
@@ -359,8 +381,18 @@ static int firmware_mod_poll(void *unused) {
     fclose(file);
     if (fields != 4 || !id || id == last_request) return 1;
     last_request = id;
+    /* The request carries a wall-clock expiry from the client, so derive
+     * its remaining lifetime once here (bounded so a clock step cannot pin
+     * the state machine) and keep every internal deadline monotonic. */
+    unsigned int wall = (unsigned int)time((long *)0);
+    int expired = wall > expires;
+    unsigned int ttl = 0;
+    if (!expired) {
+        ttl = expires - wall;
+        if (ttl > 60u) ttl = 60u;
+    }
     int code = 0;
-    if (now > expires) code = -108;
+    if (expired) code = -108;
     else if (operation > 8) code = -101;
     else if (operation == 1) {
         if (!valid_mode((int)requested)) code = -102;
@@ -369,7 +401,7 @@ static int firmware_mod_poll(void *unused) {
             code = nx_switch_mode_dial((int)requested);
             if (!code) {
                 pending_id = id;
-                pending_expiry = expires;
+                pending_expiry = now + ttl;
                 pending_mode = (int)requested;
                 return 1;
             }

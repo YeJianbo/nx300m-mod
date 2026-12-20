@@ -51,6 +51,7 @@ class CameraConnectionMonitor(
                 NetworkBinder.connectivity(app)?.registerNetworkCallback(
                     NetworkRequest.Builder()
                         .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         .build(), observer)
                 callback = observer
             } catch (_: Exception) {

@@ -12,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -112,24 +113,57 @@ static void custom_key_find(Display *display,Window root,int depth,Window *found
     }
     if(children)XFree(children);
 }
-static int custom_key_focus(Display *display,Window window) {
+/* The MOD panel (nxui) is a child window of the stock window named
+ * "Metol-NX300M" and holds keyboard focus while open. Focus ancestry
+ * alone therefore cannot distinguish stock focus from MOD-panel focus:
+ * every grab helper must treat the panel case as "not stock focused",
+ * or its passive grab on the stock ancestor keeps intercepting keys
+ * meant for the panel (and its release decision would forward the
+ * captured pair to stock behind the panel). A missing window name is
+ * never treated as the panel. */
+static int custom_key_window_is_mod_panel(Display *display,Window window) {
+    char *name=NULL;int is_mod=0;
+    if(XFetchName(display,window,&name) && name)
+        is_mod=!strcmp(name,"Metol-NX300M");
+    if(name)XFree(name);
+    return is_mod;
+}
+static int custom_key_focus_mod_panel(Display *display,Window window) {
     Window focus;int revert;XGetInputFocus(display,&focus,&revert);
     for(unsigned i=0;i<16;i++) {
-        if(focus==window)return 1;
+        if(focus==window)return 0;
         if(focus==None || focus==PointerRoot || focus==DefaultRootWindow(display))return 0;
+        if(custom_key_window_is_mod_panel(display,focus))return 1;
         Window root,parent,*children=NULL;unsigned count;
         if(!XQueryTree(display,focus,&root,&parent,&children,&count))return 0;
         if(children)XFree(children);focus=parent;
     }
     return 0;
 }
+static int custom_key_focus(Display *display,Window window) {
+    Window focus;int revert;XGetInputFocus(display,&focus,&revert);
+    for(unsigned i=0;i<16;i++) {
+        if(focus==window)return 1;
+        if(focus==None || focus==PointerRoot || focus==DefaultRootWindow(display))return 0;
+        if(custom_key_window_is_mod_panel(display,focus))return 0;
+        Window root,parent,*children=NULL;unsigned count;
+        if(!XQueryTree(display,focus,&root,&parent,&children,&count))return 0;
+        if(children)XFree(children);focus=parent;
+    }
+    return 0;
+}
+/* _NET_WM_PID is verified only as the canonical shape stock publishes
+ * (XA_CARDINAL, 32-bit, exactly one item, nothing left over) carrying
+ * this pid. A property that exists in any other shape is rejected; a
+ * window with no such property at all (atom unknown, or type None)
+ * keeps the pre-existing compatibility accept. */
 static int custom_key_window_pid(Display *display,Window window,int pid) {
     Atom property=XInternAtom(display,"_NET_WM_PID",True);
     if(property==None)return 1;
     Atom type;int format;unsigned long count,remaining;unsigned char *value=NULL;
     int ok=XGetWindowProperty(display,window,property,0,1,False,AnyPropertyType,
                              &type,&format,&count,&remaining,&value)==Success;
-    if(ok && type!=None)ok=format==32 && count==1 && *(unsigned long *)value==(unsigned long)pid;
+    if(ok && type!=None)ok=type==XA_CARDINAL && format==32 && count==1 && !remaining && value && *(unsigned long *)value==(unsigned long)pid;
     if(value)XFree(value);return ok;
 }
 static int custom_key_grab(Display *display,Window window,KeyCode code) {
@@ -174,6 +208,26 @@ static int custom_key_forward(Display *display,Window window,XEvent *event) {
     XEvent forwarded=*event;forwarded.xkey.window=window;
     return XSendEvent(display,window,True,event->type==KeyPress?KeyPressMask:KeyReleaseMask,&forwarded)!=0;
 }
+/* Combination edges captured during a hold go to whoever the server
+ * currently has keyboard focus on, never hard-coded to stock: focus can
+ * move to the MOD panel (a stock child window) after the grabbed press
+ * was captured, and a Delete/OK edge sent to stock there would act
+ * behind the panel. One XGetInputFocus round-trip to the server only
+ * (an async grab does not freeze the server answering it; no ancestry
+ * walk, no other-client read), then XSendEvent to that exact window,
+ * which also becomes the delivered event's window. Callers send the
+ * first combination press through here before ungrabbing, so a later
+ * physical release follows to the same focus exactly once whether it
+ * arrives directly after the ungrab or is drained from this queue.
+ * None/PointerRoot/root focus has no keyboard recipient: drop. The
+ * ordinary saved-pair forwarding above (to stock, after its own
+ * release-time focus checks) deliberately does not use this path. */
+static int custom_key_forward_chord(Display *display,XEvent *event) {
+    Window focus;int revert;XGetInputFocus(display,&focus,&revert);
+    if(focus==None || focus==PointerRoot || focus==DefaultRootWindow(display))return 0;
+    XEvent forwarded=*event;forwarded.xkey.window=focus;
+    return XSendEvent(display,focus,True,event->type==KeyPress?KeyPressMask:KeyReleaseMask,&forwarded)!=0;
+}
 static int custom_key_shutter_clear(Display *display,KeyCode s1,KeyCode s2) {
     char held[32];XQueryKeymap(display,held);
     return !((unsigned char)held[s1>>3]&(1u<<(s1&7))) &&
@@ -205,7 +259,7 @@ static void custom_key_child(int fd,pid_t parent) {
     struct custom_key_message message={0};struct custom_key_context context;
     Display *display=NULL;Window window=None;KeyCode code=0,s1=0,s2=0;
     XEvent pressed={0};
-    int active=0,cancelled=0,waiting=0,registered=0;long long beat=0,window_check=0;
+    int active=0,cancelled=0,waiting=0,registered=0;long long beat=0,window_check=0,focus_check=0;
     signal(SIGINT,SIG_DFL);signal(SIGTERM,SIG_DFL);signal(SIGCHLD,SIG_DFL);
     struct sigaction deadline={0};deadline.sa_handler=custom_key_deadline;
     sigemptyset(&deadline.sa_mask);sigaction(SIGALRM,&deadline,NULL);alarm(2);
@@ -308,15 +362,19 @@ static void custom_key_child(int fd,pid_t parent) {
                 custom_key_trace("press-captured-async");continue;
             }
             if(event.xkey.keycode!=code) {
-                /* Queue the captured edge before ungrab on this connection.
-                 * The server must deliver a captured S1 press before it can
-                 * deliver a later physical release directly to stock. */
-                if(custom_key_forward(display,window,&event))message.forwarded++;
+                /* Queue the captured edge before ungrab on this connection,
+                 * routed to the server's current focus (see
+                 * custom_key_forward_chord). The server must deliver a
+                 * captured S1 press before it can deliver a later physical
+                 * release directly to that same focus. The grabbed key's
+                 * own press stays dropped, and a grabbed-key release in
+                 * the drain below stays dropped too. */
+                if(custom_key_forward_chord(display,&event))message.forwarded++;
                 XUngrabKeyboard(display,CurrentTime);XSync(display,False);
                 while(XPending(display)) {
                     XEvent queued;XNextEvent(display,&queued);
                     if((queued.type==KeyPress || queued.type==KeyRelease) && !queued.xkey.send_event && queued.xkey.keycode!=code) {
-                        if(custom_key_forward(display,window,&queued))message.forwarded++;
+                        if(custom_key_forward_chord(display,&queued))message.forwarded++;
                     } else if(queued.type==KeyPress && queued.xkey.keycode==code) {
                         /* A second asynchronous grab may already be active. Closing
                          * this connection releases it without forwarding the
@@ -344,6 +402,12 @@ static void custom_key_child(int fd,pid_t parent) {
                         message.triggered_at,sent,sent-message.triggered_at);
                 message.type='T';if(!custom_key_send(fd,&message))goto done;
                 custom_key_trace("panel-dispatch-sent");
+            } else if(!cancelled && custom_key_focus_mod_panel(display,window)) {
+                /* The MOD panel took focus during the hold. The captured
+                 * pair must not be forwarded to stock behind the panel;
+                 * drop it (the press never reaches the panel either: it
+                 * was captured before the focus check could ungrab). */
+                message.cancelled++;custom_key_trace("stock-pair-dropped-mod-panel-focus");
             } else if(!cancelled) {
                 /* Async grabs cannot use ReplayKeyboard. Restore exactly the
                  * saved press/release pair outside the eligible context, in order. */
@@ -354,6 +418,23 @@ static void custom_key_child(int fd,pid_t parent) {
             alarm(2);
         }
         if(custom_key_x_error)break;
+        /* Keep the passive grab unregistered while focus is outside the
+         * stock hierarchy (MOD panel or elsewhere) so panel keys reach
+         * the panel directly; re-register when stock focus returns.
+         * Only between transactions: a live grab is never touched. */
+        if(!active && !waiting && now-focus_check>=200) {
+            focus_check=now;
+            int stocked=custom_key_focus(display,window);
+            if(registered && !stocked) {
+                XUngrabKey(display,code,AnyModifier,window);XSync(display,False);
+                registered=0;custom_key_trace("grab-released-focus-moved");
+            } else if(!registered && stocked) {
+                if(custom_key_grab(display,window,code)){
+                    registered=1;custom_key_trace("grab-registered-focus-returned");
+                } else {custom_key_x_error=0;focus_check=now+800;}
+            }
+            if(custom_key_x_error){message.reason=5;break;}
+        }
         if(now-window_check>=5000 && !active) {
             Window current=None;unsigned count=0;
             custom_key_find(display,DefaultRootWindow(display),0,&current,&count);

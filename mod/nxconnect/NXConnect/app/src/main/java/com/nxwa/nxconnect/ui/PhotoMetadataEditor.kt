@@ -359,6 +359,13 @@ internal object PhotoMetadataEditor {
                     field.wrapper.error = "请输入有效正数"
                     valid = false
                 }
+                if (!numeric && value.length > 1024) {
+                    field.wrapper.error = "镜头信息过长"
+                    valid = false
+                } else if (!numeric && !value.all { it.code in 32..126 }) {
+                    field.wrapper.error = "镜头信息须使用英文、数字及常用符号"
+                    valid = false
+                }
                 data.put(field.tag, value)
             }
             val factor = crop.text.toString().toDoubleOrNull()

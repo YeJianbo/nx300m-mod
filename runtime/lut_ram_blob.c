@@ -433,11 +433,15 @@ void nx_lut_ram_ipcs(unsigned channel,const u16 *source) {
     u32 tid=(u32)sys3(224,0,0,0);struct context *s=0;
     for(unsigned i=0;i<SLOTS;i++) if(contexts[i].tid==tid) {s=&contexts[i];break;}
     if(!s || channel>=3 || !source) {unmatched(tid,channel,source);original(channel,source);return;}
+    int first=s->order_count==0;
     if(s->order_count<3) s->channel_order[s->order_count]=channel;
     s->order_count++;s->writer_tids[channel]=tid;s->source_ptrs[channel]=(u32)source;
-    if(channel==0) s->source_branch=(u32)source==nx_lut_ram_config.factory_red?1:2;
-    if(channel==0 && s->active && s->strength && !load_table(s,s->source_branch==1)) {
-        s->active=0;s->composed=TABLE_ERROR;
+    if(first) {
+        u32 factory=(u32)nx_lut_ram_config.factory_red+channel*WORDS*2;
+        s->source_branch=(u32)source==factory?1:2;
+        if(s->active && s->strength && !load_table(s,s->source_branch==1)) {
+            s->active=0;s->composed=TABLE_ERROR;
+        }
     }
     if(s->active && s->strength==100) {
         const u16 *table=s->tables[s->loaded_slot]+channel*WORDS;

@@ -197,7 +197,11 @@ static inline int nx_lut_choice_write_root(const char *root,const struct nx_lut_
     /* Only after the new slot verifies does the legacy mirror go away, so a
      * crash between the two still leaves one valid old-format record. */
     char legacy[PATH_MAX];
-    if(visible&&nx_lut_choice_legacy_path(root,legacy,sizeof legacy)&&unlink(legacy)&&errno!=ENOENT)visible=0;
+    static const char *const legacy_names[]={"lut-choice","lut-selection"};
+    for(unsigned i=0;visible&&i<sizeof legacy_names/sizeof *legacy_names;i++) {
+        int n=snprintf(legacy,sizeof legacy,"%s/.state/%s",root,legacy_names[i]);
+        if(n>0&&n<(int)sizeof legacy&&unlink(legacy)&&errno!=ENOENT)visible=0;
+    }
     if(visible&&fsync(dir))durable=0;
     if(close(dir))durable=0;
     close(lock);

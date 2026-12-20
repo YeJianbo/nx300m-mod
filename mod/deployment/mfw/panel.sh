@@ -23,7 +23,11 @@ case $# in
 esac
 configured_root=${NX300M_MOD_ROOT:-${NX_MOD_ROOT:-/mnt/mmc/nx300m-mod}}
 ROOT=$(CDPATH= cd -P "$configured_root" && pwd -P) || exit 1
-STATE=${NX_STATE_DIR:-$ROOT/.state}
+if [ -n "${NX300M_MFW_RAM_BASE:-}" ]; then
+    STATE=${NX_STATE_DIR:-$NX300M_MFW_RAM_BASE/state}
+else
+    STATE=${NX_STATE_DIR:-$ROOT/.state}
+fi
 case $STATE in /*) ;; *) fail 'state directory must be absolute' ;; esac
 [ -d "$STATE" ] || mkdir -p "$STATE"
 STATE=$(CDPATH= cd -P "$STATE" && pwd -P) || exit 1

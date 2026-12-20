@@ -44,7 +44,7 @@ if [ -n "$camera_pid" ] && [ -r "/proc/$camera_pid/stat" ]; then
     IFS= read -r camera_stat < "/proc/$camera_pid/stat" || camera_stat=
     camera_fields=${camera_stat##*) }
     set -- $camera_fields
-    [ "$#" -ge 20 ] && [ -n "${20:-}" ] && camera_start=$20
+    [ "$#" -ge 20 ] && [ -n "${20:-}" ] && camera_start=${20}
 fi
 sentinel=$base/applied.${camera_pid:-none}.${camera_start:-none}
 # A request is one-shot user intent and must win over an idempotent skip.
@@ -56,7 +56,7 @@ for command in nice timeout cp cmp chmod stat awk mkdir rm sed; do
 done
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 worker='
-    root=$1; ram=$2; base=$3; source_id=$4; run_id=$5; camera_pid=$6
+    root=$1; ram=$2; base=$3; source_id=$4; run_id=$5; camera_pid=$6; camera_start=$7
     for path in /proc/self/fd/*; do
         fd=${path##*/}
         case $fd in ""|*[!0-9]*|0|1|2) continue ;; esac
@@ -137,7 +137,7 @@ worker='
             case $state in
                 applied)
                     printf "result=already-applied\n" >> "$ram/session.txt"
-                    printf "applied\n" > "$base/applied.${camera_pid}.${7}"
+                    printf "applied\n" > "$base/applied.${camera_pid}.${camera_start}"
                     exit 0 ;;
                 stock) : ;;
                 *) # status failed or returned an unknown pair: let apply preflight decide.
@@ -159,7 +159,7 @@ worker='
                              { [ "$action" = restore ] && [ "$1" = 10 ] && [ "$2" = 10 ]; } }; then
             keep_log=1
             if [ "$action" = apply ]; then
-                printf "applied\n" > "$base/applied.${camera_pid}.${7}"
+                printf "applied\n" > "$base/applied.${camera_pid}.${camera_start}"
             elif [ "$action" = restore ]; then
                 rm -f "$base"/applied.* 2>/dev/null || :
             fi

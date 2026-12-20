@@ -28,7 +28,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
  -nostdlib -shared -Wl,-z,nocombreloc -Wl,--exclude-libs,ALL \\
  runtime/color_style.c /opt/nx300m-lab/stock-1.15/lib/libpthread.so.0 -lgcc -o outputs/metol/color-style.so
 '''
-    built = subprocess.run(['wsl.exe','-u','root','-e','sh','-c',script],capture_output=True,timeout=60)
+    built = subprocess.run(['wsl.exe','-d','Debian','-u','root','-e','sh','-c',script],capture_output=True,timeout=60)
     (OUTPUT/'color-style-build.log').write_bytes(built.stdout+built.stderr)
     if built.returncode:
         raise RuntimeError(f'Color bridge build exit {built.returncode}: {built.stderr.decode("utf-8","replace")}')
@@ -234,7 +234,7 @@ unset LD_LIBRARY_PATH
 "$rf/qemu-arm-static" -L "$rf" "$base/outputs/metol/color-style-probe.arm"
 '''
     result = subprocess.run(
-        ['wsl.exe', '-u', 'root', '-e', 'sh', '-c', script],
+        ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c', script],
         capture_output=True, timeout=90,
     )
     stdout = result.stdout.decode('utf-8', 'replace')
@@ -281,7 +281,7 @@ exec unshare --mount --net --ipc sh -c '
 ' sh "$rf" "$base"
 '''
     result = subprocess.run(
-        ['wsl.exe', '-u', 'root', '-e', 'sh', '-c', script],
+        ['wsl.exe', '-d', 'Debian', '-u', 'root', '-e', 'sh', '-c', script],
         capture_output=True, timeout=60,
     )
     stdout = result.stdout.decode('utf-8', 'replace')

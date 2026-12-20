@@ -192,23 +192,27 @@ static int nx_table_shared_fd(void) {
     struct statfs filesystem;
     if (!slash || snprintf(directory, sizeof directory, "%.*s/", (int)(slash - path), path) >= (int)sizeof directory ||
         statfs(directory, &filesystem) || ((unsigned long)filesystem.f_type != 0x01021994UL &&
-                                           (unsigned long)filesystem.f_type != 0x858458f6UL)) return nx_table_cache_fd = -1;
-    int candidate = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (candidate < 0) { nx_table_shared_debug("open", errno); nx_table_cache_shared_errors++; return nx_table_cache_fd = -1; }
+                                           (unsigned long)filesystem.f_type != 0x858458f6UL)) return -1;
+    int candidate;
+    do candidate = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    while (candidate < 0 && errno == EINTR);
+    if (candidate < 0) { nx_table_shared_debug("open", errno); nx_table_cache_shared_errors++; return -1; }
     nx_table_stat_t st;
     off_t need = nx_table_shared_file_size();
     struct nx_table_cache_disk_header header;
     int valid = 0;
     /* glibc 2.13 exports the versioned fd-stat entry only; use the same
      * wrapper as the table read path. */
-    if (flock(candidate, LOCK_EX | LOCK_NB)) {
+    int locked;
+    do locked = flock(candidate, LOCK_EX | LOCK_NB); while (locked && errno == EINTR);
+    if (locked) {
         nx_table_shared_debug("flock", errno);
-        close(candidate); nx_table_cache_shared_errors++; return nx_table_cache_fd = -1;
+        close(candidate); nx_table_cache_shared_errors++; return -1;
     }
     if (nx_table_fstat(candidate, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
         nx_table_shared_debug("fstat", errno);
         flock(candidate, LOCK_UN); close(candidate);
-        nx_table_cache_shared_errors++; return nx_table_cache_fd = -1;
+        nx_table_cache_shared_errors++; return -1;
     }
     if (st.st_size == need && pread(candidate, &header, sizeof header, 0) == (ssize_t)sizeof header &&
         header.magic == NX_TABLE_CACHE_SHARED_MAGIC &&
@@ -228,17 +232,17 @@ static int nx_table_shared_fd(void) {
         if (ftruncate(candidate, 0)) {
             nx_table_shared_debug("truncate0", errno);
             flock(candidate, LOCK_UN); close(candidate);
-            nx_table_cache_shared_errors++; return nx_table_cache_fd = -1;
+            nx_table_cache_shared_errors++; return -1;
         }
         if (ftruncate(candidate, need)) {
             nx_table_shared_debug("truncate-need", errno);
             flock(candidate, LOCK_UN); close(candidate);
-            nx_table_cache_shared_errors++; return nx_table_cache_fd = -1;
+            nx_table_cache_shared_errors++; return -1;
         }
         if (pwrite(candidate, &header, sizeof header, 0) != (ssize_t)sizeof header) {
             nx_table_shared_debug("header-write", errno);
             flock(candidate, LOCK_UN); close(candidate);
-            nx_table_cache_shared_errors++; return nx_table_cache_fd = -1;
+            nx_table_cache_shared_errors++; return -1;
         }
         nx_table_cache_shared_invalidations++;
     }

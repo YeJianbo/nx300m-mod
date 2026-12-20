@@ -73,6 +73,18 @@ object MiniJson {
     fun intAny(m: Map<String, Any?>, vararg keys: String): Int? =
         keys.firstNotNullOfOrNull { k -> int(m, k) }
 
+    fun long(m: Map<String, Any?>, key: String): Long? = when (val v = m[key]) {
+        is Int -> v.toLong()
+        is Long -> v
+        is Double -> v.toLong()
+        is String -> v.toLongOrNull()
+        else -> null
+    }
+
+    /** 按候选键顺序取长整数，返回第一个有效值（计数可超过 Int 范围） */
+    fun longAny(m: Map<String, Any?>, vararg keys: String): Long? =
+        keys.firstNotNullOfOrNull { k -> long(m, k) }
+
     /** 按候选键顺序取布尔，返回第一个有效值 */
     fun boolAny(m: Map<String, Any?>, vararg keys: String): Boolean? =
         keys.firstNotNullOfOrNull { k -> bool(m, k) }

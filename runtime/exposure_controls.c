@@ -258,11 +258,17 @@ static int exposure_write_ready(void) {
         return 0;
     }
 #endif
-    void *file = fopen("/var/run/nx300m-exposure-ready", "w");
+    const char *ready = "/var/run/nx300m-exposure-ready";
+    const char *temporary = "/var/run/nx300m-exposure-ready.tmp";
+    void *file = fopen(temporary, "w");
     if (!file) return 0;
     int written = fprintf(file, "%d\n", getpid());
     int closed = fclose(file);
-    return written > 0 && closed == 0;
+    if (written <= 0 || closed || rename(temporary, ready)) {
+        unlink(temporary);
+        return 0;
+    }
+    return 1;
 }
 
 void ecore_main_loop_begin(void) {

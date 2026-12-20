@@ -63,6 +63,12 @@ object NxUdpDiscovery {
         localPrefix: String? = null,
     ): List<NxBeaconParser.Beacon> = withContext(Dispatchers.IO) {
         val found = LinkedHashMap<String, NxBeaconParser.Beacon>()
+        val localAddresses = runCatching {
+            Collections.list(NetworkInterface.getNetworkInterfaces())
+                .flatMap { Collections.list(it.inetAddresses) }
+                .mapNotNull { it.hostAddress }
+                .toSet()
+        }.getOrDefault(emptySet())
         var socket: DatagramSocket? = null
         var lock: WifiManager.MulticastLock? = null
         try {
@@ -92,6 +98,7 @@ object NxUdpDiscovery {
                     continue
                 }
                 val fromIp = packet.address?.hostAddress ?: continue
+                if (packet.address?.isLoopbackAddress == true || fromIp in localAddresses) continue
                 val text = NxBeaconParser.cleanPacket(packet.data, packet.offset, packet.length)
                 if (!NxBeaconParser.looksLikeBeacon(text)) continue
                 val beacon = NxBeaconParser.parse(fromIp, text)

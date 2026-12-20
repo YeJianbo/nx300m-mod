@@ -16,6 +16,7 @@
     <!-- 读取已保存的 Wi-Fi，用于给出更准确的连接指引（可拒绝，不影响核心功能） -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
         tools:ignore="CoarseFineLocation" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- Android 13+ 连接/查询 Wi-Fi 设备需要；旧版本系统上该权限不存在，自动忽略 -->
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
@@ -97,6 +98,7 @@
         <activity android:name=".ui.ModManagerActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
         <activity android:name=".ui.LutLibraryActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
         <activity android:name=".ui.RawDevelopmentActivity" android:exported="false" android:parentActivityName=".ui.MainActivity" />
+        <activity android:name=".ui.BatchDevelopActivity" android:exported="false" android:parentActivityName=".ui.GalleryActivity" />
 
         <activity
             android:name=".ui.GalleryActivity"

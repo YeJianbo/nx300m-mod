@@ -94,7 +94,8 @@ static void opaque_windows(int width,int height) {
         int opaque=XFetchName(display,children[i],&name) && name &&
             (!strcmp(name,"Metol-NX300M") || !strcmp(name,"NX300M Quick Share"));
         if (name) XFree(name);
-        if (!opaque || !XGetWindowAttributes(display,children[i],&a) || a.map_state!=IsViewable) continue;
+        if (!opaque || !XGetWindowAttributes(display,children[i],&a) ||
+            a.class!=InputOutput || a.map_state!=IsViewable || a.width<=0 || a.height<=0) continue;
         int left=a.x<0?0:a.x,top=a.y<0?0:a.y;
         int right=a.x+a.width,bottom=a.y+a.height;
         if (right>width) right=width;

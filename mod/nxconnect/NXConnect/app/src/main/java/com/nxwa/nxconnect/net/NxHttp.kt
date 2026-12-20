@@ -45,6 +45,46 @@ class NxBinary(
  */
 object NxHttp {
 
+    /** 读取文件头部（用于 SRW 等原图 EXIF 探测）；不接受非 200/206 的响应。 */
+    suspend fun getBytesPrefix(
+        url: String,
+        maxBytes: Int,
+        timeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        binder: HttpBinder = HttpBinder.None,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        val conn = open(url, timeoutMs, binder)
+        try {
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("Range", "bytes=0-${maxBytes - 1}")
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            val code = conn.responseCode
+            if (code != 200 && code != 206) throw NxException("读取文件头失败：HTTP $code")
+            val encoding = conn.getHeaderField("Content-Encoding")
+            if (!encoding.isNullOrBlank() && !encoding.equals("identity", true))
+                throw NxException("读取文件头失败：不支持的内容编码")
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+                val buffer = ByteArray(64 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    coroutineContext.ensureActive()
+                    val count = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+                    if (count < 0) break
+                    out.write(buffer, 0, count)
+                    total += count
+                }
+                out.toByteArray()
+            }
+        } catch (e: NxException) {
+            throw e
+        } catch (e: IOException) {
+            throw NxException("读取文件头失败：$url（${e.message}）", e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     /** Range limits the bytes sent by camera servers; only complete marker headers are used. */
     suspend fun getJpegMetadata(url: String, binder: HttpBinder): JpegMetadataHeader? = withContext(Dispatchers.IO) {
         var announcedBytes = 0L
@@ -307,6 +347,7 @@ object NxHttp {
                     val buffer = ByteArray(64 * 1024)
                     var sent = 0L
                     while (true) {
+                        coroutineContext.ensureActive()
                         val count = input.read(buffer)
                         if (count < 0) break
                         output.write(buffer, 0, count)

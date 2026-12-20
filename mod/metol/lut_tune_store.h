@@ -13,6 +13,7 @@
 #include <unistd.h>
 static inline int nx_tune_key_valid(const char *key) {
     size_t n=strlen(key);if(!n||n>63)return 0;
+    if(!((key[0]>='a'&&key[0]<='z')||(key[0]>='0'&&key[0]<='9')))return 0;
     for(size_t i=0;i<n;i++)if(!((key[i]>='a'&&key[i]<='z')||(key[i]>='0'&&key[i]<='9')||key[i]=='-'||key[i]=='_'))return 0;
     return 1;
 }

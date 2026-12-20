@@ -201,6 +201,7 @@ class LiveViewView @JvmOverloads constructor(
         }
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
 
     /** 当前 MJPEG 连接；stop/切换画质时从任意线程断开阻塞读取。 */
@@ -519,7 +520,15 @@ class LiveViewView @JvmOverloads constructor(
     }
 
     fun stop(reason: String? = null) {
-        mjpeg?.close()
+        val stream = mjpeg
+        mjpeg = null
+        if (stream != null) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                closeScope.launch { runCatching { stream.close() } }
+            } else {
+                runCatching { stream.close() }
+            }
+        }
         job?.cancel()
         // 保留 Job，供下一次 start / stopAndJoin 等待阻塞请求退出。
         if (reason != null) {

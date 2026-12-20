@@ -31,7 +31,7 @@ static void feature_key_hint(struct nk_command_buffer *canvas,float x,const char
 
 static void draw_feature_page(void) {
     static const char *titles[]={"","","","镜头管理","曝光增强","系统设置",
-        "选择镜头","手机连接","模块状态","镜头信息"};
+        "选择镜头","手机连接","模块状态","镜头信息","拍摄优化","机身状态","SRW 换色","取景辅助","间隔拍摄","柔光与颗粒","另存 JPEG"};
     const struct nk_user_font *font=ctx->style.font;
     const struct nk_user_font *small=panel_hint_font();
     const struct nk_color soft=nk_rgb(164,179,196);
@@ -87,7 +87,7 @@ static void draw_feature_page(void) {
                 nk_fill_rect(canvas,nk_rect(bounds.x+10,bounds.y+bounds.h-1,bounds.w-20,1),0,nk_rgba(255,255,255,10));
 
                 int has_value=feature_values[index][0]!=0;
-                int affordance=!disabled&&(mfw_preview==3||mfw_preview==4||mfw_preview==5||wireless);
+                int affordance=!disabled&&(mfw_preview==3||mfw_preview==4||mfw_preview==5||mfw_preview==10||mfw_preview==13||mfw_preview==14||mfw_preview==15||mfw_preview==16||wireless);
                 float right=bounds.x+bounds.w-12;
                 struct nk_rect title=nk_rect(bounds.x+12,
                     bounds.y+(bounds.h-font->height)/2,bounds.w-24-(affordance?22:0),font->height);

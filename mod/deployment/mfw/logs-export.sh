@@ -52,10 +52,37 @@ append_file() {
 printf 'nx300m log bundle %s\n' "$timestamp" >>"$target"
 printf 'uptime: ' >>"$target"
 cat /proc/uptime >>"$target" 2>/dev/null || printf 'unavailable\n' >>"$target"
+# Raw battery integers only, as read by the stock power-supply nodes.
+# Units are not assumed here: no percentage or millivolt conversion is
+# applied, and a missing or non-integer node is skipped entirely.
+battery_found=0
+for battery_name in charge_now charge_full voltage_now capacity; do
+    battery_path=/sys/class/power_supply/battery/$battery_name
+    [ -f "$battery_path" ] && [ ! -L "$battery_path" ] || continue
+    battery_value=$(cat "$battery_path" 2>/dev/null || true)
+    battery_digits=${battery_value#-}
+    case $battery_digits in ''|*[!0-9]*) continue ;; esac
+    if [ "$battery_found" = 0 ]; then
+        printf 'power_supply/battery (raw integer):\n' >>"$target"
+        battery_found=1
+    fi
+    printf '  %s=%s\n' "$battery_name" "$battery_value" >>"$target"
+done
+source_root=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
 for name in mfw-entry.log remote.log supervisor.log service.state remote.pid \
-            latest-diagnostic logs/fn-key.log bootstrap.log; do
+            latest-diagnostic; do
     append_file "$name" "$STATE/$name"
 done
+if [ -f "$source_root/logs/fn-key.log" ] && [ ! -L "$source_root/logs/fn-key.log" ]; then
+    append_file 'logs/fn-key.log' "$source_root/logs/fn-key.log"
+else
+    append_file 'logs/fn-key.log' "$STATE/logs/fn-key.log"
+fi
+if [ -f /tmp/nx300m-mfw/bootstrap.log ] && [ ! -L /tmp/nx300m-mfw/bootstrap.log ]; then
+    append_file 'bootstrap.log' /tmp/nx300m-mfw/bootstrap.log
+else
+    append_file 'bootstrap.log' "$STATE/bootstrap.log"
+fi
 append_file 'lut-journal.log' /var/run/nx300m-lut-journal.log
 append_file 'lut-status.json' /var/run/nx300m-lut-status.json
 sync
