@@ -85,5 +85,6 @@ else
 fi
 append_file 'lut-journal.log' /var/run/nx300m-lut-journal.log
 append_file 'lut-status.json' /var/run/nx300m-lut-status.json
+append_file 'lut-ui.log' /var/run/nx300m-lut-ui.log
 sync
 printf 'NX300M log export: %s\n' "$target"

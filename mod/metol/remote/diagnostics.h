@@ -6,10 +6,9 @@
 static const char *diagnostic_names[]={
     "mfw-entry.log", "remote.log", "supervisor.log", "service.state",
     "remote.pid", "latest-diagnostic", "logs/fn-key.log", "bootstrap.log",
-    "lut-journal.log", "lut-status.json"
+    "lut-journal.log", "lut-status.json", "lut-ui.log"
 };
-/* lut-journal.log and lut-status.json are fixed /var/run files shared with
- * the LUT engine and loader; their writers never run in the capture path. */
+/* These fixed /var/run files belong to the LUT control and panel paths. */
 static int diagnostic_open(const char *state,const char *name,struct stat *info) {
     char path[PATH_MAX];
     const char *base=state;
@@ -22,6 +21,8 @@ static int diagnostic_open(const char *state,const char *name,struct stat *info)
         override="/var/run/nx300m-lut-journal.log";fixed_ram=1;
     } else if (!strcmp(name,"lut-status.json")) {
         override="/var/run/nx300m-lut-status.json";fixed_ram=1;
+    } else if (!strcmp(name,"lut-ui.log")) {
+        override="/var/run/nx300m-lut-ui.log";fixed_ram=1;
     }
     int size=override?snprintf(path,sizeof path,"%s",override)
                      :snprintf(path,sizeof path,"%s/%s",base,name);
@@ -30,7 +31,7 @@ static int diagnostic_open(const char *state,const char *name,struct stat *info)
     if (fd<0) return -1;
     struct statfs fs;
     if (fstat(fd,info) || !S_ISREG(info->st_mode) || fstatfs(fd,&fs)) { close(fd);return -1; }
-    /* tmpfs for the state-directory files; the two fixed /var/run entries may
+    /* tmpfs for the state-directory files; the fixed /var/run entries may
      * also live on the ramfs root (writable there on the camera and in the
      * VM), never on flash-backed storage. */
     if ((unsigned long)fs.f_type!=0x01021994UL &&

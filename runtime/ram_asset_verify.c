@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,11 +178,145 @@ static int service_shell(const char *pid,const char *source) {
     free(arg);fclose(stream);
     return found;
 }
+static int parse_ull(const char *text,unsigned long long *value) {
+    /* Manual parse: the stock libc headers redirect strtoull to an
+     * __isoc23 symbol that libc-2.13 does not provide. */
+    unsigned long long parsed=0;
+    if (!text || !*text) return 0;
+    for (;*text;text++) {
+        unsigned digit;
+        if (*text<'0' || *text>'9') return 0;
+        digit=(unsigned)(*text-'0');
+        if (parsed>(~0ULL-digit)/10) return 0;
+        parsed=parsed*10+digit;
+    }
+    *value=parsed;
+    return 1;
+}
+static int parse_dev_ino(const char *text,unsigned long long *dev,unsigned long long *ino) {
+    const char *colon=strchr(text,':');
+    char head[32];
+    size_t length;
+    if (!colon) return 0;
+    length=(size_t)(colon-text);
+    if (!length || length>=sizeof head) return 0;
+    memcpy(head,text,length);
+    head[length]=0;
+    return parse_ull(head,dev) && parse_ull(colon+1,ino);
+}
+static int read_text(const char *path,char *buffer,size_t capacity) {
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    size_t used=0;
+    if (fd<0) return -1;
+    while (used+1<capacity) {
+        ssize_t n=read(fd,buffer+used,capacity-1-used);
+        if (n<0) { if (errno==EINTR) continue; close(fd); return -1; }
+        if (!n) break;
+        used+=(size_t)n;
+    }
+    close(fd);
+    buffer[used]=0;
+    return (int)used;
+}
+static void trim_eol(char *text) {
+    size_t length=strlen(text);
+    while (length && (text[length-1]=='\n' || text[length-1]=='\r')) text[--length]=0;
+}
+static int parse_stat_line(const char *text,unsigned long long *start,
+                           unsigned long long *ppid,int *state) {
+    /* Fields after comm start at state (field 3); starttime is field 22. */
+    const char *rest=strrchr(text,')');
+    char fields[1024],*save=NULL,*token;
+    size_t length;
+    int index;
+    if (!rest || rest[1]!=' ') return 0;
+    length=strlen(rest+2);
+    if (length>=sizeof fields) return 0;
+    memcpy(fields,rest+2,length+1);
+    token=strtok_r(fields," ",&save);
+    if (!token) return 0;
+    *state=(unsigned char)token[0];
+    token=strtok_r(NULL," ",&save);
+    if (!token || !parse_ull(token,ppid)) return 0;
+    for (index=2;index<20;index++) {
+        token=strtok_r(NULL," ",&save);
+        if (!token) return 0;
+        if (index==19 && !parse_ull(token,start)) return 0;
+    }
+    return 1;
+}
+struct expected_process {
+    unsigned long long pid,start,dev,ino;
+    const char *exe;
+    int active,boot_matches;
+};
+struct process_candidate {
+    unsigned long long pid,ppid,start;
+    char comm[64];
+    int state,identity,verified;
+};
+static int probe_process(unsigned long long pid,const struct expected_process *expected,
+                         struct process_candidate *candidate) {
+    char path[PATH_MAX],buffer[1024],exe[PATH_MAX];
+    struct stat64 info;
+    unsigned long long start,ppid;
+    ssize_t size;
+    int fd,ok,state;
+    memset(candidate,0,sizeof *candidate);
+    candidate->pid=pid;
+    snprintf(path,sizeof path,"/proc/%llu/comm",pid);
+    if (read_text(path,candidate->comm,sizeof candidate->comm)<0) return 0;
+    trim_eol(candidate->comm);
+    snprintf(path,sizeof path,"/proc/%llu/stat",pid);
+    if (read_text(path,buffer,sizeof buffer)<0 ||
+        !parse_stat_line(buffer,&candidate->start,&candidate->ppid,&candidate->state)) return 0;
+    if (!expected->active || !expected->boot_matches || candidate->state=='Z') return 1;
+    snprintf(path,sizeof path,"/proc/%llu/exe",pid);
+    size=readlink(path,exe,sizeof exe-1);
+    if (size<0 || size==(ssize_t)sizeof exe-1) return 1;
+    exe[size]=0;
+    /* The shell gate required the live exe path to equal REMOTE exactly;
+     * a deleted or renamed executable is not this generation. */
+    if (strcmp(exe,expected->exe)) return 1;
+    fd=open(path,O_RDONLY|O_CLOEXEC);
+    ok=fd>=0 && !__fxstat64(3,fd,&info) && S_ISREG(info.st_mode);
+    if (fd>=0) close(fd);
+    if (!ok || (unsigned long long)info.st_dev!=expected->dev ||
+        (unsigned long long)info.st_ino!=expected->ino) return 1;
+    if (kill((pid_t)pid,0)) return 1;
+    /* Re-read identity after the exe checks: a recycled pid or reparenting
+     * during the probe must not inherit the earlier candidate's checks. */
+    snprintf(path,sizeof path,"/proc/%llu/stat",pid);
+    if (read_text(path,buffer,sizeof buffer)<0 || !parse_stat_line(buffer,&start,&ppid,&state) ||
+        start!=candidate->start || ppid!=candidate->ppid || state=='Z') return 1;
+    candidate->identity=1;
+    return 1;
+}
 static int process_scan(int argc,char **argv) {
-    if (argc!=3 || argv[2][0]!='/') return 64;
-    DIR *proc=opendir("/proc");
-    if (!proc) return 1;
+    /* --process-scan SOURCE REC_PID REC_START REC_BOOT REC_EXE REC_EXE_ID
+     * REC_PID 0 means no recorded owner: every remote candidate is reported
+     * unverified. Verified candidates print "owned", the rest "remote". */
+    struct expected_process expected;
+    struct process_candidate *candidates=NULL;
+    char boot[128];
+    size_t count=0,capacity=0,i;
     int ok=1;
+    DIR *proc;
+    if (argc!=8 || argv[2][0]!='/') return 64;
+    memset(&expected,0,sizeof expected);
+    if (!parse_ull(argv[3],&expected.pid)) return 64;
+    if (expected.pid) {
+        if (!parse_ull(argv[4],&expected.start) || !argv[5][0] || argv[6][0]!='/' ||
+            !parse_dev_ino(argv[7],&expected.dev,&expected.ino)) return 64;
+        expected.exe=argv[6];
+        expected.active=1;
+        if (read_text("/proc/sys/kernel/random/boot_id",boot,sizeof boot)>=0) {
+            trim_eol(boot);
+            expected.boot_matches=!strcmp(boot,argv[5]);
+        }
+    }
+    proc=opendir("/proc");
+    if (!proc) return 1;
     for (;;) {
         errno=0;
         struct dirent *entry=readdir(proc);
@@ -198,17 +333,81 @@ static int process_scan(int argc,char **argv) {
         if (!base) continue;
         base++;
         /* Do not filter by comm: tasks may rename themselves. Keep the old
-         * executable and NUL-separated argv matching; the shell still checks
-         * boot/starttime/inode ownership for every candidate we report. */
-        if (!strcmp(base,"nx-remote-controller.arm") || !strcmp(base,"nx-remote-controller.arm (deleted)"))
-            printf("remote %s\n",pid);
-        else if (!strcmp(base,"sh") || !strcmp(base,"bash") || !strcmp(base,"busybox")) {
+         * executable and NUL-separated argv matching. Ownership (boot,
+         * starttime, exe path and dev:inode, parent chain) is decided once
+         * in this process for every candidate, without per-helper forks. */
+        if (!strcmp(base,"nx-remote-controller.arm") || !strcmp(base,"nx-remote-controller.arm (deleted)")) {
+            unsigned long long numeric;
+            struct process_candidate candidate;
+            if (!parse_ull(pid,&numeric)) continue;
+            /* The exe already matched a remote candidate. If comm/stat
+             * cannot be probed, keep the pid as an unverified candidate
+             * instead of silently dropping a process that may still run. */
+            if (!probe_process(numeric,&expected,&candidate)) {
+                memset(&candidate,0,sizeof candidate);
+                candidate.pid=numeric;
+            }
+            if (count==capacity) {
+                size_t grown=capacity?capacity*2:16;
+                struct process_candidate *grown_candidates=realloc(candidates,grown*sizeof *grown_candidates);
+                if (!grown_candidates) {ok=0;break;}
+                candidates=grown_candidates;
+                capacity=grown;
+            }
+            candidates[count++]=candidate;
+        } else if (!strcmp(base,"sh") || !strcmp(base,"bash") || !strcmp(base,"busybox")) {
             int old=service_shell(pid,argv[2]);
             if (old<0) {ok=0;break;}
             if (old) printf("shell %s\n",pid);
         }
     }
     closedir(proc);
+    if (expected.active) {
+        int main_verified=0;
+        const char *helper_names[]={"nx-x11-worker","nx-custom-key","nx-wifi-key",
+            "nx-menu-key","nx-usb-worker","nx-fn-srw","nx-rec-key"};
+        unsigned helper;
+        for (i=0;i<count;i++)
+            if (candidates[i].pid==expected.pid && candidates[i].start==expected.start &&
+                candidates[i].identity) {
+                candidates[i].verified=1;
+                main_verified=1;
+            }
+        if (main_verified) {
+            /* Final recheck of the recorded main process, mirroring the
+             * shell's last record_alive before helpers were accepted. */
+            struct process_candidate again;
+            if (!probe_process(expected.pid,&expected,&again) || !again.identity ||
+                again.start!=expected.start)
+                for (i=0;i<count;i++) candidates[i].verified=0;
+        }
+        main_verified=0;
+        for (i=0;i<count;i++)
+            if (candidates[i].pid==expected.pid && candidates[i].verified) main_verified=1;
+        if (main_verified) {
+            for (i=0;i<count;i++) {
+                if (candidates[i].verified || !candidates[i].identity ||
+                    candidates[i].ppid!=expected.pid) continue;
+                for (helper=0;helper<sizeof helper_names/sizeof helper_names[0];helper++)
+                    if (!strcmp(candidates[i].comm,helper_names[helper]))
+                        candidates[i].verified=1;
+            }
+            for (i=0;i<count;i++) {
+                struct process_candidate *parent=NULL;
+                size_t j;
+                if (candidates[i].verified || !candidates[i].identity ||
+                    strcmp(candidates[i].comm,"nx-rec-bf")) continue;
+                for (j=0;j<count;j++)
+                    if (candidates[j].pid==candidates[i].ppid) parent=&candidates[j];
+                if (parent && parent->pid!=expected.pid && parent->verified &&
+                    parent->ppid==expected.pid && !strcmp(parent->comm,"nx-rec-key"))
+                    candidates[i].verified=1;
+            }
+        }
+    }
+    for (i=0;i<count;i++)
+        printf("%s %llu\n",candidates[i].verified?"owned":"remote",candidates[i].pid);
+    free(candidates);
     return ok && !fflush(stdout) && !ferror(stdout)?0:1;
 }
 int main(int argc, char **argv) {

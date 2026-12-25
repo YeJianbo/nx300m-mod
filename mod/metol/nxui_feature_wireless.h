@@ -235,6 +235,19 @@ static void feature_draw_wireless_card(void) {
     static const char *titles[]={"热点未开启","正在开启热点","热点已开启",
         "正在关闭热点","热点启动失败","热点状态未知"};
     const struct nk_color soft=nk_rgb(164,179,196),white=nk_rgb(228,236,246);
+    if(feature_auth_key[0]){
+        if(mfw_selected>=0&&mfw_selected<item_count&&
+           !strcmp(items[mfw_selected].command,"remote-auth-key")){
+            lut_place(x+12,132,w-24,32);
+            nk_label_colored(ctx,"账户  nxmod",NK_TEXT_CENTERED,white);
+            lut_place(x+12,210,w-24,28);
+            nk_label_colored(ctx,"连接密钥",NK_TEXT_CENTERED,soft);
+            lut_place(x+12,245,w-24,36);
+            nk_label_colored(ctx,feature_auth_key,NK_TEXT_CENTERED,white);
+            return;
+        }
+        memset(feature_auth_key,0,sizeof feature_auth_key);
+    }
     const int open=feature_hotspot_live_open;
     const struct nx_qr *qr=NULL;
     if(kind==FEATURE_WIRELESS_ON&&feature_hotspot_live_security_known)

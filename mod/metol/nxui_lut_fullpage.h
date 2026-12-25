@@ -95,7 +95,7 @@ static void lut_full_param_skip(int direction) {
     }
 }
 static void lut_full_enter_params(void) {
-    if(selected<=0){message("原厂直出无微调项");dirty=1;return;}
+    if(selected<=0)return;
     if(lut_field<0||lut_field>=8+TEX_FIELDS||!lut_field_supported(lut_field))lut_field=7;
     if(!lut_field_supported(lut_field))lut_full_param_skip(1);
     lut_full_param_focus=1;lut_edit=1;dirty=1;
@@ -311,11 +311,12 @@ static void lut_full_draw_instrument(struct nk_command_buffer *canvas,
     snprintf(name,sizeof name,"%s",selected?recipes[selected].label:"原厂直出");
     lut_label_fit(name,sizeof name,(int)((float)width-320.0f),main_font);
     lut_full_text_shadow(canvas,24,296,(float)width-320,34,name,main_font,lut_full_text_color);
-    snprintf(status,sizeof status,"%s",!live?"预览不可用":nx_preview_label(lut_preview_shown));
-    lut_full_text_shadow(canvas,24,329,360,20,status,small,lut_full_dim);
     float plate_x=(float)width-278.0f;
-    nk_fill_rect(canvas,nk_rect(plate_x,296,254,30),4,nk_rgba(7,11,14,176));
+    int tex_on=0,texture=0;
     if(selected>0){
+        snprintf(status,sizeof status,"%s",!live?"预览不可用":nx_preview_label(lut_preview_shown));
+        lut_full_text_shadow(canvas,24,329,360,20,status,small,lut_full_dim);
+        nk_fill_rect(canvas,nk_rect(plate_x,296,254,30),4,nk_rgba(7,11,14,176));
         snprintf(line,sizeof line,"%s",lut_category_label(group));
         lut_label_fit(line,sizeof line,120,small);
         lut_full_text(canvas,plate_x+10,296,120,30,line,small,lut_full_text_color);
@@ -323,15 +324,15 @@ static void lut_full_draw_instrument(struct nk_command_buffer *canvas,
             snprintf(position,sizeof position,"%d / %d",pos,total);
             lut_full_text_right(canvas,plate_x+132,296,112,30,position,small,lut_full_accent);
         }
-    }else{
-        lut_full_text(canvas,plate_x+10,296,140,30,"原厂直出",small,lut_full_text_color);
+        float left=24.0f,right=(float)width-24.0f,gap=8.0f;
+        tex_on=nx_tex_enabled(nx_ui_data_root());
+        texture=tex_on&&lut_field>=8;
+        if(!tex_on&&lut_field>=8)lut_field=0;
+        int chips=texture?TEX_FIELDS:8;
+        float chip_w=(right-left-(chips-1)*gap)/chips;
+        for(int i=0;i<chips;i++)
+            lut_full_draw_param(canvas,left+i*(chip_w+gap),356.0f,chip_w,58.0f,i+(texture?8:0),main_font,small);
     }
-    float left=24.0f,right=(float)width-24.0f,gap=8.0f;
-    int texture=selected>0&&lut_field>=8;
-    int chips=texture?TEX_FIELDS:8;
-    float chip_w=(right-left-(chips-1)*gap)/chips;
-    for(int i=0;i<chips;i++)
-        lut_full_draw_param(canvas,left+i*(chip_w+gap),356.0f,chip_w,58.0f,i+(texture?8:0),main_font,small);
     float action_y=(float)height-42.0f;
     float fx=LUT_FULL_LEFT_X;
     float fn_w=lut_full_key_action(canvas,fx,action_y,"Fn","列表",small,
@@ -339,9 +340,11 @@ static void lut_full_draw_instrument(struct nk_command_buffer *canvas,
     if(lut_full_hit(fx,action_y-4,fn_w+8.0f,32))lut_full_open_catalog();
     fx+=fn_w+30.0f;
     float off_w=lut_text_width(small,"关 LUT",(int)strlen("关 LUT"));
-    lut_full_text(canvas,fx,action_y,off_w+2,24,"关 LUT",small,lut_full_dim);
-    if(lut_full_hit(fx-14,action_y-4,off_w+28,32))lut_full_off();
     if(selected>0){
+        lut_full_text(canvas,fx,action_y,off_w+2,24,"关 LUT",small,lut_full_dim);
+        if(lut_full_hit(fx-14,action_y-4,off_w+28,32))lut_full_off();
+    }
+    if(selected>0&&tex_on){
         float tx=fx+off_w+32.0f;
         lut_full_text(canvas,tx,action_y,96,24,texture?"色彩调节":"质感调节",small,lut_full_accent);
         if(lut_full_hit(tx-8,action_y-4,110,32)){

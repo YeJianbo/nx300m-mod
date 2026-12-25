@@ -1155,8 +1155,14 @@ class MainActivity : AppCompatActivity() {
                         val connectedPort = verify.daemonPort
                         val connectedCgiPort = if (discovered != null || cgiPort == NxCamera.CGI_PORT)
                             verify.cgiPort else cgiPort
-                        val authRequired = com.nxwa.nxconnect.data.MiniJson.bool(
-                            com.nxwa.nxconnect.data.MiniJson.parseObject(verify.info.raw), "http_auth") == true
+                        val cameraInfo = com.nxwa.nxconnect.data.MiniJson.parseObject(verify.info.raw)
+                        if (com.nxwa.nxconnect.data.MiniJson.bool(cameraInfo, "pairing_required") == true) {
+                            typedAuthKey = null
+                            typedAuthKeyIp = null
+                            status("请在相机「手机连接」中开启连接鉴权，再重新连接", R.color.nx_warn)
+                            return@launch
+                        }
+                        val authRequired = com.nxwa.nxconnect.data.MiniJson.bool(cameraInfo, "http_auth") == true
                         if (authRequired) {
                             // 同一台相机换 IP 也要能找回密钥：先按 MAC/SSID/主机找，再兼容旧 ip:port
                             val ssid = com.nxwa.nxconnect.net.CameraWifi.ssid ?: pairing.boundSsid

@@ -62,20 +62,24 @@ static int nx_preview_state(const char *data_root) {
     if(snprintf(path,sizeof path,"%s/lut-boot.status",state)>=(int)sizeof path)return NX_PREVIEW_FAILED;
     text[0]=0;f=fopen(path,"r");
     if(f){if(!fgets(text,sizeof text,f))text[0]=0;fclose(f);}
-    int finished=*text!=0;
     if(!pref_on)return NX_PREVIEW_OFF;
+    if(!strcmp(text,"restoring\n")||!strcmp(text,"restoring"))return NX_PREVIEW_WAIT;
+    int finished=*text!=0;
     return finished?NX_PREVIEW_FAILED:NX_PREVIEW_WAIT;
 }
 
 static const char *nx_preview_action(int displayed,int lut_applied) {
-    (void)lut_applied;
-    if(displayed==NX_PREVIEW_ON)return "preview-stop";
+    /* Waiting for the boot restore: submit a stop to record the cancellation
+     * intent instead of trying to enable a second session. */
+    if(displayed==NX_PREVIEW_ON||displayed==NX_PREVIEW_WAIT)return "preview-stop";
+    if(!lut_applied)return "preview-preference";
     return "preview-s2-enable";
 }
 
 static const char *nx_preview_label(int state) {
     switch(state){
         case NX_PREVIEW_ON:return "预览 开";
+        case NX_PREVIEW_WAIT:return "恢复中";
         case NX_PREVIEW_BUSY:return "恢复中";
         case NX_PREVIEW_FAILED:return "预览失败";
         default:return "预览 关";

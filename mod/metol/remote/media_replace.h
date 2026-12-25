@@ -1,5 +1,6 @@
 #ifndef NX_MEDIA_REPLACE_H
 #define NX_MEDIA_REPLACE_H
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -10,9 +11,214 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+/* Publish without ever renaming over an existing directory entry. The card's
+ * exFAT driver corrupts a directory when rename() replaces an existing name,
+ * so an existing target is first moved to a dedicated recoverable
+ * intermediate ".nxmod-txn-old.<leaf>"; the completed temp is then renamed
+ * onto the now-absent target. The intermediate is kept until the caller has
+ * confirmed the commit (token/durability) and removes it via finalize; if
+ * interrupted, locked recovery moves it back when the target disappeared, or
+ * removes it as a stale committed old copy when the target exists. */
+static int nx_media_leaf_valid(const char *leaf) {
+    return leaf && *leaf && !strchr(leaf,'/') && strcmp(leaf,".") && strcmp(leaf,"..");
+}
+#define NX_MEDIA_TXN_PREFIX ".nxmod-txn-old."
+static int nx_media_leaf_is_jpeg(const char *leaf) {
+    if (!nx_media_leaf_valid(leaf) || leaf[0]=='.') return 0;
+    const char *dot=strrchr(leaf,'.');
+    return dot && (!strcasecmp(dot,".jpg") || !strcasecmp(dot,".jpeg"));
+}
+static int nx_media_leaf_is_backup(const char *leaf) {
+    if (!nx_media_leaf_valid(leaf) || leaf[0]!='.') return 0;
+    const size_t suffix_len=sizeof ".nxoriginal"-1;
+    size_t length=strlen(leaf);
+    if (length<=suffix_len+1 || strcmp(leaf+length-suffix_len,".nxoriginal")) return 0;
+    char inner[PATH_MAX];
+    size_t inner_len=length-1-suffix_len;
+    if (inner_len>=sizeof inner) return 0;
+    memcpy(inner,leaf+1,inner_len);inner[inner_len]=0;
+    return nx_media_leaf_is_jpeg(inner);
+}
+static int nx_media_owned_target_leaf(const char *leaf) {
+    return nx_media_leaf_is_jpeg(leaf) || nx_media_leaf_is_backup(leaf);
+}
+static int nx_media_old_leaf_name(const char *destination_leaf,char *old_leaf,size_t capacity) {
+    int n=snprintf(old_leaf,capacity,NX_MEDIA_TXN_PREFIX "%s",destination_leaf);
+    if (n<0 || (size_t)n>=capacity) { errno=ENAMETOOLONG;return -1; }
+    return 0;
+}
+static int nx_media_is_transaction_name(const char *name) {
+    const size_t prefix_len=sizeof NX_MEDIA_TXN_PREFIX-1;
+    return name && !strncmp(name,NX_MEDIA_TXN_PREFIX,prefix_len) &&
+        nx_media_owned_target_leaf(name+prefix_len);
+}
+/* 1 regular leaf, 0 absent, -1 other/error (symlink, directory, I/O). */
+static int nx_media_stat_leaf_at(int dir_fd,const char *leaf) {
+    int fd=openat(dir_fd,leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    if (fd<0) return errno==ENOENT?0:-1;
+    struct stat st;
+    int failed=fstat(fd,&st)!=0;
+    int error=errno;
+    close(fd);
+    if (failed) { errno=error;return -1; }
+    if (!S_ISREG(st.st_mode)) { errno=EINVAL;return -1; }
+    return 1;
+}
+static int nx_media_recover_leaf_at(int dir_fd,const char *destination_leaf) {
+    if (dir_fd<0 || !nx_media_owned_target_leaf(destination_leaf)) { errno=EINVAL;return -1; }
+    char old_leaf[PATH_MAX];
+    if (nx_media_old_leaf_name(destination_leaf,old_leaf,sizeof old_leaf)) return -1;
+    int old_state=nx_media_stat_leaf_at(dir_fd,old_leaf);
+    if (old_state==0) return 0;
+    if (old_state<0) return -1;
+    int dest_state=nx_media_stat_leaf_at(dir_fd,destination_leaf);
+    if (dest_state<0) return -1;
+    if (dest_state==1) {
+        /* Target committed already: the intermediate is a stale old copy. */
+        if (unlinkat(dir_fd,old_leaf,0) && errno!=ENOENT) return -1;
+        return 1;
+    }
+    if (nx_media_stat_leaf_at(dir_fd,destination_leaf)!=0) { errno=EEXIST;return -1; }
+    if (renameat(dir_fd,old_leaf,dir_fd,destination_leaf)) return -1;
+    return 2;
+}
+static int nx_media_finalize_dir(int dir_fd,const char *destination_leaf) {
+    if (dir_fd<0 || !nx_media_leaf_valid(destination_leaf)) { errno=EINVAL;return -1; }
+    char old_leaf[PATH_MAX];
+    if (nx_media_old_leaf_name(destination_leaf,old_leaf,sizeof old_leaf)) return -1;
+    if (unlinkat(dir_fd,old_leaf,0) && errno!=ENOENT) return -1;
+    return 0;
+}
+/* Publish temp_leaf -> destination_leaf inside the (optionally pinned) dir.
+ * may_proceed is consulted once before any mutation; the pinned caller has
+ * already proved the card token and its dirfd keeps all operations on that
+ * mount. On success the previous target, if any, stays as
+ * ".nxmod-txn-old.<leaf>" until the caller finalizes it. Returns 0 committed, -1 not committed
+ * (the original target is restored where possible). */
+static int nx_media_publish_dir_guarded(int dir_fd,const char *temp_leaf,const char *destination_leaf,
+                                        int (*may_proceed)(void *),void *may_context) {
+    if (dir_fd<0 || !nx_media_leaf_valid(temp_leaf) || !nx_media_leaf_valid(destination_leaf)) {
+        errno=EINVAL;return -1;
+    }
+    char old_leaf[PATH_MAX];
+    if (nx_media_old_leaf_name(destination_leaf,old_leaf,sizeof old_leaf)) return -1;
+    if (may_proceed && !may_proceed(may_context)) { errno=ESTALE;return -1; }
+    if (nx_media_recover_leaf_at(dir_fd,destination_leaf)<0) return -1;
+    int dest_state=nx_media_stat_leaf_at(dir_fd,destination_leaf);
+    if (dest_state<0) return -1;
+    int moved=0;
+    if (dest_state==1) {
+        if (nx_media_stat_leaf_at(dir_fd,old_leaf)!=0) { errno=EEXIST;return -1; }
+        /* Non-overwriting move: old_leaf was verified absent above. */
+        if (renameat(dir_fd,destination_leaf,dir_fd,old_leaf)) return -1;
+        moved=1;
+    }
+    /* Never rename the new temp onto an existing name. */
+    int dest_check=nx_media_stat_leaf_at(dir_fd,destination_leaf);
+    if (dest_check!=0) {
+        int error=dest_check==1?EEXIST:(errno?errno:EEXIST);
+        errno=error;return -1;
+    }
+    if (renameat(dir_fd,temp_leaf,dir_fd,destination_leaf)) {
+        int error=errno;
+        if (moved && nx_media_stat_leaf_at(dir_fd,destination_leaf)==0 &&
+            renameat(dir_fd,old_leaf,dir_fd,destination_leaf)==0) fsync(dir_fd);
+        errno=error;return -1;
+    }
+    return 0;
+}
+static int nx_media_publish_path_guarded(const char *temp_path,const char *destination_path,
+                                         int (*may_proceed)(void *),void *may_context) {
+    const char *temp_leaf=strrchr(temp_path,'/');
+    const char *dest_leaf=strrchr(destination_path,'/');
+    if (!temp_leaf || !dest_leaf || !temp_leaf[1] || !dest_leaf[1]) { errno=EINVAL;return -1; }
+    size_t parent_len=(size_t)(dest_leaf-destination_path);
+    if ((size_t)(temp_leaf-temp_path)!=parent_len ||
+        memcmp(temp_path,destination_path,parent_len)) { errno=EINVAL;return -1; }
+    char parent[PATH_MAX];
+    if (!parent_len || parent_len>=sizeof parent) { errno=EINVAL;return -1; }
+    memcpy(parent,destination_path,parent_len);parent[parent_len]=0;
+    int dir_fd=open(parent,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir_fd<0) return -1;
+    int result=nx_media_publish_dir_guarded(dir_fd,temp_leaf+1,dest_leaf+1,may_proceed,may_context);
+    int error=errno;
+    close(dir_fd);
+    errno=error;
+    return result;
+}
+static int nx_media_fsync_parent_path(const char *path) {
+    const char *leaf=strrchr(path,'/');
+    if (!leaf) { errno=EINVAL;return -1; }
+    size_t parent_len=(size_t)(leaf-path);
+    char parent[PATH_MAX];
+    if (!parent_len || parent_len>=sizeof parent) { errno=EINVAL;return -1; }
+    memcpy(parent,path,parent_len);parent[parent_len]=0;
+    int dir_fd=open(parent,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir_fd<0) return -1;
+    int failed=fsync(dir_fd)!=0;
+    int error=errno;
+    if (close(dir_fd)&&!failed) { failed=1;error=errno; }
+    if (failed) errno=error;
+    return failed?-1:0;
+}
+static int nx_media_finalize_path(const char *destination_path) {
+    const char *leaf=strrchr(destination_path,'/');
+    if (!leaf || !leaf[1]) { errno=EINVAL;return -1; }
+    size_t parent_len=(size_t)(leaf-destination_path);
+    char parent[PATH_MAX];
+    if (!parent_len || parent_len>=sizeof parent) { errno=EINVAL;return -1; }
+    memcpy(parent,destination_path,parent_len);parent[parent_len]=0;
+    int dir_fd=open(parent,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir_fd<0) return -1;
+    int result=nx_media_finalize_dir(dir_fd,leaf+1);
+    int error=errno;
+    close(dir_fd);
+    errno=error;
+    return result;
+}
+/* Recover only dedicated publish transactions found in the pinned directory
+ * while the caller holds the album edit lock. Names are our exact marker
+ * prefix plus a JPEG photo leaf or its existing .nxoriginal backup leaf;
+ * any other entry is left untouched. Returns how many markers were processed. */
+static int nx_media_recover_dir_transactions(int dir_fd) {
+    if (dir_fd<0) { errno=EINVAL;return -1; }
+    int scan=openat(dir_fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (scan<0) return -1;
+    DIR *directory=fdopendir(scan);
+    if (!directory) { close(scan);return -1; }
+    char **targets=NULL;size_t count=0,capacity=0;
+    struct dirent *entry;
+    const size_t prefix_len=sizeof NX_MEDIA_TXN_PREFIX-1;
+    while ((entry=readdir(directory))) {
+        if (strncmp(entry->d_name,NX_MEDIA_TXN_PREFIX,prefix_len)) continue;
+        const char *target=entry->d_name+prefix_len;
+        if (!nx_media_owned_target_leaf(target)) continue;
+        if (count==capacity) {
+            size_t next=capacity?capacity*2:4;
+            char **grown=(char **)realloc(targets,next*sizeof *targets);
+            if (!grown) break;
+            targets=grown;capacity=next;
+        }
+        size_t length=strlen(target);
+        char *copy=(char *)malloc(length+1);
+        if (!copy) break;
+        memcpy(copy,target,length+1);
+        targets[count++]=copy;
+    }
+    closedir(directory);
+    int recovered=0;
+    for (size_t i=0;i<count;i++) {
+        if (nx_media_recover_leaf_at(dir_fd,targets[i])>=0) recovered++;
+        free(targets[i]);
+    }
+    free(targets);
+    if (recovered) fsync(dir_fd);
+    return recovered;
+}
+
 /* Caller resolves an existing file inside media_root. A unique same-directory
  * temporary avoids following a predictable .tmp symlink and keeps rename atomic.
- * No failure before rename may change the original file. */
+ * No failure before publish may change the original file. */
 static int nx_media_replace(const char *path,const void *data,size_t length) {
     struct stat original;
     if (!length || length>120U*1024U*1024U) { errno=EINVAL;return -1; }
@@ -35,8 +241,9 @@ static int nx_media_replace(const char *path,const void *data,size_t length) {
     }
     if (!error && fsync(fd)) error=errno;
     if (close(fd) && !error) error=errno;
-    if (!error && rename(temporary,path)) error=errno;
+    if (!error && nx_media_publish_path_guarded(temporary,path,NULL,NULL)) error=errno;
     if (error) { unlink(temporary);errno=error;return -1; }
+    if (!nx_media_fsync_parent_path(path)) nx_media_finalize_path(path);
     return 0;
 }
 
@@ -51,7 +258,7 @@ static int nx_media_replace(const char *path,const void *data,size_t length) {
  * mount that was open at copy start either way. */
 static int nx_media_copy_guarded(const char *source,const char *destination,
                                  int (*may_proceed)(void *),void *may_context) {
-    int input=open(source,O_RDONLY|O_NOFOLLOW);
+    int input=open(source,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
     if (input<0) return -1;
     struct stat before,after;
     if (fstat(input,&before) || !S_ISREG(before.st_mode) || before.st_size<=0 || before.st_size>120*1024*1024) {
@@ -86,14 +293,13 @@ static int nx_media_copy_guarded(const char *source,const char *destination,
     if (close(input) && !error) error=errno;
     if (!error && fsync(output)) error=errno;
     if (close(output) && !error) error=errno;
-    if (!error && may_proceed && !may_proceed(may_context)) error=ESTALE;
-    if (!error && rename(temporary,destination)) error=errno;
+    if (!error && nx_media_publish_path_guarded(temporary,destination,may_proceed,may_context))
+        error=errno;
     if (error) {
-        /* After a card swap the temp path resolves on the new card: never
-         * unlink a same-named file there just because it shares the name. */
         if (!may_proceed || may_proceed(may_context)) unlink(temporary);
         errno=error;return -1;
     }
+    if (!nx_media_fsync_parent_path(destination)) nx_media_finalize_path(destination);
     return 0;
 }
 static int nx_media_copy(const char *source,const char *destination) {
@@ -155,12 +361,12 @@ static int nx_media_temp_open_at(int dir_fd,const char *prefix_leaf,const char *
     return result;
 }
 /* Dirfd streaming copy, mirroring nx_media_copy_guarded (same callback
- * points: before temp creation, before rename, before error unlink),
- * but with every path-based operation pinned to dir_fd. */
+ * points: before temp creation and before publish; error-path unlink is
+ * gated the same way), but with every path-based operation pinned to dir_fd. */
 static int nx_media_copy_dir_guarded(int dir_fd,const char *source_leaf,const char *destination_leaf,
                                      int (*may_proceed)(void *),void *may_context) {
     if (dir_fd<0 || !source_leaf || !destination_leaf) { errno=EINVAL;return -1; }
-    int input=openat(dir_fd,source_leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    int input=openat(dir_fd,source_leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
     if (input<0) return -1;
     struct stat before,after;
     if (fstat(input,&before) || !S_ISREG(before.st_mode) || before.st_size<=0 || before.st_size>120*1024*1024) {
@@ -193,8 +399,8 @@ static int nx_media_copy_dir_guarded(int dir_fd,const char *source_leaf,const ch
     if (close(input) && !error) error=errno;
     if (!error && fsync(output)) error=errno;
     if (close(output) && !error) error=errno;
-    if (!error && may_proceed && !may_proceed(may_context)) error=ESTALE;
-    if (!error && renameat(dir_fd,temp_leaf,dir_fd,destination_leaf)) error=errno;
+    if (!error && nx_media_publish_dir_guarded(dir_fd,temp_leaf,destination_leaf,may_proceed,may_context))
+        error=errno;
     if (error) {
         /* Gated by the same callback as the path variant: a refused temp is
          * left on the pinned old directory rather than unlinked blindly.
@@ -202,12 +408,13 @@ static int nx_media_copy_dir_guarded(int dir_fd,const char *source_leaf,const ch
         if (!may_proceed || may_proceed(may_context)) unlinkat(dir_fd,temp_leaf,0);
         errno=error;return -1;
     }
+    if (!fsync(dir_fd)) nx_media_finalize_dir(dir_fd,destination_leaf);
     return 0;
 }
 static int nx_media_backup_available_at(int dir_fd,const char *backup_leaf) {
     struct stat state;
     if (dir_fd<0 || !backup_leaf) { errno=EINVAL;return -1; }
-    int fd=openat(dir_fd,backup_leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    int fd=openat(dir_fd,backup_leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
     if (fd<0) return errno==ENOENT?0:-1;
     int failed=fstat(fd,&state)!=0;
     int error=errno;

@@ -1,5 +1,11 @@
 #!/bin/sh
 . "${NX300M_MOD_ROOT:-${NX_MOD_ROOT:-/mnt/mmc/nx300m-mod}}/common.sh"
+replacement_active() {
+    [ -f "$STATE/service-replacing" ] && [ ! -L "$STATE/service-replacing" ] || return 1
+    rep_boot=
+    IFS= read -r rep_boot < "$STATE/service-replacing" || :
+    [ "$rep_boot" = "$BOOT_ID" ]
+}
 exec 8>"$STATE/service.lock" || exit 1
 flock -n 8 || exit 1
 stopping=0
@@ -108,12 +114,14 @@ done
 # A start that never reached ready must fail instead of falling into the
 # crash-restart path: start.sh may already have timed out and released
 # operation.lock, so a re-exec would start the service behind its back.
-if [ "$stopping" -eq 0 ] && [ "$ready_at" -eq 0 ] && [ ! -e "$STOP_REQUEST" ]; then
+if [ "$stopping" -eq 0 ] && [ "$ready_at" -eq 0 ] && [ ! -e "$STOP_REQUEST" ] &&
+   ! replacement_active; then
     fn_note "supervisor: daemon exited before ready pid=$OWN_PID"
     printf 'failed\n' > "$PHASE"
     exit 1
 fi
 if [ "$stopping" -eq 0 ] && root_present && [ ! -e "$STOP_REQUEST" ] &&
+   ! replacement_active &&
    ! identity_alive "$OWN_PID" "$OWN_START" "$BOOT_ID" "$REMOTE" "$OWN_EXE_ID"; then
     now=$(monotonic_cs) || now=0
     if [ "$ready_at" -gt 0 ] && [ "$now" -gt $((ready_at+30000)) ]; then

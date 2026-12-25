@@ -1,6 +1,31 @@
 #!/bin/sh
 . "${NX300M_MOD_ROOT:-${NX_MOD_ROOT:-/mnt/mmc/nx300m-mod}}/common.sh"
+# Only this start invocation may confirm the pending replacement receipt; it
+# must never be inherited by the supervisor's crash-restart path.
+restart_pending=${NX300M_RESTART_PENDING:-0}
+unset NX300M_RESTART_PENDING
 operation_lock || fail 'another start/stop operation is still active'
+clear_replacement_marker() {
+    [ -e "$STATE/service-replacing" ] || return 0
+    [ -f "$STATE/service-replacing" ] && [ ! -L "$STATE/service-replacing" ] || return 0
+    rep_boot=
+    IFS= read -r rep_boot < "$STATE/service-replacing" || :
+    [ "$rep_boot" = "$BOOT_ID" ] || return 0
+    rm -f "$STATE/service-replacing" || fn_note 'start: cannot clear replacement marker'
+}
+consume_restart_receipt() {
+    [ "$restart_pending" = 1 ] || return 0
+    receipts=$STATE/control-receipts
+    [ -d "$receipts" ] && [ ! -L "$receipts" ] || return 0
+    [ -f "$receipts/RESTART_SERVICE.pending-copy" ] &&
+        [ -f "$receipts/RESTART_SERVICE.pending-id" ] || return 0
+    if mv "$receipts/RESTART_SERVICE.pending-copy" "$receipts/RESTART_SERVICE.copy"; then
+        mv "$receipts/RESTART_SERVICE.pending-id" "$receipts/RESTART_SERVICE.id" ||
+            fn_note 'start: restart receipt id rename failed'
+    else
+        fn_note 'start: restart receipt copy rename failed'
+    fi
+}
 
 # Mount notifications cover the whole namespace. Automatic reconciliation is
 # idempotent and must not undo an explicit stop on an unrelated mount change.
@@ -18,6 +43,14 @@ fi
 
 fn_note "start begin root=$ROOT auto=${NX300M_AUTO_START:-0}"
 if record_alive; then
+    # A record without phase=ready is an in-progress or failed start, not a
+    # confirmed replacement; leave the receipt pending for the next attempt.
+    running_phase=
+    [ ! -r "$PHASE" ] || IFS= read -r running_phase < "$PHASE" || :
+    if [ "$running_phase" = ready ]; then
+        clear_replacement_marker
+        consume_restart_receipt
+    fi
     fn_note "start exit: already running pid=$REC_PID"
     printf 'NX300M remote already running pid=%s\n' "$REC_PID"
     exit 0
@@ -51,6 +84,10 @@ while :; do
     if [ -r "$PHASE" ]; then
         IFS= read -r phase < "$PHASE" || phase=
         if [ "$phase" = ready ] && record_alive; then
+            # The replacement is confirmed only after the new daemon is ready;
+            # an interruption before this point leaves the request pending.
+            clear_replacement_marker
+            consume_restart_receipt
             fn_note "start: daemon ready pid=$REC_PID"
             printf 'NX300M remote HTTP ready pid=%s listen=%s\n' "$REC_PID" "${NX_REMOTE_LISTEN:-127.0.0.1:8781}"
             exit 0

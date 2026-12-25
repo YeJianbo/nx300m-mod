@@ -5,7 +5,7 @@ static struct nx_menu_frame *lut_live_frame;
 static unsigned lut_live_sequence;
 static int lut_live_valid;
 static long long lut_live_due;
-static unsigned char lut_live_rgb[NX_MENU_FRAME_PIXELS*3];
+static unsigned char lut_live_rgb[NX_REF_W*NX_REF_H*3];
 static struct nx_menu_frame lut_live_snapshot;
 static int lut_live_open(void) {
     lut_live_frame=nx_menu_frame_map();
@@ -14,6 +14,32 @@ static int lut_live_open(void) {
     return 1;
 }
 static unsigned char lut_live_clamp(int n) {return n<0?0:n>255?255:(unsigned char)n;}
+static void lut_live_convert(const struct nx_menu_frame *frame) {
+    unsigned ox=(NX_MENU_FRAME_W-frame->width)/2,oy=(NX_MENU_FRAME_H-frame->height)/2;
+    /* Keep the previous nearest-neighbour sample of the centred image,
+     * converting only the pixels the LUT panel actually displays. */
+    unsigned left=(ox*NX_REF_W+NX_MENU_FRAME_W-1)/NX_MENU_FRAME_W;
+    unsigned right=((ox+frame->width)*NX_REF_W+NX_MENU_FRAME_W-1)/NX_MENU_FRAME_W;
+    unsigned top=(oy*NX_REF_H+NX_MENU_FRAME_H-1)/NX_MENU_FRAME_H;
+    unsigned bottom=((oy+frame->height)*NX_REF_H+NX_MENU_FRAME_H-1)/NX_MENU_FRAME_H;
+    if(left||top||right<NX_REF_W||bottom<NX_REF_H)memset(lut_live_rgb,0,sizeof lut_live_rgb);
+    unsigned source_x[NX_REF_W];
+    for(unsigned x=left;x<right;x++)source_x[x]=x*NX_MENU_FRAME_W/NX_REF_W-ox;
+    /* Full-range BT.601 CbCr used for the viewing reference. */
+    for(unsigned y=top;y<bottom;y++) {
+        unsigned sy=y*NX_MENU_FRAME_H/NX_REF_H-oy;
+        const unsigned char *luma=frame->y+sy*NX_MENU_FRAME_W;
+        const unsigned char *chroma=frame->uv+(sy/2)*NX_MENU_FRAME_W;
+        unsigned char *rgb=lut_live_rgb+(y*NX_REF_W+left)*3;
+        for(unsigned x=left;x<right;x++,rgb+=3) {
+            unsigned sx=source_x[x],uv=sx&~1U;
+            int yy=luma[sx],cb=chroma[uv]-128,cr=chroma[uv+1]-128;
+            rgb[0]=lut_live_clamp(yy+((359*cr)>>8));
+            rgb[1]=lut_live_clamp(yy-((88*cb+183*cr)>>8));
+            rgb[2]=lut_live_clamp(yy+((454*cb)>>8));
+        }
+    }
+}
 /* Bit 0 signals a source change, bit 1 a new thumbnail. */
 static int lut_live_poll(long long tick,int active) {
     struct nx_menu_frame *p=lut_live_frame;
@@ -53,18 +79,7 @@ static int lut_live_poll(long long tick,int active) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if(seq==__atomic_load_n(&p->sequence,__ATOMIC_ACQUIRE)&&f->width&&f->height&&
            f->width<=NX_MENU_FRAME_W&&f->height<=NX_MENU_FRAME_H&&!((f->width|f->height)&1)&&now-f->timestamp<=1000U) {
-            memset(lut_live_rgb,0,sizeof lut_live_rgb);
-            unsigned ox=(NX_MENU_FRAME_W-f->width)/2,oy=(NX_MENU_FRAME_H-f->height)/2;
-            /* Full-range BT.601 CbCr; the camera's precise preview/JPEG colour
-             * encoding still needs calibration. This is a viewing reference. */
-            for(unsigned y=0;y<f->height;y++)for(unsigned x=0;x<f->width;x++) {
-                unsigned at=y*NX_MENU_FRAME_W+x,uv=(y/2)*NX_MENU_FRAME_W+(x&~1U);
-                int yy=f->y[at],cb=(int)f->uv[uv]-128,cr=(int)f->uv[uv+1]-128;
-                unsigned char *rgb=lut_live_rgb+((y+oy)*NX_MENU_FRAME_W+x+ox)*3;
-                rgb[0]=lut_live_clamp(yy+((359*cr)>>8));
-                rgb[1]=lut_live_clamp(yy-((88*cb+183*cr)>>8));
-                rgb[2]=lut_live_clamp(yy+((454*cb)>>8));
-            }
+            lut_live_convert(f);
             lut_live_sequence=seq;lut_live_valid=1;
             return 2|(!was_valid);
         }

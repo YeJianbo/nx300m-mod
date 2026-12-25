@@ -262,8 +262,14 @@ def load_restore(card: Path, backup: Path) -> tuple[dict[str, bytes], set[str]]:
     removes: set[str] = set()
     for name, record in info['files'].items():
         target = card_file(card, name)
-        actual = digest(target.read_bytes()) if target.is_file() else None
-        if actual != record['installed_sha256']:
+        if target.is_file():
+            actual = digest(target.read_bytes())
+        elif target.exists():
+            raise ValueError('更新后文件已改变，不覆盖新的修改：'+name)
+        else:
+            actual = None
+        before_sha256 = record['before_sha256'] if record['existed'] else None
+        if actual not in (before_sha256, record['installed_sha256']):
             raise ValueError('更新后文件已改变，不覆盖新的修改：'+name)
         if record['existed']:
             source = backup/'before'/name
@@ -272,8 +278,9 @@ def load_restore(card: Path, backup: Path) -> tuple[dict[str, bytes], set[str]]:
             data = source.read_bytes()
             if digest(data) != record['before_sha256']:
                 raise ValueError('Backup checksum differs: '+name)
-            writes[name] = data
-        else:
+            if actual != record['before_sha256']:
+                writes[name] = data
+        elif actual is not None:
             removes.add(name)
     # A fresh marker makes the resident RAM launcher reload the restored menu
     # even when an older restart marker had already been consumed before backup.
@@ -316,13 +323,15 @@ def main() -> int:
                                    'installed_sha256': digest(writes[name]) if name in writes else None}
         replace_verified(backup/'backup.json', (json.dumps(info, indent=2)+'\n').encode())
         print('备份：'+str(backup), flush=True)
-        # Publish the restart request last, and the RAM manifest just before
-        # it: every file the manifest newly names must already be on the card.
-        # No boot entry or user state is touched.
+        # On restore, remove files the interrupted update created before
+        # publishing restored ones. Always publish the restart request last,
+        # and the RAM manifest just before it: every file the manifest newly
+        # names must already be on the card. No boot entry or user state is
+        # touched.
+        for name in sorted(removes):
+            card_file(card, name).unlink()
         for name in sorted(writes, key=lambda name: (2 if name == RESTART else 1 if name == RUNTIME_LIST else 0, name)):
             replace_verified(card_file(card, name), writes[name])
-        for name in removes:
-            card_file(card, name).unlink()
         if autoexec.read_bytes() != startup:
             raise OSError('Startup file changed during update')
         print('写入及回读通过。安全弹出卡后装回相机。')

@@ -152,6 +152,7 @@ __asm__(
     " add fp, sp, #8\n"
     " ldr pc, =0x10600c\n"
     ".size nx_menu_orig, .-nx_menu_orig\n"
+    ".ltorg\n"
 );
 extern int nx_menu_orig(void *self, void *event);
 
@@ -208,6 +209,100 @@ static void album_rescan(unsigned now) {
         saved[len]=0;
         ((void (*)(char *))NX_ALBUM_SELECT)(saved);
     }
+}
+
+/* Parse an unsigned 32-bit decimal token from [*pp,end), skipping leading
+ * spaces. Fails on overflow, missing digits, or a non-space token boundary. */
+static int pt_parse_u(unsigned *out, const char **pp, const char *end) {
+    const char *p = *pp;
+    unsigned v = 0;
+    int digits = 0;
+    while (p < end && *p == ' ') p++;
+    while (p < end && *p >= '0' && *p <= '9') {
+        unsigned d = (unsigned)(*p - '0');
+        if (v > 429496729u || (v == 429496729u && d > 5u)) return 0;
+        v = v * 10u + d;
+        digits++;
+        p++;
+    }
+    if (!digits) return 0;
+    if (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') return 0;
+    *out = v;
+    *pp = p;
+    return 1;
+}
+/* Request body: "pt 1 <tick> <expires_boottime> <camera_pid> <camera_start>". */
+static int pt_parse_lease(const char *body, int n, unsigned *expires,
+                          unsigned *pid, unsigned *start) {
+    if (n < 5 || (body[4] != ' ' && body[4] != '\t')) return 0;
+    const char *p = body + 4;
+    const char *end = body + n;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end) return 0;
+    while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    if (!pt_parse_u(expires, &p, end)) return 0;
+    if (!pt_parse_u(pid, &p, end)) return 0;
+    if (!pt_parse_u(start, &p, end)) return 0;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p == end;
+}
+/* Integer seconds from /proc/uptime (the monotonic timebase the shell
+ * producer uses). Kept separate from now_sec() so request deadline checks
+ * compare against the same clock even if an old kernel falls back from
+ * CLOCK_BOOTTIME to CLOCK_MONOTONIC inside now_sec(). 0 when unreadable. */
+static unsigned pt_uptime_sec(void) {
+    int fd = sl_open("/proc/uptime", 0, 0);
+    if (fd < 0) return 0;
+    char buf[64];
+    int n = sl_read(fd, buf, (unsigned)sizeof buf - 1);
+    sl_close(fd);
+    if (n <= 0) return 0;
+    unsigned v = 0;
+    int digits = 0;
+    for (int i = 0; i < n; i++) {
+        char ch = buf[i];
+        if (ch >= '0' && ch <= '9') {
+            unsigned d = (unsigned)(ch - '0');
+            if (v > 429496729u || (v == 429496729u && d > 5u)) return 0;
+            v = v * 10u + d;
+            digits++;
+        } else if (digits) {
+            break;
+        } else {
+            return 0;
+        }
+    }
+    return digits ? v : 0;
+}
+/* Field 22 (starttime) of /proc/self/stat; 0 when unreadable. */
+static unsigned pt_self_start(void) {
+    int fd = sl_open("/proc/self/stat", 0, 0);
+    if (fd < 0) return 0;
+    char buf[256];
+    int n = sl_read(fd, buf, (unsigned)sizeof buf - 1);
+    sl_close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    int close = -1;
+    for (int i = 0; i < n; i++) if (buf[i] == ')') close = i;
+    if (close < 0) return 0;
+    int i = close + 1;
+    for (int field = 3; field <= 22; field++) {
+        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+        if (i >= n) return 0;
+        int begin = i;
+        if (field < 22) {
+            while (i < n && buf[i] != ' ') i++;
+        } else {
+            while (i < n && buf[i] >= '0' && buf[i] <= '9') i++;
+            if (i == begin) return 0;
+            const char *p = buf + begin;
+            unsigned value = 0;
+            if (!pt_parse_u(&value, &p, buf + i)) return 0;
+            return value;
+        }
+    }
+    return 0;
 }
 
 int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *timeout) {
@@ -285,12 +380,37 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
             if (changed) {
                 for (int i = 0; i < n && i < 127; i++) c->seen[i] = body[i];
                 c->seen[n < 127 ? n : 127] = 0;
-                if (body[0]=='p' && body[1]=='t' && body[2]==' ' && c->pt_func) {
-                    unsigned want = body[3] == '1' ? 1u : 0u;
-                    if (want) c->pt_deadline = now_sec() + 45;
-                    if (c->pt_state != want) {
-                        ((void (*)(int))c->pt_func)((int)want);
-                        c->pt_state = want;
+                if (body[0]=='p' && body[1]=='t' && body[2]==' ' && c->pt_func &&
+                    (body[3]=='0' || body[3]=='1') &&
+                    (n == 4 || body[4]==' ' || body[4]=='\t' || body[4]=='\r' || body[4]=='\n')) {
+                    if (body[3] == '1') {
+                        /* Bind renewals to this exact camera process and a
+                         * bounded CLOCK_BOOTTIME deadline. A residual request
+                         * from an old/dead consumer (wrong pid/starttime) or
+                         * past its deadline can never arm or extend a lease. */
+                        unsigned now0 = now_sec();
+                        unsigned upnow = pt_uptime_sec();
+                        unsigned self_pid = (unsigned)sys1(20, 0);
+                        unsigned self_start = pt_self_start();
+                        unsigned expires = 0, rpid = 0, rstart = 0;
+                        if (now0 && upnow && self_pid && self_start &&
+                            pt_parse_lease(body, n, &expires, &rpid, &rstart) &&
+                            rpid == self_pid && rstart == self_start &&
+                            expires > upnow && expires <= upnow + 50u) {
+                            unsigned remaining = expires - upnow;
+                            if (remaining > 45u) remaining = 45u;
+                            c->pt_deadline = now0 + remaining;
+                            if (c->pt_state != 1) {
+                                ((void (*)(int))c->pt_func)(1);
+                                c->pt_state = 1;
+                            }
+                        }
+                    } else {
+                        c->pt_deadline = 0;
+                        if (c->pt_state != 0) {
+                            ((void (*)(int))c->pt_func)(0);
+                            c->pt_state = 0;
+                        }
                     }
                 } else if (body[0]=='c' && body[1]=='k' && body[2]==' ') {
                     if (body[3] >= '0' && body[3] <= '9')

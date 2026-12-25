@@ -59,9 +59,8 @@ static int custom_key_context_start(int pid,char value[32]) {
     memcpy(value,p,n);value[n]=0;return 1;
 }
 static int custom_key_context_read(struct custom_key_context *context,uint32_t address,void *data,size_t size) {
-    if(lseek(context->fd,(off_t)address,SEEK_SET)!=(off_t)address)
-        return custom_key_context_fail(context,CKC_READ,errno,address);
-    ssize_t got=read(context->fd,data,size);
+    ssize_t got;
+    do got=pread(context->fd,data,size,(off_t)address);while(got<0&&errno==EINTR);
     return got==(ssize_t)size || custom_key_context_fail(context,CKC_READ,got<0?errno:0,address);
 }
 static int custom_key_context_identity(struct custom_key_context *context) {
@@ -79,7 +78,7 @@ static void custom_key_context_close(struct custom_key_context *context) {
     if(context->fd>=0)close(context->fd);
     context->fd=-1;context->pid=0;
 }
-static int custom_key_context_open(struct custom_key_context *context) {
+static int custom_key_context_find(struct custom_key_context *context) {
     struct stat64 stock;memset(context,0,sizeof *context);context->fd=-1;
     if(custom_key_context_stat("/usr/bin/di-camera-app-nx300",&stock))return custom_key_context_fail(context,CKC_EXECUTABLE,errno,0);
     if(!S_ISREG(stock.st_mode))return custom_key_context_fail(context,CKC_EXECUTABLE,0,0);
@@ -113,6 +112,11 @@ static int custom_key_context_open(struct custom_key_context *context) {
     context->device=stock.st_dev;context->inode=stock.st_ino;
     errno=0;
     if(!custom_key_context_start(context->pid,context->start))return custom_key_context_fail(context,CKC_START,errno,0);
+    return 1;
+}
+static int custom_key_context_open(struct custom_key_context *context) {
+    if(!custom_key_context_find(context))return 0;
+    char path[64];
     snprintf(path,sizeof path,"/proc/%d/mem",context->pid);
     context->fd=open(path,O_RDONLY|O_CLOEXEC);if(context->fd<0)return custom_key_context_fail(context,CKC_MEM,errno,0);
     unsigned char actual[256];
@@ -256,15 +260,19 @@ static int custom_key_context_ready_playback_photo(struct custom_key_context *co
  * can detect an image change during a hold
  * (page/current-image switch must not inherit a trigger earned on the
  * previous image). Outputs are written only on success. */
-static int custom_key_context_ready_playback_photo_id(struct custom_key_context *context,
-        uint32_t *folder_out,uint32_t *number_out) {
+static int custom_key_context_sample_playback_photo_id(struct custom_key_context *context,
+        uint32_t *folder_out,uint32_t *number_out,uint32_t *state_out) {
     uint32_t application=0,state=0,run=0,pb_state=0,media_value=0;
     uint32_t folder=0,number=0,again_state=0,again_run=0,again_pb_state=0;
     uint32_t again_media_value=0,again_folder=0,again_number=0;
     /* Most polls occur during live view. Reject it before reading the
      * playback fields, keeping both full identity samples for a photo. */
-    int ready=custom_key_context_identity(context) &&
-        custom_key_context_read(context,0x4c9c64,&state,4) && state==0x4da0f0 &&
+    if(state_out)*state_out=0;
+    if(!custom_key_context_identity(context) ||
+       !custom_key_context_read(context,0x4c9c64,&state,4))return 0;
+    if(state_out)*state_out=state;
+    if(state!=0x4da0f0)return 0;
+    int ready=
         custom_key_context_read(context,0x4c9c5c,&application,4) &&
         custom_key_context_read(context,0x4de4d8,&run,4) &&
         custom_key_context_read(context,0x4de5c0,&pb_state,4) &&
@@ -285,6 +293,10 @@ static int custom_key_context_ready_playback_photo_id(struct custom_key_context 
         if(number_out)*number_out=number;
     }
     return ready;
+}
+static int custom_key_context_ready_playback_photo_id(struct custom_key_context *context,
+        uint32_t *folder_out,uint32_t *number_out) {
+    return custom_key_context_sample_playback_photo_id(context,folder_out,number_out,0);
 }
 /* Distinguishes "readable stock context, definitely not a photo-single"
  * from "context could not be read at all" (camera process gone, identity

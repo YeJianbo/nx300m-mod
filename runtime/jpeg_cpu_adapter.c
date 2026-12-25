@@ -37,13 +37,18 @@ struct nx_jpeg_api {
 };
 struct nx_plane { const unsigned char *even,*odd;uint32_t stride,rows,width; };
 struct nx_error { struct jpeg_error_mgr base;jmp_buf jump; };
-struct nx_destination { struct jpeg_destination_mgr base;unsigned char *data;size_t capacity; };
+struct nx_destination {
+    struct jpeg_destination_mgr base;
+    unsigned char *data;
+    size_t capacity;
+    int grow;
+};
 struct nx_context {
     struct jpeg_compress_struct c;
     struct nx_error error;
     struct nx_destination destination;
     struct nx_jpeg_api api;
-    unsigned char *rows,*encoded;
+    unsigned char *rows;
 };
 static int nx_plane_span(uint32_t address,uint32_t stride,uint32_t width,
         uint32_t rows,uint32_t *length) {
@@ -100,6 +105,23 @@ static void nx_destination_start(j_compress_ptr c) {
     d->base.next_output_byte=d->data;d->base.free_in_buffer=d->capacity;
 }
 static boolean nx_destination_full(j_compress_ptr c) {
+    struct nx_destination *d=(struct nx_destination *)c->dest;
+    if(d->grow && d->capacity<NX_JPEG_MAX_CAPACITY) {
+        /* libjpeg calls this after the last available byte. Resume at the
+         * end of the prefix even if realloc moved the entire buffer. */
+        size_t used=d->capacity, next=used+(used+1)/2;
+        if(next>NX_JPEG_MAX_CAPACITY) next=NX_JPEG_MAX_CAPACITY;
+        unsigned char *data=realloc(d->data,next);
+        if(!data) {
+            c->err->msg_code=JERR_OUT_OF_MEMORY;
+            c->err->error_exit((j_common_ptr)c);
+            return FALSE;
+        }
+        d->data=data;d->capacity=next;
+        d->base.next_output_byte=data+used;
+        d->base.free_in_buffer=next-used;
+        return TRUE;
+    }
     c->err->msg_code=JERR_BUFFER_SIZE;c->err->error_exit((j_common_ptr)c);return FALSE;
 }
 static void nx_destination_finish(j_compress_ptr c) { (void)c; }
@@ -137,9 +159,9 @@ static const unsigned char *nx_row(const struct nx_plane *p,uint32_t row) {
     if(row>=p->rows) row=p->rows-1;
     return p->odd?((row&1)?p->odd:p->even)+(row/2)*p->stride:p->even+row*p->stride;
 }
-int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
+static int nx_jpeg_encode_impl(struct nx300m_jpeg_task *task,uint32_t capacity,
         const struct nx300m_jpeg_memory_ops *ops,unsigned int software_quality,
-        struct nx300m_jpeg_cpu_result *result) {
+        struct nx300m_jpeg_cpu_result *result,unsigned char **allocated) {
     if(!result) return -22;
     memset(result,0,sizeof(*result));result->capacity=capacity;
     result->quant_table_index=UINT32_MAX;
@@ -155,8 +177,11 @@ int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
     result->failure_stage="quality-policy";
     if(software_quality>100 || (!software_quality && task->quality>2)) {failure=-95;goto rejected;}
     result->failure_stage="output-map";
-    unsigned char *output=ops->map_address(task->output,capacity,1);
-    if(!output) {failure=-14;goto rejected;}
+    unsigned char *output=NULL;
+    if(!allocated) {
+        output=ops->map_address(task->output,capacity,1);
+        if(!output) {failure=-14;goto rejected;}
+    }
     uint32_t width=task->width,height=task->height,cw=width/2;
     /* libsif YCC type 0 selects hardware 16x8 MCU; type 1 selects 16x16. */
     uint32_t vfactor=task->ycc_type?2:1,ch=height/vfactor;
@@ -183,12 +208,23 @@ int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
     failure=nx_load_api(&ctx->api);if(failure) {free(ctx);goto rejected;}
     uint32_t yp=(width+15)&~15u,cp=(cw+7)&~7u,yr=8*vfactor;
     result->failure_stage="encoder-allocation";
-    ctx->encoded=malloc(capacity);ctx->rows=malloc(yp*yr+cp*16);
-    if(!ctx->encoded || !ctx->rows) {failure=-12;goto cleanup;}
+    ctx->destination.data=malloc(capacity);
+    ctx->destination.capacity=capacity;
+    ctx->destination.grow=allocated!=NULL;
+    ctx->rows=malloc(yp*yr+cp*16);
+    if(!ctx->destination.data || !ctx->rows) {failure=-12;goto cleanup;}
     result->failure_stage="jpeg-compression";
     ctx->c.err=ctx->api.std_error(&ctx->error.base);ctx->error.base.error_exit=nx_error_exit;
     if(setjmp(ctx->error.jump)) {
-        fprintf(stderr,"[CPU JPEG ERROR] libjpeg_message_code=%d buffer_capacity=%u\n",ctx->error.base.msg_code,capacity);
+        fprintf(stderr,"[CPU JPEG ERROR] libjpeg_message_code=%d buffer_capacity=%u\n",ctx->error.base.msg_code,(unsigned)ctx->destination.capacity);
+        if(ctx->error.base.msg_code==JERR_OUT_OF_MEMORY) {
+            result->failure_stage="encoder-allocation";
+            failure=-12;goto cleanup;
+        }
+        if(ctx->error.base.msg_code==JERR_BUFFER_SIZE) {
+            result->output_full=1;
+            result->failure_stage="output-capacity";
+        }
         failure=-5;goto cleanup;
     }
     ctx->api.create(&ctx->c,80,sizeof(ctx->c));
@@ -212,7 +248,6 @@ int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
     ctx->c.dct_method=JDCT_ISLOW;
     ctx->c.comp_info[0].h_samp_factor=2;ctx->c.comp_info[0].v_samp_factor=(int)vfactor;
     for(unsigned int i=1;i<3;++i) {ctx->c.comp_info[i].h_samp_factor=1;ctx->c.comp_info[i].v_samp_factor=1;}
-    ctx->destination.data=ctx->encoded;ctx->destination.capacity=capacity;
     ctx->destination.base.init_destination=nx_destination_start;
     ctx->destination.base.empty_output_buffer=nx_destination_full;
     ctx->destination.base.term_destination=nx_destination_finish;
@@ -238,17 +273,35 @@ int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
         if(ctx->api.raw(&ctx->c,components,yr)!=yr) {failure=-5;goto cleanup;}
     }
     ctx->api.finish(&ctx->c);
-    size_t bytes=capacity-ctx->destination.base.free_in_buffer;
-    if(bytes<4 || bytes>capacity || ctx->encoded[0]!=255 || ctx->encoded[1]!=216 ||
-            ctx->encoded[bytes-2]!=255 || ctx->encoded[bytes-1]!=217) {failure=-5;goto cleanup;}
-    memcpy(output,ctx->encoded,bytes);task->size=(uint32_t)bytes;
+    size_t bytes=ctx->destination.capacity-ctx->destination.base.free_in_buffer;
+    unsigned char *encoded=ctx->destination.data;
+    if(bytes<4 || bytes>ctx->destination.capacity || encoded[0]!=255 || encoded[1]!=216 ||
+            encoded[bytes-2]!=255 || encoded[bytes-1]!=217) {failure=-5;goto cleanup;}
+    if(allocated) {
+        *allocated=encoded;
+        ctx->destination.data=NULL;
+    } else memcpy(output,encoded,bytes);
+    task->size=(uint32_t)bytes;
     result->bytes=task->size;result->sampling=task->ycc_type?420:422;result->failure_stage=NULL;failure=0;
 cleanup:
     if(ctx->c.mem) ctx->api.destroy(&ctx->c);
     dlclose(ctx->api.library);
-    free(ctx->rows);free(ctx->encoded);free(ctx);
+    result->capacity=ctx->destination.capacity;
+    free(ctx->rows);free(ctx->destination.data);free(ctx);
 rejected:
     result->error=failure;return failure;
+}
+int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
+        const struct nx300m_jpeg_memory_ops *ops,unsigned int software_quality,
+        struct nx300m_jpeg_cpu_result *result) {
+    return nx_jpeg_encode_impl(task,capacity,ops,software_quality,result,NULL);
+}
+int nx300m_jpeg_cpu_encode_alloc(struct nx300m_jpeg_task *task,uint32_t capacity,
+        const struct nx300m_jpeg_memory_ops *ops,unsigned int software_quality,
+        struct nx300m_jpeg_cpu_result *result,unsigned char **allocated) {
+    if(!allocated)return -22;
+    *allocated=NULL;
+    return nx_jpeg_encode_impl(task,capacity,ops,software_quality,result,allocated);
 }
 
 #include "jpeg_diagnostic.h"

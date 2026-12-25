@@ -40,6 +40,34 @@ static const char *lcd_screen_source(void) {
     struct lcd_state state;
     return lcd_state_read(&state)==1 ? "stock-lcd-video-and-premultiplied-osd" : "stock-x11-osd";
 }
+static void lcd_video_convert(const struct lcd_video *info,const unsigned char *data,int width,int height) {
+    unsigned columns=info->width,rows=info->height;
+    if(columns>(unsigned)width-info->x)columns=(unsigned)width-info->x;
+    if(rows>(unsigned)height-info->y)rows=(unsigned)height-info->y;
+    unsigned sampling=info->format==0?2:1;
+    const unsigned char *uv=data+(size_t)info->width*info->height;
+    for(unsigned y=0;y<rows;y++) {
+        const unsigned char *luma=data+(size_t)y*info->width;
+        const unsigned char *chroma=uv+(size_t)(y/sampling)*info->width;
+        unsigned char *out=screen_video+((y+info->y)*width+info->x)*3;
+        unsigned x=0;
+        /* Adjacent Y samples share a BT.601 chroma correction in NV12 and
+         * NV16. Compute it once, including at the clipped right edge. */
+        for(;x+1<columns;x+=2,out+=6) {
+            int cb=chroma[x]-128,cr=chroma[x+1]-128;
+            int r=(91881*cr)>>16,g=(22554*cb+46802*cr)>>16,b=(116130*cb)>>16;
+            int y0=luma[x],y1=luma[x+1];
+            out[0]=clamp_rgb(y0+r);out[1]=clamp_rgb(y0-g);out[2]=clamp_rgb(y0+b);
+            out[3]=clamp_rgb(y1+r);out[4]=clamp_rgb(y1-g);out[5]=clamp_rgb(y1+b);
+        }
+        if(x<columns) {
+            int yy=luma[x],cb=chroma[x]-128,cr=chroma[x+1]-128;
+            out[0]=clamp_rgb(yy+((91881*cr)>>16));
+            out[1]=clamp_rgb(yy-((22554*cb+46802*cr)>>16));
+            out[2]=clamp_rgb(yy+((116130*cb)>>16));
+        }
+    }
+}
 static int lcd_video_read(int width,int height) {
     struct lcd_state before,after;
     for (int attempt=0;attempt<4;attempt++) {
@@ -67,18 +95,7 @@ static int lcd_video_read(int width,int height) {
             fclose(file);
             if (!ok) { free(data);return 0; }
             if (info.x>=(uint32_t)width || info.y>=(uint32_t)height) { free(data);continue; }
-            for (uint32_t y=0;y<info.height && y+info.y<(uint32_t)height;y++)
-                for (uint32_t x=0;x<info.width && x+info.x<(uint32_t)width;x++) {
-                    int yy=data[(size_t)y*info.width+x];
-                    size_t at=luma+(size_t)(y/(info.format==0?2:1))*info.width+(x&~1U);
-                    int cb=data[at]-128,cr=data[at+1]-128;
-                    unsigned char *out=screen_video+((y+info.y)*width+x+info.x)*3;
-                    /* BT.601 full-range CbCr, matching the local viewer. The
-                     * actual hardware's color encoding is not calibrated. */
-                    out[0]=clamp_rgb(yy+((91881*cr)>>16));
-                    out[1]=clamp_rgb(yy-((22554*cb+46802*cr)>>16));
-                    out[2]=clamp_rgb(yy+((116130*cb)>>16));
-                }
+            lcd_video_convert(&info,data,width,height);
             free(data);
         }
         if (lcd_state_read(&after)==1 && after.sequence==before.sequence && !(after.sequence&1)) return 1;

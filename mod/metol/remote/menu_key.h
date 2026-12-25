@@ -378,7 +378,7 @@ static void fn_srw_child(int channel,pid_t parent) {
     unsigned forwarded=0,cancelled_txns=0;
     long long beat=0,arm_check=0,window_check=0,grab_retry_fn=0,grab_retry_menu=0;
     struct nx_idle_bindings idle={-1,0};
-    int optional_grabs=0;
+    int optional_grabs=0,fn_setting=NX_SHORTCUT_NONE,menu_setting=NX_SHORTCUT_NONE;
     fn_srw_gesture_init(&gesture,0);
     signal(SIGINT,SIG_DFL);signal(SIGTERM,SIG_DFL);signal(SIGCHLD,SIG_DFL);
     struct sigaction deadline={0};deadline.sa_handler=custom_key_deadline;
@@ -432,27 +432,31 @@ static void fn_srw_child(int channel,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=250) {
+        if(now-beat>=450) {
             message.type='H';message.code=fn_code;
             message.reason=active?3:(fn_grabbed&&menu_grabbed)?2:(fn_grabbed||menu_grabbed)?1:0;
             if(send(channel,&message,sizeof message,MSG_DONTWAIT|MSG_NOSIGNAL)!=(ssize_t)sizeof message)break;
             beat=now;
         }
-        if(!active && now-arm_check>=200) {
+        if(!active && now-arm_check>=400) {
             arm_check=now;
-            if(!custom_key_context_identity(&context)){message.reason=1;goto failed;}
-            int fn_setting=NX_SHORTCUT_NONE,menu_setting=NX_SHORTCUT_NONE;
-            if(optional_grabs||!nx_idle_bindings_unchanged(&idle,menu_key_service.data,now)) {
+            if(!nx_idle_bindings_unchanged(&idle,menu_key_service.data,now)) {
                 fn_setting=shortcut_action_read(menu_key_service.data,
                     NX_SHORTCUT_FN_LONG_STATE,NX_SHORTCUT_NONE);
                 menu_setting=shortcut_action_read(menu_key_service.data,
                     NX_SHORTCUT_MENU_LONG_STATE,NX_SHORTCUT_NONE);
                 optional_grabs=fn_setting!=NX_SHORTCUT_NONE||menu_setting!=NX_SHORTCUT_NONE;
-                if(optional_grabs&&idle.fd>=0){close(idle.fd);idle.fd=-1;}
             }
             arm_folder=arm_number=0;
-            int photo=custom_key_context_ready_playback_photo_id(&context,&arm_folder,&arm_number);
-            int playback_photo=photo || custom_key_context_ready_playback_photo(&context);
+            uint32_t state;
+            int photo=custom_key_context_sample_playback_photo_id(&context,&arm_folder,&arm_number,&state);
+            if(context.failure==CKC_IDENTITY){message.reason=1;goto failed;}
+            int playback_photo=photo;
+            /* A confirmed playback state can still need the photo-page
+             * check when its DCF number is missing. Live view needs no
+             * second read of the same state. */
+            if(!photo && state==0x4da0f0)
+                playback_photo=custom_key_context_ready_playback_photo(&context);
             int focus_ok=(optional_grabs||playback_photo)&&custom_key_focus(display,window);
             int shutter_ok=focus_ok && custom_key_shutter_clear(display,s1,s2);
             photo=photo&&shutter_ok;
@@ -521,7 +525,7 @@ static void fn_srw_child(int channel,pid_t parent) {
         struct pollfd descriptors[2]={{channel,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,2,200);
+            int result=poll(descriptors,2,450);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;

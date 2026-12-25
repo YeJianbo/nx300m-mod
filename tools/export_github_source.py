@@ -187,8 +187,13 @@ def image_without_metadata(data: bytes, suffix: str) -> bytes:
         return output.getvalue()
 
 
+def target_name(path: Path) -> str:
+    rel = path.relative_to(ROOT).as_posix()
+    return PLACED_TEMPLATES.get(rel, rel)
+
+
 def export_files() -> list[Path]:
-    """Every local file the snapshot carries, in walk order."""
+    """Every local file the snapshot carries, including placed templates."""
     files = []
     for base in SOURCE_DIRS:
         for folder, dirs, names in os.walk(ROOT / base, followlinks=False):
@@ -196,6 +201,7 @@ def export_files() -> list[Path]:
                              and not (Path(folder) / d).is_symlink())
             files.extend(p for name in names if (p := Path(folder) / name).is_file() and allowed(p)
                          and p.relative_to(ROOT).as_posix() not in PLACED_TEMPLATES)
+    files.extend(ROOT / source for source in PLACED_TEMPLATES)
     return sorted(files)
 
 
@@ -206,7 +212,7 @@ def audit(directory: Path, identifiers: list[str], files: list[Path] | None = No
         p for p in sorted(directory.rglob('*'))
         if p.is_file() and '.git' not in p.relative_to(directory).parts]
     for p in scanned:
-        rel = p.relative_to(ROOT if files is not None else directory).as_posix()
+        rel = target_name(p) if files is not None else p.relative_to(directory).as_posix()
         data = p.read_bytes()
         count += 1; total += len(data)
         if p.name in SKIP_NAMES or p.suffix.lower() in {'.jks', '.keystore', '.pem', '.key', '.log'}:
@@ -261,24 +267,18 @@ def main() -> int:
     if not args.audit_only:
         if target.exists() and any(target.iterdir()):
             parser.error('Export destination must be empty; existing repositories are never replaced')
-        files = export_files()
-        for p in files:
-            rel = p.relative_to(ROOT); output = target / rel
+        for p in export_files():
+            rel = target_name(p); output = target / rel
             output.parent.mkdir(parents=True, exist_ok=True)
             data = p.read_bytes()
             if p.suffix.lower() in {'.png', '.jpg'}:
                 output.write_bytes(image_without_metadata(data, p.suffix.lower()))
-            elif rel.as_posix() in BINARY_ASSETS:
+            elif rel in BINARY_ASSETS:
                 output.write_bytes(data)
             else:
                 text = sanitize(data.decode('utf-8-sig'), identifiers,
-                                preserve_patterns=rel.as_posix() == 'tools/export_github_source.py')
+                                preserve_patterns=rel == 'tools/export_github_source.py')
                 output.write_text(text, encoding='utf-8', newline='\n')
-        for source, destination in PLACED_TEMPLATES.items():
-            output = target / destination
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(sanitize((ROOT/source).read_text('utf-8-sig'), identifiers),
-                              encoding='utf-8', newline='\n')
     report = audit(target, identifiers)
     report_path = ROOT / 'outputs/github-source/privacy-audit.json'
     report_path.parent.mkdir(parents=True, exist_ok=True)

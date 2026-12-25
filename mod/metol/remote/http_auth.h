@@ -1,16 +1,28 @@
 /* Optional camera-local HTTP Basic credentials. This switch is deliberately
  * independent of the Wi-Fi hotspot security mode: an open AP still enforces a
  * configured HTTP login, and a WPA2 AP still permits the legacy no-auth mode.
- * Missing configuration preserves legacy clients; a damaged existing
- * configuration fails closed until locally fixed. */
+ * An explicit remote-auth.enabled=0 keeps the legacy open API; an explicit 1
+ * with its generated key enforces Basic auth. A fresh/unconfigured install
+ * (missing .state or missing enabled file) is not silently open to the LAN:
+ * only loopback clients and the public discovery/auth-status pairing entry
+ * stay reachable until the user configures auth on the camera. A damaged
+ * existing configuration still fails closed until locally fixed. */
 #ifndef NX_REMOTE_HTTP_AUTH_H
 #define NX_REMOTE_HTTP_AUTH_H
 #include "../nx_atomic_write.h"
+#include <netinet/in.h>
+#include <sys/socket.h>
 #define NX_AUTH_KEY_BYTES 16
+enum { NX_AUTH_MODE_OFF=0,NX_AUTH_MODE_ON=1,NX_AUTH_MODE_PAIRING=2,NX_AUTH_MODE_LOCKED=3 };
+static int nx_http_auth_mode=NX_AUTH_MODE_PAIRING;
 static int nx_http_auth_enabled;
 static int nx_http_auth_in_daemon;
 static char nx_http_auth_expected[80];
 static volatile sig_atomic_t nx_http_auth_reload;
+static int nx_auth_report_enabled(void) {
+    return nx_http_auth_mode==NX_AUTH_MODE_ON||nx_http_auth_mode==NX_AUTH_MODE_LOCKED;
+}
+static int nx_auth_pairing_required(void) { return nx_http_auth_mode==NX_AUTH_MODE_PAIRING; }
 
 static int nx_auth_directory(char *path,size_t size,int create) {
     const char *root=getenv("NX300M_MOD_SOURCE_ROOT");
@@ -76,11 +88,13 @@ static int nx_auth_key(const char *directory,char key[NX_AUTH_KEY_BYTES+2],int c
     if(close(dir))ok=0;
     return ok;
 }
-static void nx_auth_publish_status(int valid) {
+static void nx_auth_publish_status(void) {
     if(!nx_http_auth_in_daemon)return;
     const char *state=getenv("NX_STATE_DIR");
     if(state&&*state) {
-        const char *value=valid?(nx_http_auth_enabled?"on\n":"off\n"):"failed\n";
+        const char *value=nx_http_auth_mode==NX_AUTH_MODE_ON?"on\n":
+            nx_http_auth_mode==NX_AUTH_MODE_OFF?"off\n":
+            nx_http_auth_mode==NX_AUTH_MODE_PAIRING?"pairing\n":"failed\n";
         if(nx_atomic_text_write(state,"remote-auth.status",value,strlen(value))!=1)
             fputs("NX_REMOTE_AUTH status publication failed\n",stderr);
     }
@@ -89,17 +103,32 @@ static int nx_auth_load(void) {
     /* Only remote-auth.* is consulted here. The hotspot SSID, password seed
      * and open-AP marker must never gate HTTP authentication. */
     char directory[PATH_MAX],mode[8],key[NX_AUTH_KEY_BYTES+2];
-    nx_http_auth_enabled=1;nx_http_auth_expected[0]=0;
+    nx_http_auth_mode=NX_AUTH_MODE_LOCKED;nx_http_auth_enabled=0;nx_http_auth_expected[0]=0;
     int directory_state=nx_auth_directory(directory,sizeof directory,0);
-    if(!directory_state){nx_auth_publish_status(0);return 0;}
-    int found=directory_state==2?0:nx_auth_read(directory,"remote-auth.enabled",mode,sizeof mode);
-    if(!found||(found>0&&!strcmp(mode,"0\n"))){nx_http_auth_enabled=0;nx_auth_publish_status(1);return 1;}
-    if(found<0||strcmp(mode,"1\n")||!nx_auth_key(directory,key,0)){nx_auth_publish_status(0);return 0;}
+    if(!directory_state){nx_auth_publish_status();return 0;}
+    if(directory_state==2){
+        /* Fresh/unconfigured card: allow only loopback and pairing entry. */
+        nx_http_auth_mode=NX_AUTH_MODE_PAIRING;nx_http_auth_enabled=1;
+        nx_auth_publish_status();return 1;
+    }
+    int found=nx_auth_read(directory,"remote-auth.enabled",mode,sizeof mode);
+    if(found==0){
+        nx_http_auth_mode=NX_AUTH_MODE_PAIRING;nx_http_auth_enabled=1;
+        nx_auth_publish_status();return 1;
+    }
+    if(found>0&&!strcmp(mode,"0\n")){
+        nx_http_auth_mode=NX_AUTH_MODE_OFF;nx_auth_publish_status();return 1;
+    }
+    if(found<0||strcmp(mode,"1\n")||!nx_auth_key(directory,key,0)){
+        nx_http_auth_mode=NX_AUTH_MODE_LOCKED;nx_http_auth_enabled=1;
+        nx_auth_publish_status();return 0;
+    }
     key[NX_AUTH_KEY_BYTES]=0;char plain[32],encoded[64];
     snprintf(plain,sizeof plain,"nxmod:%s",key);
     mg_base64_encode((const unsigned char *)plain,(int)strlen(plain),encoded);
     snprintf(nx_http_auth_expected,sizeof nx_http_auth_expected,"Basic %s",encoded);
-    nx_auth_publish_status(1);return 1;
+    nx_http_auth_mode=NX_AUTH_MODE_ON;nx_http_auth_enabled=1;
+    nx_auth_publish_status();return 1;
 }
 static int nx_auth_configure(const char *operation) {
     char directory[PATH_MAX],key[NX_AUTH_KEY_BYTES+2];
@@ -126,19 +155,28 @@ static int nx_auth_configure(const char *operation) {
         if(saved<0)fputs("HTTP 连接鉴权：已写入，耐久未确认\n",stderr);
         if(!nx_auth_load())return 1;
     }
-    printf("HTTP 连接鉴权：%s\n",nx_http_auth_enabled?"开":"关（兼容旧版）");
-    if(nx_http_auth_enabled) {
+    if(nx_http_auth_mode==NX_AUTH_MODE_ON) {
+        printf("HTTP 连接鉴权：开\n");
         if(nx_auth_directory(directory,sizeof directory,0)!=1||!nx_auth_key(directory,key,0))return 1;
         key[NX_AUTH_KEY_BYTES]=0;
         /* nxui redacts password= fields from its backend logs. */
         printf("账户 nxmod\n连接密钥 password=%s\n",key);
+    } else if(nx_http_auth_mode==NX_AUTH_MODE_PAIRING) {
+        printf("HTTP 连接鉴权：未配对（仅本机或配对入口）\n");
+    } else if(nx_http_auth_mode==NX_AUTH_MODE_OFF) {
+        printf("HTTP 连接鉴权：关（兼容旧版）\n");
+    } else {
+        fputs("HTTP 连接鉴权配置异常\n",stderr);return 1;
     }
     return 0;
 }
 static void nx_auth_hup(int number) {(void)number;nx_http_auth_reload=1;}
 static int nx_auth_public(const struct http_message *h) {
     return !mg_vcmp(&h->method,"GET")&&(!mg_vcmp(&h->uri,"/api/v1/health")||
-        !mg_vcmp(&h->uri,"/api/v1/camera/info")||!mg_vcmp(&h->uri,"/api/v1/auth/status"));
+        !mg_vcmp(&h->uri,"/api/v1/camera/info"));
+}
+static int nx_auth_status_uri(const struct http_message *h) {
+    return !mg_vcmp(&h->method,"GET")&&!mg_vcmp(&h->uri,"/api/v1/auth/status");
 }
 /* Endpoints that stay protected even when the global HTTP-auth switch is
  * off: the wireless look import, its card baseline table and clock sync.
@@ -154,11 +192,41 @@ static int nx_auth_forced_uri(const struct http_message *h) {
     return !strcmp(decoded,"/api/v1/looks/baseline")||!strcmp(decoded,"/api/v1/looks/import")||
         !strcmp(decoded,"/api/v1/system/time");
 }
+static int nx_auth_local_peer(const struct mg_connection *c) {
+    if(!c)return 0;
+    struct sockaddr_storage peer; socklen_t length=sizeof peer;
+    if((int)c->sock>=0 && getpeername(c->sock,(struct sockaddr *)&peer,&length)==0) {
+        if(peer.ss_family==AF_INET)
+            return (ntohl(((const struct sockaddr_in *)&peer)->sin_addr.s_addr)>>24)==127;
+#ifdef AF_INET6
+        if(peer.ss_family==AF_INET6) {
+            const struct in6_addr *address=&((const struct sockaddr_in6 *)&peer)->sin6_addr;
+            if(IN6_IS_ADDR_LOOPBACK(address))return 1;
+            if(IN6_IS_ADDR_V4MAPPED(address))return address->s6_addr[12]==127;
+        }
+#endif
+        return 0;
+    }
+    if(c->sa.sa.sa_family==AF_INET)
+        return (ntohl(c->sa.sin.sin_addr.s_addr)>>24)==127;
+    return 0;
+}
 static int nx_auth_request(struct mg_connection *c,struct http_message *h) {
-    if(!nx_http_auth_enabled) {
+    if(nx_http_auth_mode==NX_AUTH_MODE_OFF) {
         if(!nx_auth_forced_uri(h))return 1;
         const char *body="{\"error\":\"auth_required\"}";
         mg_send_head(c,403,strlen(body),"Content-Type: application/json\r\nCache-Control: no-store");mg_send(c,body,strlen(body));return 0;
+    }
+    if(nx_http_auth_mode==NX_AUTH_MODE_PAIRING) {
+        if(nx_auth_local_peer(c)||nx_auth_public(h)||nx_auth_status_uri(h))return 1;
+        const char *body="{\"error\":\"camera pairing required\",\"code\":\"pairing_required\"}";
+        mg_send_head(c,403,strlen(body),"Content-Type: application/json\r\nCache-Control: no-store");mg_send(c,body,strlen(body));return 0;
+    }
+    if(nx_http_auth_mode==NX_AUTH_MODE_LOCKED) {
+        if(nx_auth_public(h))return 1;
+        const char *body="{\"error\":\"camera authentication required\",\"code\":\"auth_required\"}";
+        mg_send_head(c,401,strlen(body),"Content-Type: application/json\r\nCache-Control: no-store\r\nWWW-Authenticate: Basic realm=\"NX300M\"");
+        mg_send(c,body,strlen(body));return 0;
     }
     if(nx_auth_public(h))return 1;
     struct mg_str *given=mg_get_http_header(h,"Authorization");

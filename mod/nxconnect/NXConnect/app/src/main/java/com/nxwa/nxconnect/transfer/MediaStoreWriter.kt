@@ -70,11 +70,16 @@ object MediaStoreWriter {
                 }
                 val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
-                    val os = ctx.contentResolver.openOutputStream(uri)
+                    val os = try {
+                        ctx.contentResolver.openOutputStream(uri)
+                    } catch (e: Exception) {
+                        NxLog("RAW 打开 MediaStore 输出流异常：${e.message ?: e.javaClass.simpleName}")
+                        null
+                    }
                     if (os != null) {
                         return Target(uri, os, "$relativePath/$displayName")
                     }
-                    ctx.contentResolver.delete(uri, null, null)
+                    discardPending(ctx, uri)
                 }
                 // MediaStore 不接受时退回直接写文件（老路，至少能下载成功）
                 NxLog("RAW 走 MediaStore.Downloads 失败，退回直接写文件")
@@ -106,8 +111,16 @@ object MediaStoreWriter {
                 ?: throw IllegalStateException(
                     "系统相册拒绝创建条目（MIME=$mime）。请把失败信息反馈给开发者",
                 )
-            val os = ctx.contentResolver.openOutputStream(uri)
-                ?: throw IllegalStateException("无法打开系统相册输出流")
+            val os = try {
+                ctx.contentResolver.openOutputStream(uri)
+            } catch (e: Exception) {
+                discardPending(ctx, uri)
+                throw e
+            }
+            if (os == null) {
+                discardPending(ctx, uri)
+                throw IllegalStateException("无法打开系统相册输出流")
+            }
             Target(uri, os, relativePath + "/" + displayName)
         } else {
             val dir = File(
@@ -128,6 +141,14 @@ object MediaStoreWriter {
         ).absolutePath
 
     private fun NxLog(msg: String) = com.nxwa.nxconnect.NxApp.log(msg)
+
+    private fun discardPending(ctx: Context, uri: Uri) {
+        try {
+            ctx.contentResolver.delete(uri, null, null)
+        } catch (e: Exception) {
+            NxLog("清理未发布条目失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
 
     /** 下载结束后调用；Q+ 需要清掉 IS_PENDING 才会出现在相册里。返回 GPS 是否实际写入。 */
     fun finish(

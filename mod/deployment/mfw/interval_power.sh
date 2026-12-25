@@ -3,11 +3,15 @@
 #
 # Real path (verified in-tree, see runtime/settings_runtime_blob.c and
 # docs/RUNTIME_CONTROL_INTERFACES.md): the settings_runtime --power-only
-# Ecore wrapper polls /var/run/nx300m-settings-request. "pt 1 <tick>\n"
-# calls stock UI_Set_Power_Timer(true), stopping Ecore timers 0x28/0x29/0x2c;
-# "pt 0 <tick>\n" restores stock timers. The blob deduplicates by content,
-# so every write carries a fresh tick. Its own 45 s watchdog releases the
-# timer when renewals stop, so a crashed holder cannot pin power forever.
+# Ecore wrapper polls /var/run/nx300m-settings-request.
+# "pt 1 <tick> <expires_boottime> <camera_pid> <camera_start>\n" calls
+# stock UI_Set_Power_Timer(true), stopping Ecore timers 0x28/0x29/0x2c;
+# "pt 0 <tick>\n" restores stock timers. The blob deduplicates by content
+# (every write carries a fresh tick), accepts a renewal only when it names
+# its own live camera process (pid + /proc starttime) and an unexpired
+# CLOCK_BOOTTIME deadline (capped at 45 s), and keeps its own watchdog so a
+# crashed holder cannot pin power forever or hand a stale request to a new
+# consumer process.
 # This script NEVER writes vconf pwrmgr directly (that path hung cameras).
 #
 # Lease protocol (handover for nxui / remote / panel-actions integration):
@@ -288,15 +292,18 @@ try_arm_loader() {
     # writing pt requests nobody consumes. Spawn attempts are
     # throttled to 30 s; a missing arm-last means never attempted and
     # is tried immediately, including in the first 30 s after boot.
+    _ta_consumer_pid=
     [ "${NX_INTERVAL_NO_ARM:-0}" = 1 ] && return 0
     _ta_now=$(mono_s)
     if verified_cache_ok "$_ta_now"; then
+        _ta_consumer_pid=${_vc_pid:-}
         return 0
     fi
     find_power_loader
     if [ -n "$_ta_loader" ]; then
         loader_status_tri "$_ta_loader"
         if [ "$_ls_state" = 0 ]; then
+            _ta_consumer_pid=${_ls_pid:-}
             [ -n "$_ls_pid" ] && arm_mark_verified "$_ta_now" "$_ls_pid"
             return 0
         fi
@@ -349,6 +356,7 @@ try_arm_loader() {
                     if [ "$_ls_state" != 0 ]; then
                         return 1
                     fi
+                    _ta_consumer_pid=${_ls_pid:-}
                     [ -n "$_ls_pid" ] && arm_mark_verified "$_ta_now" "$_ls_pid"
                     return 0
                     ;;
@@ -363,6 +371,7 @@ try_arm_loader() {
     done
     loader_status_tri "$_ta_loader"
     if [ "$_ls_state" = 0 ]; then
+        _ta_consumer_pid=${_ls_pid:-}
         [ -n "$_ls_pid" ] && arm_mark_verified "$_ta_now" "$_ls_pid"
         return 0
     fi
@@ -370,20 +379,50 @@ try_arm_loader() {
 }
 pt_write() {
     # $1 = 0|1. Unique tick forces the blob content-change detection:
-    # epoch + pid + per-process sequence + uptime centiseconds stay
-    # distinct even for same-centisecond repeat writes, and a wall-clock
-    # jump cannot make a tick repeat (seq/uptime still advance).
+    # epoch + pid + per-process sequence + uptime seconds stay distinct even
+    # for same-second repeat writes, and a wall-clock jump cannot make a tick
+    # repeat (seq/uptime still advance). A pt 1 request also carries the
+    # absolute CLOCK_BOOTTIME deadline and the consumer camera's pid/starttime
+    # identity so a residual request can never be accepted by a new process.
     _PT_SEQ=$((_PT_SEQ + 1))
-    _pw_up= _pw_upf=
-    IFS='.' read -r _pw_up _pw_upf < /proc/uptime 2>/dev/null || _pw_up=0
-    _pw_tick="$(now_epoch).$$.$_PT_SEQ.${_pw_up:-0}${_pw_upf:-0}"
+    _pw_uptime=
+    IFS= read -r _pw_uptime < /proc/uptime 2>/dev/null || _pw_uptime=
+    _pw_up=${_pw_uptime%% *}
+    _pw_up=${_pw_up%%.*}
+    case $_pw_up in ''|*[!0-9]*) _pw_up= ;; esac
+    [ -z "$_pw_up" ] || _pw_up=$(norm_num "$_pw_up")
+    _pw_tick="$(now_epoch).$$.$_PT_SEQ.${_pw_up:-0}"
+    _pw_line=
+    if [ "$1" = 1 ]; then
+        # No monotonic source means no safe absolute deadline: fail instead
+        # of writing an unbound or wall-clock-based lease.
+        [ -n "$_pw_up" ] || return 1
+        _pw_exp=$((_pw_up + 45))
+        _pw_cpid=${_ta_consumer_pid:-}
+        _pw_cstart=
+        case $_pw_cpid in ''|*[!0-9]*|0) _pw_cpid= ;; *) _pw_cstart=$(proc_start "$_pw_cpid") ;; esac
+        case $_pw_cstart in ''|*[!0-9]*|0) _pw_cpid= _pw_cstart= ;; esac
+        if [ -n "$_pw_cpid" ] && [ -n "$_pw_cstart" ]; then
+            _pw_line="pt 1 $_pw_tick $_pw_exp $_pw_cpid $_pw_cstart"
+        elif [ "${NX_INTERVAL_NO_ARM:-0}" = 1 ]; then
+            # Offline mock consumer (E1) has no camera identity; a real blob
+            # rejects pid 0, so this unbound request can never arm a device.
+            _pw_line="pt 1 $_pw_tick $_pw_exp 0 0"
+        else
+            # Never publish an unverified identity: reconcile/acquire must
+            # report failure instead of claiming protection nobody applies.
+            return 1
+        fi
+    else
+        _pw_line="pt 0 $_pw_tick"
+    fi
     _pw_tmp="$REQUEST.tmp.$$"
     # mv onto a directory would "succeed" by moving the temp file INTO
     # it without ever updating REQUEST - refuse that as the failure it is.
     if [ -d "$REQUEST" ] && [ ! -L "$REQUEST" ]; then
         return 1
     fi
-    if printf 'pt %s %s\n' "$1" "$_pw_tick" > "$_pw_tmp" 2>/dev/null; then
+    if printf '%s\n' "$_pw_line" > "$_pw_tmp" 2>/dev/null; then
         mv "$_pw_tmp" "$REQUEST" 2>/dev/null || { rm -f "$_pw_tmp"; return 1; }
         [ -f "$REQUEST" ] || return 1
         return 0

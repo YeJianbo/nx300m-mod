@@ -423,6 +423,7 @@ static void rec_key_child(int channel,pid_t parent) {
     long long beat=0,arm_check=0,window_check=0,grab_retry=0;
     struct nx_idle_bindings idle={-1,0};
     int any_bound=0;
+    int actions[3]={NX_REC_STOCK,NX_REC_STOCK,NX_REC_STOCK};
     rec_gesture_init(&gesture,0);
     signal(SIGINT,SIG_DFL);signal(SIGTERM,SIG_DFL);signal(SIGCHLD,SIG_DFL);
     struct sigaction deadline={0};deadline.sa_handler=custom_key_deadline;
@@ -482,7 +483,7 @@ static void rec_key_child(int channel,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=250) {
+        if(now-beat>=450) {
             message.type='H';message.code=rec_code;
             message.reason=active?2:grabbed?1:0;
             message.forwarded=forwarded;
@@ -553,14 +554,12 @@ static void rec_key_child(int channel,pid_t parent) {
             if(custom_key_x_error){message.reason=5;break;}
             now=now_ms();
         }
-        if(!active && now-arm_check>=200) {
+        if(!active && now-arm_check>=400) {
             arm_check=now;
             if(!custom_key_context_identity(&context)){message.reason=1;goto failed;}
-            int actions[3]={NX_REC_STOCK,NX_REC_STOCK,NX_REC_STOCK};
-            if(any_bound||!nx_idle_bindings_unchanged(&idle,rec_key_service.data,now)) {
+            if(!nx_idle_bindings_unchanged(&idle,rec_key_service.data,now)) {
                 rec_actions_read(rec_key_service.data,actions);
                 any_bound=actions[0]!=NX_REC_STOCK||actions[1]!=NX_REC_STOCK||actions[2]!=NX_REC_STOCK;
-                if(any_bound&&idle.fd>=0){close(idle.fd);idle.fd=-1;}
             }
             int bf_now=bf_cmd_fd>=0 && rec_bf_enabled_child(&context) &&
                        rec_key_script_available();
@@ -596,7 +595,7 @@ static void rec_key_child(int channel,pid_t parent) {
         struct pollfd descriptors[3]={{channel,POLLIN,0},{ConnectionNumber(display),POLLIN,0},{bf_result_fd,POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,3,pending_single?50:200);
+            int result=poll(descriptors,3,pending_single?50:450);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;

@@ -73,7 +73,7 @@ extern int __xstat64(int, const char *, struct stat64 *);
 extern int __fxstat64(int, int, struct stat64 *);
 
 #define VA_STATUS_PATH "/var/run/nx300m-view-assist-status"
-#define VA_DYNAMIC_MS 250LL
+#define VA_DYNAMIC_MS 400LL
 #define VA_STATIC_MS 1000LL
 
 static volatile sig_atomic_t va_stop;
@@ -1220,32 +1220,65 @@ static void va_ghost_tick(struct va_ghost_watch *w, struct va_thumb *t,
 /* ------------------------- canvas drawing ---------------------------- */
 static unsigned *va_canvas;
 static unsigned va_cw, va_ch;
+struct va_dirty_box {
+    int valid, x0, y0, x1, y1;
+};
+static struct va_dirty_box va_prev_dirty, va_cur_dirty;
+static void va_dirty_mark(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)va_cw) x1 = (int)va_cw;
+    if (y1 > (int)va_ch) y1 = (int)va_ch;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (!va_cur_dirty.valid) {
+        va_cur_dirty = (struct va_dirty_box){1, x0, y0, x1, y1};
+        return;
+    }
+    if (x0 < va_cur_dirty.x0) va_cur_dirty.x0 = x0;
+    if (y0 < va_cur_dirty.y0) va_cur_dirty.y0 = y0;
+    if (x1 > va_cur_dirty.x1) va_cur_dirty.x1 = x1;
+    if (y1 > va_cur_dirty.y1) va_cur_dirty.y1 = y1;
+}
+static void va_dirty_full(void) {
+    if (va_cw && va_ch)
+        va_prev_dirty = (struct va_dirty_box){1, 0, 0, (int)va_cw, (int)va_ch};
+}
 static unsigned va_premult(unsigned r, unsigned g, unsigned b, unsigned a) {
     if (a > 255) a = 255;
     return VA_ARGB(a, (r * a + 127) / 255, (g * a + 127) / 255,
                    (b * a + 127) / 255);
 }
-static void va_blend_px(int x, int y, unsigned src) {
-    if (x < 0 || y < 0 || x >= (int)va_cw || y >= (int)va_ch) return;
+static inline void va_blend_px_raw(int x, int y, unsigned src) {
     unsigned *p = &va_canvas[(size_t)y * va_cw + x];
     unsigned sa = (src >> 24) & 0xff;
     if (!sa) return;
+    unsigned dst = *p;
+    if (!dst) { *p = src; return; }
     unsigned inv = 255 - sa;
-    unsigned r = ((src >> 16) & 0xff) + (((*p >> 16) & 0xff) * inv + 127) / 255;
-    unsigned g = ((src >> 8) & 0xff) + (((*p >> 8) & 0xff) * inv + 127) / 255;
-    unsigned b = (src & 0xff) + (((*p) & 0xff) * inv + 127) / 255;
-    unsigned a = sa + (((*p >> 24) & 0xff) * inv + 127) / 255;
+    unsigned r = ((src >> 16) & 0xff) + (((dst >> 16) & 0xff) * inv + 127) / 255;
+    unsigned g = ((src >> 8) & 0xff) + (((dst >> 8) & 0xff) * inv + 127) / 255;
+    unsigned b = (src & 0xff) + ((dst & 0xff) * inv + 127) / 255;
+    unsigned a = sa + (((dst >> 24) & 0xff) * inv + 127) / 255;
     *p = VA_ARGB(a > 255 ? 255 : a, r > 255 ? 255 : r, g > 255 ? 255 : g,
                  b > 255 ? 255 : b);
 }
+static void va_blend_px(int x, int y, unsigned src) {
+    if (x < 0 || y < 0 || x >= (int)va_cw || y >= (int)va_ch) return;
+    if (!((src >> 24) & 0xff)) return;
+    va_dirty_mark(x, y, x + 1, y + 1);
+    va_blend_px_raw(x, y, src);
+}
 static void va_fill_rect(struct va_rect r, unsigned color) {
+    if (!((color >> 24) & 0xff)) return;
     int x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;
     int x1 = r.x + r.w, y1 = r.y + r.h;
     if (x1 > (int)va_cw) x1 = (int)va_cw;
     if (y1 > (int)va_ch) y1 = (int)va_ch;
+    if (x0 >= x1 || y0 >= y1) return;
+    va_dirty_mark(x0, y0, x1, y1);
     for (int y = y0; y < y1; y++)
         for (int x = x0; x < x1; x++)
-            va_blend_px(x, y, color);
+            va_blend_px_raw(x, y, color);
 }
 static void va_hline(int x, int y, int w, int thick, unsigned color) {
     va_fill_rect((struct va_rect){x, y - thick / 2, w, thick}, color);
@@ -1517,22 +1550,54 @@ static void va_map_window(void) {
         va_x_error = 0;
     }
 }
-/* Logical 800x480 canvas -> raw portrait XImage, the same transpose
- * contract as nxui_ximage's upload: raw_x = H-1-logical_y, raw_y = x. */
+/* Logical 800x480 canvas -> raw portrait XImage, using 16x16 tiled
+ * transpose and uploading only the union of the previous and current
+ * logical dirty boxes: raw_x = H-1-logical_y, raw_y = x. */
 static void va_upload(void) {
     if (!va_window || !va_image) return;
-    int stride = va_image->bytes_per_line;
-    char *base = va_image->data;
-    for (unsigned y = 0; y < va_ch; y++) {
-        unsigned rx = va_ch - 1 - y;
-        const uint32_t *src = va_canvas + (size_t)y * va_cw;
-        for (unsigned x = 0; x < va_cw; x++) {
-            uint32_t *dst = (uint32_t *)(base + (size_t)x * stride) + rx;
-            *dst = src[x];
+    int has = 0, dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+    if (va_prev_dirty.valid) {
+        has = 1;
+        dx0 = va_prev_dirty.x0; dy0 = va_prev_dirty.y0;
+        dx1 = va_prev_dirty.x1; dy1 = va_prev_dirty.y1;
+    }
+    if (va_cur_dirty.valid) {
+        if (!has) {
+            has = 1;
+            dx0 = va_cur_dirty.x0; dy0 = va_cur_dirty.y0;
+            dx1 = va_cur_dirty.x1; dy1 = va_cur_dirty.y1;
+        } else {
+            if (va_cur_dirty.x0 < dx0) dx0 = va_cur_dirty.x0;
+            if (va_cur_dirty.y0 < dy0) dy0 = va_cur_dirty.y0;
+            if (va_cur_dirty.x1 > dx1) dx1 = va_cur_dirty.x1;
+            if (va_cur_dirty.y1 > dy1) dy1 = va_cur_dirty.y1;
         }
     }
-    XPutImage(va_display, va_window, va_gc, va_image, 0, 0, 0, 0, va_raw_w,
-              va_raw_h);
+    va_prev_dirty = va_cur_dirty;
+    if (!has || dx0 >= dx1 || dy0 >= dy1) return;
+    int stride = va_image->bytes_per_line;
+    char *base = va_image->data;
+    const int tile = 16;
+    for (int ty = dy0; ty < dy1; ty += tile) {
+        int ty_end = ty + tile < dy1 ? ty + tile : dy1;
+        for (int tx = dx0; tx < dx1; tx += tile) {
+            int tx_end = tx + tile < dx1 ? tx + tile : dx1;
+            for (int y = ty; y < ty_end; y++) {
+                unsigned rx = va_ch - 1U - (unsigned)y;
+                const uint32_t *src = va_canvas + (size_t)y * va_cw;
+                for (int x = tx; x < tx_end; x++) {
+                    uint32_t *dst = (uint32_t *)(base + (size_t)x * stride) + rx;
+                    *dst = src[x];
+                }
+            }
+        }
+    }
+    int raw_x0 = (int)va_ch - dy1;
+    int raw_y0 = dx0;
+    unsigned raw_w = (unsigned)(dy1 - dy0);
+    unsigned raw_h = (unsigned)(dx1 - dx0);
+    XPutImage(va_display, va_window, va_gc, va_image, raw_x0, raw_y0,
+              raw_x0, raw_y0, raw_w, raw_h);
     XFlush(va_display);
 }
 
@@ -1559,7 +1624,14 @@ static void va_sample_uv(const struct va_source_frame *f, unsigned x,
 static void va_draw_assist(const struct va_prefs *p,
                            const struct va_source_frame *f,
                            const struct va_thumb *thumb) {
-    memset(va_canvas, 0, (size_t)va_cw * va_ch * sizeof(unsigned));
+    /* Clear only the rows touched by the previous frame. */
+    if (va_prev_dirty.valid) {
+        size_t span = (size_t)(va_prev_dirty.x1 - va_prev_dirty.x0) *
+                      sizeof(unsigned);
+        for (int y = va_prev_dirty.y0; y < va_prev_dirty.y1; y++)
+            memset(va_canvas + (size_t)y * va_cw + va_prev_dirty.x0, 0, span);
+    }
+    va_cur_dirty.valid = 0;
     struct va_rect eff = f->eff;
     /* Ghost first: previous photo, half-overlaid, under every other aid.
      * The destination is aspect-fitted and centred (a 3:2 photo is never
@@ -1584,32 +1656,77 @@ static void va_draw_assist(const struct va_prefs *p,
             }
         }
     }
-    /* Zebra stripes where sampled luma meets the chosen threshold. */
+    /* Zebra stripes sampled at 2x2 using 16.16 fixed-point stepping
+     * instead of per-pixel 64-bit software division on ARMv7. */
     unsigned zebra_pct_x10 = 0;
-    if (p->zebra && f->stats && f->stats->samples) {
+    if (p->zebra && f->stats && f->stats->samples && f->w && f->h &&
+        eff.w > 0 && eff.h > 0) {
         unsigned thr = va_zebra_threshold(p->zebra);
         zebra_pct_x10 = va_percent_x10(
             p->zebra == VA_ZEBRA_99 ? f->stats->clip99 : f->stats->clip95,
             f->stats->samples);
-        for (unsigned fy = 0; fy < f->h; fy++) {
-            const unsigned char *line = f->y + (size_t)fy * f->stride;
-            for (unsigned fx = 0; fx < f->w; fx++) {
-                if (line[fx] < thr) continue;
-                if (((fx + fy) & 1U)) continue;
-                int lx, ly;
-                if (f->rotated) {
-                    lx = eff.x + (int)((unsigned long long)fy * eff.w / f->h);
-                    ly = eff.y + (int)(((f->w - 1 - fx) * eff.h) / f->w);
-                } else {
-                    lx = eff.x + (int)((unsigned long long)fx * eff.w / f->w);
-                    ly = eff.y + (int)((unsigned long long)fy * eff.h / f->h);
+        unsigned white_stripe = va_premult(255, 255, 255, 235);
+        unsigned black_stripe = va_premult(0, 0, 0, 235);
+        int drew = 0;
+        if (f->rotated) {
+            uint32_t lx_step2 = (((uint32_t)eff.w << 16) / f->h) << 1;
+            uint32_t ly_step2 = (((uint32_t)eff.h << 16) / f->w) << 1;
+            uint32_t ly_start = ((uint32_t)(f->w - 1U) *
+                                 (((uint32_t)eff.h << 16) / f->w));
+            uint32_t lx_acc = 0;
+            for (unsigned fy = 0; fy < f->h; fy += 2, lx_acc += lx_step2) {
+                const unsigned char *line = f->y + (size_t)fy * f->stride;
+                int lx = eff.x + (int)(lx_acc >> 16);
+                if (lx < 0 || lx >= (int)va_cw) continue;
+                int draw_x2 = lx + 1 < (int)va_cw;
+                uint32_t ly_acc = ly_start;
+                for (unsigned fx = 0; fx < f->w; fx += 2) {
+                    if (line[fx] >= thr) {
+                        int ly = eff.y + (int)(ly_acc >> 16);
+                        if (ly >= 0 && ly < (int)va_ch) {
+                            unsigned stripe = ((fx + fy) & 2U)
+                                ? white_stripe : black_stripe;
+                            va_blend_px_raw(lx, ly, stripe);
+                            if (draw_x2) va_blend_px_raw(lx + 1, ly, stripe);
+                            if (ly + 1 < (int)va_ch) {
+                                va_blend_px_raw(lx, ly + 1, stripe);
+                                if (draw_x2) va_blend_px_raw(lx + 1, ly + 1, stripe);
+                            }
+                            drew = 1;
+                        }
+                    }
+                    ly_acc -= ly_step2;
                 }
-                unsigned stripe = ((fx + fy) & 2U)
-                    ? va_premult(255, 255, 255, 235)
-                    : va_premult(0, 0, 0, 235);
-                va_fill_rect((struct va_rect){lx, ly, 2, 2}, stripe);
+            }
+        } else {
+            uint32_t lx_step2 = (((uint32_t)eff.w << 16) / f->w) << 1;
+            uint32_t ly_step2 = (((uint32_t)eff.h << 16) / f->h) << 1;
+            uint32_t ly_acc = 0;
+            for (unsigned fy = 0; fy < f->h; fy += 2, ly_acc += ly_step2) {
+                const unsigned char *line = f->y + (size_t)fy * f->stride;
+                int ly = eff.y + (int)(ly_acc >> 16);
+                if (ly < 0 || ly >= (int)va_ch) continue;
+                int draw_y2 = ly + 1 < (int)va_ch;
+                uint32_t lx_acc = 0;
+                for (unsigned fx = 0; fx < f->w; fx += 2, lx_acc += lx_step2) {
+                    if (line[fx] >= thr) {
+                        int lx = eff.x + (int)(lx_acc >> 16);
+                        if (lx >= 0 && lx < (int)va_cw) {
+                            unsigned stripe = ((fx + fy) & 2U)
+                                ? white_stripe : black_stripe;
+                            va_blend_px_raw(lx, ly, stripe);
+                            if (draw_y2) va_blend_px_raw(lx, ly + 1, stripe);
+                            if (lx + 1 < (int)va_cw) {
+                                va_blend_px_raw(lx + 1, ly, stripe);
+                                if (draw_y2) va_blend_px_raw(lx + 1, ly + 1, stripe);
+                            }
+                            drew = 1;
+                        }
+                    }
+                }
             }
         }
+        if (drew) va_dirty_mark(eff.x, eff.y, eff.x + eff.w, eff.y + eff.h);
     }
     struct va_rect inner = va_mask_rect(eff, p->mask);
     if (p->mask && (inner.w < eff.w || inner.h < eff.h)) {
@@ -1708,27 +1825,40 @@ static void va_draw_assist(const struct va_prefs *p,
         unsigned lh = f->rotated ? f->w : f->h;
         unsigned cw = lw / 3, ch = lh / 3;
         unsigned x0 = (lw - cw) / 2, y0 = (lh - ch) / 2;
-        for (int yy = 0; yy < ph; yy++) {
-            unsigned ly = y0 + (unsigned)((long long)yy * ch / ph);
+        uint32_t sx_step = (cw << 16) / (unsigned)pw;
+        uint32_t sy_step = (ch << 16) / (unsigned)ph;
+        uint32_t sy_acc = 0;
+        for (int yy = 0; yy < ph; yy++, sy_acc += sy_step) {
+            unsigned ly = y0 + (sy_acc >> 16);
             if (ly >= lh) ly = lh - 1;
-            unsigned fy = ly;
-            for (int xx = 0; xx < pw; xx++) {
-                unsigned lx = x0 + (unsigned)((long long)xx * cw / pw);
-                if (lx >= lw) lx = lw - 1;
-                unsigned fx = lx;
-                if (f->rotated) {
-                    fx = f->w - 1 - ly;
-                    fy = lx;
+            unsigned *dst_row = va_canvas + (size_t)(by + yy) * va_cw + bx;
+            uint32_t sx_acc = 0;
+            if (f->rotated) {
+                unsigned fx = f->w - 1 - ly;
+                for (int xx = 0; xx < pw; xx++, sx_acc += sx_step) {
+                    unsigned lx = x0 + (sx_acc >> 16);
+                    if (lx >= lw) lx = lw - 1;
+                    int cb, cr;
+                    va_sample_uv(f, fx, lx, &cb, &cr);
+                    unsigned char rgb[3];
+                    va_yuv_to_rgb(f->y[(size_t)lx * f->stride + fx], cb, cr, rgb);
+                    dst_row[xx] = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
                 }
-                int cb, cr;
-                va_sample_uv(f, fx, fy, &cb, &cr);
-                unsigned char rgb[3];
-                va_yuv_to_rgb(f->y[(size_t)fy * f->stride + fx], cb, cr, rgb);
-                va_canvas[(size_t)(by + yy) * va_cw + (bx + xx)] =
-                    VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+            } else {
+                const unsigned char *y_row = f->y + (size_t)ly * f->stride;
+                for (int xx = 0; xx < pw; xx++, sx_acc += sx_step) {
+                    unsigned lx = x0 + (sx_acc >> 16);
+                    if (lx >= lw) lx = lw - 1;
+                    int cb, cr;
+                    va_sample_uv(f, lx, ly, &cb, &cr);
+                    unsigned char rgb[3];
+                    va_yuv_to_rgb(y_row[lx], cb, cr, rgb);
+                    dst_row[xx] = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+                }
             }
         }
         unsigned border = va_premult(255, 255, 255, 230);
+        va_dirty_mark(bx, by, bx + pw, by + ph);
         va_hline(bx, by, pw, 1, border);
         va_hline(bx, by + ph - 1, pw, 1, border);
         va_vline(bx, by, ph, 1, border);
@@ -1851,8 +1981,10 @@ int main(int argc, char **argv) {
         XEvent event;
         while (XPending(va_display)) {
             XNextEvent(va_display, &event);
-            if (event.type == Expose && event.xexpose.window == va_window)
+            if (event.type == Expose && event.xexpose.window == va_window) {
                 was_mapped = 0; /* force a redraw by token invalidation below */
+                va_dirty_full();
+            }
         }
         unsigned long long fresh_stamp = va_state_stamp(root);
         if (fresh_stamp != stamp) {
@@ -1948,6 +2080,7 @@ int main(int argc, char **argv) {
             va_hide_window();
             was_mapped = 0;
             have_token = 0;
+            va_dirty_full();
         }
         last_have_frame = have_frame;
         if (now - last_status_ms >= 1000) {

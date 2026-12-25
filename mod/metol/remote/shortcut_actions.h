@@ -32,25 +32,54 @@
 extern int __fxstat64(int,int,struct stat64 *);
 extern int __xstat64(int,const char *,struct stat64 *);
 
-/* Only cache the absence of optional grabs. A write or directory change
- * invalidates that negative result before the next arm check. A missed
- * mount change is bounded by the regular window recheck interval. */
+/* Keep an inotify watch on <root>/.state for the helper's whole life.
+ * Returns 1 while the caller's cached binding answer is still valid, 0
+ * when it must read the binding files again. Watching even configured
+ * bindings avoids the old 200 ms SD read loop; an unusable watch retries
+ * every five seconds instead of reading the card on every arm check. */
 struct nx_idle_bindings {int fd;long long expires;};
+static inline int nx_idle_bindings_drain(int fd) {
+    int changed=0;
+    char buffer[512] __attribute__((aligned(__alignof__(struct inotify_event))));
+    for(;;) {
+        ssize_t size=read(fd,buffer,sizeof buffer);
+        if(size<0&&errno==EINTR)continue;
+        if(size<0)return errno==EAGAIN||errno==EWOULDBLOCK?changed:-1;
+        if(!size)return -1;
+        for(size_t offset=0;offset+(size_t)sizeof(struct inotify_event)<=(size_t)size;) {
+            struct inotify_event *event=(struct inotify_event *)(buffer+offset);
+            offset+=sizeof(*event)+event->len;
+            if(event->mask&(IN_IGNORED|IN_DELETE_SELF|IN_MOVE_SELF|IN_UNMOUNT))return 2;
+            if(event->mask&IN_Q_OVERFLOW)changed=changed?changed:1;
+            else if(event->len&&!strncmp(event->name,"panel-key-",10))changed=changed?changed:1;
+        }
+    }
+}
 static inline int nx_idle_bindings_unchanged(struct nx_idle_bindings *idle,const char *root,long long now) {
     if(idle->fd>=0) {
         struct pollfd fd={idle->fd,POLLIN,0};
-        if(now<idle->expires && poll(&fd,1,0)==0)return 1;
-        close(idle->fd);idle->fd=-1;
+        int ready=poll(&fd,1,0);
+        if(ready==0)return 1;
+        int changed=ready<0?(errno==EINTR?0:-1):nx_idle_bindings_drain(idle->fd);
+        if(changed<0 || changed==2) {
+            close(idle->fd);idle->fd=-1;idle->expires=0;
+            return 0;
+        }
+        return changed?0:1;
     }
+    if(now<idle->expires)return 1;
     char path[PATH_MAX];
-    if(!root||!*root||snprintf(path,sizeof path,"%s/.state",root)>=(int)sizeof path)return 0;
+    if(!root||!*root||snprintf(path,sizeof path,"%s/.state",root)>=(int)sizeof path) {
+        idle->expires=now+5000;return 1;
+    }
     int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
-    if(fd<0)return 0;
+    if(fd<0){idle->expires=now+5000;return 0;}
     if(inotify_add_watch(fd,path,IN_ONLYDIR|IN_DONT_FOLLOW|IN_CREATE|IN_DELETE|
             IN_MOVED_FROM|IN_MOVED_TO|IN_MODIFY|IN_ATTRIB|IN_CLOSE_WRITE|IN_DELETE_SELF|IN_MOVE_SELF)<0) {
-        close(fd);return 0;
+        int error=errno;close(fd);idle->expires=now+5000;
+        return error==ENOENT||error==ENOTDIR?1:0;
     }
-    idle->fd=fd;idle->expires=now+5000;
+    idle->fd=fd;idle->expires=0;
     return 0;
 }
 

@@ -28,6 +28,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
@@ -57,8 +58,9 @@ struct wifi_key_message {
 
 static struct {
     int enabled,mode,fd,terminating,state,reason,hotspot_owned;
+    int watch_fd,watch_state,mode_loaded,mode_dirty;
     pid_t pid;
-    long long started,heartbeat,retry,resource_at,state_at,hotspot_at;
+    long long started,heartbeat,retry,resource_at,state_at,hotspot_at,watch_retry_at;
     unsigned int consumed,blocked,cancelled,forwarded,triggers,timeouts,failures;
     int resources;
     unsigned int resource_checks,resource_probes;
@@ -327,13 +329,13 @@ static void wifi_key_child(int fd,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=250) {
+        if(now-beat>=450) {
             message.type='H';if(!wifi_key_send(fd,&message))break;beat=now;
         }
         struct pollfd descriptors[2]={{fd,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,2,200);
+            int result=poll(descriptors,2,450);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -415,7 +417,7 @@ static void wifi_key_child(int fd,pid_t parent) {
          * hierarchy (MOD panel or elsewhere) so panel keys reach the panel
          * directly; re-register when stock focus returns. Only between
          * transactions: a live grab is never touched. */
-        if(!active && !waiting && now-focus_check>=200) {
+        if(!active && !waiting && now-focus_check>=400) {
             focus_check=now;
             int stocked=wifi_key_focus(display,window);
             if(registered && !stocked) {
@@ -452,8 +454,10 @@ done:
     fn_log("wifi key helper exit reason=%u",message.reason);
     wifi_key_send(fd,&message);close(fd);_exit(0);
 }
-/* Mode reader. The file is small, loose and re-read on every poll: switching
- * the binding must take effect without restarting the daemon. */
+/* Mode reader. The file is small and read once at startup and on config
+ * change notifications (inotify while the card is available); it is never
+ * polled on the 250 ms tick. While media is paused the cached RAM mode is
+ * used and no card path is opened. */
 static int wifi_key_read_mode(void) {
     char path[PATH_MAX];
     if(snprintf(path,sizeof path,"%s/.state/%s",wifi_key_service.data,NX_WIFI_KEY_STATE)>=(int)sizeof path)return -1;
@@ -483,6 +487,53 @@ static int wifi_key_launch_allowed(void) {
     if(snprintf(panel,sizeof panel,"%s/mfw-panel.sh",wifi_key_service.runtime)>=(int)sizeof panel)return 0;
     return !access(panel,R_OK);
 }
+static void wifi_key_watch_close(void) {
+    if(wifi_key_service.watch_fd>=0)close(wifi_key_service.watch_fd);
+    wifi_key_service.watch_fd=-1;wifi_key_service.watch_state=0;
+}
+static int wifi_key_watch_open(void) {
+    char state[PATH_MAX];
+    if(!wifi_key_service.data[0]||
+       snprintf(state,sizeof state,"%s/.state",wifi_key_service.data)>=(int)sizeof state)return 0;
+    int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    if(fd<0)return 0;
+    int wd=inotify_add_watch(fd,state,IN_CLOSE_WRITE|IN_MOVED_TO|IN_CREATE|IN_DELETE|
+                            IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+    int watching=1;
+    if(wd<0&&errno==ENOENT) {
+        wd=inotify_add_watch(fd,wifi_key_service.data,IN_CREATE|IN_MOVED_TO|IN_ONLYDIR);
+        watching=0;
+    }
+    if(wd<0){close(fd);return 0;}
+    wifi_key_service.watch_fd=fd;wifi_key_service.watch_state=watching;
+    return 1;
+}
+static void wifi_key_watch_drain(int *reload,int *reconnect) {
+    if(wifi_key_service.watch_fd<0)return;
+    char buffer[512] __attribute__((aligned(__alignof__(struct inotify_event))));
+    for(;;) {
+        ssize_t size=read(wifi_key_service.watch_fd,buffer,sizeof buffer);
+        if(size<0&&errno==EINTR)continue;
+        if(size<=0)break;
+        for(size_t offset=0;offset+(size_t)sizeof(struct inotify_event)<=(size_t)size;) {
+            struct inotify_event *event=(struct inotify_event *)(buffer+offset);
+            offset+=sizeof(*event)+event->len;
+            if(event->mask&IN_Q_OVERFLOW){*reload=1;continue;}
+            if(!event->len&&(event->mask&(IN_DELETE_SELF|IN_MOVE_SELF))){
+                *reconnect=1;*reload=1;continue;
+            }
+            if(!wifi_key_service.watch_state) {
+                if(event->len&&!strcmp(event->name,".state")){
+                    *reconnect=1;*reload=1;
+                }
+            } else if(event->mask&IN_IGNORED) {
+                *reconnect=1;
+            } else if(event->len&&!strcmp(event->name,NX_WIFI_KEY_STATE)) {
+                *reload=1;
+            }
+        }
+    }
+}
 static void wifi_key_shutdown(void) {
     if(wifi_key_service.fd>=0){close(wifi_key_service.fd);wifi_key_service.fd=-1;}
     if(wifi_key_service.pid && !wifi_key_service.terminating) {
@@ -490,7 +541,8 @@ static void wifi_key_shutdown(void) {
     }
 }
 static void wifi_key_init(void) {
-    wifi_key_service.fd=-1;wifi_key_service.resource_at=wifi_key_service.hotspot_at=-1;
+    wifi_key_service.fd=-1;wifi_key_service.watch_fd=-1;
+    wifi_key_service.resource_at=wifi_key_service.hotspot_at=wifi_key_service.watch_retry_at=-1;
     const char *root=getenv("NX300M_MOD_ROOT");
     /* NX300M_MOD_SOURCE_ROOT is the SD tree ram-stage.sh publishes; without it
      * the daemon runs straight from the card and both roots are the same. */
@@ -501,7 +553,17 @@ static void wifi_key_init(void) {
     snprintf(wifi_key_service.data,sizeof wifi_key_service.data,"%s",
              source&&*source?source:root);
     wifi_key_service.enabled=1;
-    fn_log("wifi key init runtime=%s data=%s",wifi_key_service.runtime,wifi_key_service.data);
+    if(media_paused) {
+        /* Media pause restored from RAM at boot: do not open the card path. */
+        wifi_key_service.mode=0;wifi_key_service.mode_loaded=0;wifi_key_service.mode_dirty=1;
+    } else {
+        if(wifi_key_watch_open())wifi_key_service.mode_dirty=1;
+        else wifi_key_service.watch_retry_at=now_ms()+5000;
+        wifi_key_service.mode=wifi_key_read_mode();
+        wifi_key_service.mode_loaded=1;wifi_key_service.mode_dirty=0;
+    }
+    fn_log("wifi key init runtime=%s data=%s mode=%d",wifi_key_service.runtime,
+           wifi_key_service.data,wifi_key_service.mode);
 }
 /* Mode 2: one-key hotspot toggle. The request goes through the same
  * panel-action wrapper the UI uses, so the script's flock, owner checks and
@@ -531,7 +593,7 @@ static void wifi_key_hotspot_toggle(int stop) {
  * toggles the hotspot. The mode is re-read here as well, because the helper
  * may have been started under a previous value. */
 static void wifi_key_trigger(long long triggered_at) {
-    int mode=wifi_key_read_mode();
+    int mode=wifi_key_service.mode;
     if(mode!=1&&mode!=2)return;
     fn_log("wifi key trigger mode=%d",mode);
     if(mode==1){panel_launch_connection(triggered_at);return;}
@@ -569,11 +631,39 @@ static void wifi_key_poll(void) {
             wifi_key_service.retry=now+NX_WIFI_KEY_RETRY_MS;
         }
     }
-    int mode=wifi_key_service.mode;
     if(now>=wifi_key_service.hotspot_at) {
-        mode=wifi_key_read_mode();
+        /* /var/run is tmpfs (RAM), safe while media is paused. */
         wifi_key_service.hotspot_owned=wifi_key_hotspot_owned();
         wifi_key_service.hotspot_at=now+NX_WIFI_KEY_HOTSPOT_POLL_MS;
+    }
+    int mode=wifi_key_service.mode;
+    if(media_paused) {
+        /* Card access is forbidden while media is paused: use the cached RAM
+         * mode only and drop the card watch until media returns. */
+        if(wifi_key_service.watch_fd>=0) {
+            wifi_key_watch_close();
+            wifi_key_service.mode_dirty=1;
+        }
+    } else {
+        if(wifi_key_service.watch_fd<0&&now>=wifi_key_service.watch_retry_at) {
+            if(wifi_key_watch_open())wifi_key_service.mode_dirty=1;
+            else wifi_key_service.watch_retry_at=now+5000;
+        }
+        if(wifi_key_service.watch_fd>=0) {
+            int reload=0,reconnect=0;
+            wifi_key_watch_drain(&reload,&reconnect);
+            if(reconnect) {
+                wifi_key_watch_close();
+                if(wifi_key_watch_open())wifi_key_service.watch_retry_at=-1;
+                else wifi_key_service.watch_retry_at=now+5000;
+                reload=1;
+            }
+            if(reload)wifi_key_service.mode_dirty=1;
+        }
+        if(!wifi_key_service.mode_loaded||wifi_key_service.mode_dirty) {
+            mode=wifi_key_read_mode();
+            wifi_key_service.mode_loaded=1;wifi_key_service.mode_dirty=0;
+        }
     }
     if(mode!=wifi_key_service.mode) {
         /* Mode change is a real state transition: drop the current helper so

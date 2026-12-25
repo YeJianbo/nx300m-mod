@@ -211,6 +211,9 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
     char path[256];
     unsigned char source[4380],tuned[4380];
     if(!nx_lut_id_valid(look)||strength>100) return 2;
+    if(access(NX_LUT_SELECTION,F_OK)) {
+        fputs("PREVIEW-HOT requires an applied LUT\n",stderr);return 5;
+    }
     /* The memo validation used to read the direct table and then the cache read
      * it again. Read it once through the cache, validate the bytes in hand, and
      * keep its table-stock3d verdict: that variant is not an input to the hot
@@ -284,15 +287,7 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
     return result;
 }
 /* ------------------------------------------------------------------ */
-/* HUD escape hatch: publish a stock passthrough at the RAM layer.
- *
- * Card 0 ("原厂关") and a discard from a stock start both need the S2 path to
- * stop applying a table without touching the user's saved choice. The
- * viewfinder uses a validated identity table in the dedicated RAM preview
- * selection. The Still hook retains the committed selection.
- *
- * Nothing below writes .state/: the card records are untouched, which is the
- * whole point of this command. */
+/* Identity tables are for the explicit probe path. */
 static void nx_build_identity_d4lut(uint16_t identity[2190]) {
     memset(identity,0,2190u*sizeof *identity);
     for(unsigned channel=0;channel<3;channel++){
@@ -326,25 +321,9 @@ static int write_identity_d4lut_file(const char *path) {
     return ok?0:4;
 }
 static int preview_hot_off(void) {
-    /* d4lut: three channels of 730 16-bit words each (729 samples in a 9x9x9
-     * grid plus one zero pad), 10-bit values. Validation rejects anything
-     * else, so the table is built with the same layout the panel reads. */
-    uint16_t identity[2190];
-    nx_build_identity_d4lut(identity);
-    if(nx_write_ram_file(NX_HUD_RAM_TABLE,identity,sizeof identity)<0) {
-        fputs("PREVIEW-HOT-OFF RAM table write failed\n",stderr);return 4;
-    }
-    static const char look[]="off\n";
-    if(nx_write_ram_file(NX_HUD_RAM_LOOK,look,sizeof look-1)<0)return 4;
-    unsigned int generation=0;
-    /* strength 100, not 0: the identity table already passes the stock source
-     * through, and keeping strength high is what keeps refresh_goal()==1 so
-     * the S2 topology is never torn down. A strength-0 selection would send the
-     * resident into the full stop-based disable path (the 1.7 s stop window).
-     * A real disable is the toolbar's 预览关, which uses `pause` instead. */
-    if(nx_publish_hud_ram_selection(&generation,NX_HUD_RAM_TABLE,100)) return 4;
-    int result=service_control("smartfilter-preview.sh","sync-ram",0);
-    printf("LUT_PREVIEW_HOT_OFF generation=%u rc=%d\n",generation,result);
+    int result=service_control("smartfilter-preview.sh",
+        access(NX_LUT_SELECTION,F_OK)==0?"sync":"lut-off",0);
+    printf("LUT_PREVIEW_HOT_OFF rc=%d\n",result);
     nx_lut_journal(result?"preview-hot-off-failed":"preview-hot-off","stock");
     return result;
 }
@@ -376,12 +355,28 @@ static int preview_hot_restore(const char *path,unsigned int strength) {
     printf("LUT_PREVIEW_HOT_RESTORE path=%s strength=%u rc=%d\n",path,strength,result);
     return result;
 }
+static int disable_lut(void) {
+    /* Save Off before draining the pipelines, so an interrupted stop cannot
+     * revive an old look. A still-only texture may have no preview marker. */
+    if(setenv("NX300M_LUT_SKIP_PREVIEW_SYNC","1",1)) return 4;
+    int result=nx_lut_stock();
+    if(result) { nx_lut_journal("disable-failed","stock selection rc != 0");return result; }
+    result=service_control("smartfilter-preview.sh","lut-off",0);
+    if(result) { fputs("LUT_OFF_FAILED SmartFilter restore incomplete\n",stderr);nx_lut_journal("disable-failed","SmartFilter restore incomplete");return result; }
+    if(!access(NX_LUT_RAM_MARKER,F_OK)||nx_lut_hook_ready()) {
+        result=service_control("lut-load.sh","restore",0);
+        if(result) { fputs("LUT_OFF_FAILED native Still restore incomplete\n",stderr);nx_lut_journal("disable-failed","still restore incomplete");return result; }
+    }
+    nx_lut_journal("disable","native_still_restored=true preview_processing=false");
+    puts("LUT_DISABLED native_still_restored=true preview_processing=false");
+    return 0;
+}
 /* Bounded in-process equivalent of the boot shell's liveview poll loop.
  * Each sample re-scans the camera PID and re-reads the same application,
  * thread and native-state fields as liveview-ready; the preview backend
  * marker keeps its existing meaning (another actor already restored it).
  * Exit codes match the existing control: 0 ready/backend present, 3 not
- * ready within the budget (retryable), 2 bad arguments. */
+ * ready or the selection was cleared during the wait, 2 bad arguments. */
 static volatile sig_atomic_t liveview_wait_signal;
 static void liveview_wait_stop(int signal_number) { liveview_wait_signal=signal_number; }
 static int liveview_wait(unsigned long long budget_ms) {
@@ -393,8 +388,12 @@ static int liveview_wait(unsigned long long budget_ms) {
     for(size_t i=0;i<sizeof signals/sizeof signals[0];i++)
         if(sigaction(signals[i],&handler,&previous[i])) return 2;
     unsigned long long started=nx_lut_control_ms(),waited=0;
+    int selected=!access(NX_LUT_SELECTION,F_OK);
     int ready=0,backend=0;unsigned samples=0;
     for(;;) {
+        /* Release the boot owner promptly when the user confirms Off
+         * during playback, even if liveview won't resume for minutes. */
+        if(selected && access(NX_LUT_SELECTION,F_OK) && errno==ENOENT) break;
         unsigned long long now=nx_lut_control_ms();
         /* nx_lut_control_ms() returns 0 when both clocks fail; the sleep
          * accumulator then keeps the deadline bounded. The sample cap is
@@ -451,9 +450,9 @@ static int action(int argc,char **argv) {
         }
         char path[256],id[64];unsigned gen,strength;struct nx_lut_tune tune;
         if(boot_choice.off) {
-            /* A stock boot means Still photos stay stock; preview state stays
-             * independent so enabling/keeping preview never requires applying a look. */
-            return nx_lut_stock();
+            /* A warm boot can inherit an old identity preview or a Still
+             * adapter. Recover it using the same Off transaction as OK. */
+            return disable_lut();
         }
         snprintf(path,sizeof path,"%s",boot_choice.table);
         strength=boot_choice.strength;gen=boot_choice.generation;(void)gen;
@@ -537,30 +536,7 @@ static int action(int argc,char **argv) {
     }
     if (!strcmp(argv[1],"disable")) {
         if(argc!=2) return 2;
-        /* Save Off first, so an interrupted stop cannot revive an old look.
-         * Stock here must not start another stock-only preview session. */
-        if(setenv("NX300M_LUT_SKIP_PREVIEW_SYNC","1",1)) return 4;
-        int result=nx_lut_stock();
-        if(result) { nx_lut_journal("disable-failed","stock selection rc != 0");return result; }
-        /* Saving LUT Off restores Still output without disabling live preview:
-         * if preview is currently running, switch S2 to the 1:1 identity
-         * passthrough instead of tearing down preview with pause. */
-        int preview_on=0;
-        {
-            char backend[64]="";
-            FILE *bf=fopen("/var/run/nx300m-preview-backend","r");
-            if(bf){if(fgets(backend,sizeof backend,bf))preview_on=!strcmp(backend,"smartfilter\n")||!strcmp(backend,"smartfilter");fclose(bf);}
-        }
-        if(preview_on) {
-            result=preview_hot_off();
-            if(result) { fputs("LUT_OFF_FAILED preview passthrough sync incomplete\n",stderr);nx_lut_journal("disable-failed","preview passthrough incomplete");return result; }
-        }
-        if(!access(NX_LUT_RAM_MARKER,F_OK)||nx_lut_hook_ready()) {
-            result=service_control("lut-load.sh","restore",0);
-            if(result) { fputs("LUT_OFF_FAILED native Still restore incomplete\n",stderr);nx_lut_journal("disable-failed","still restore incomplete");return result; }
-        }
-        nx_lut_journal("disable",preview_on?"native_still_restored=true preview_processing=passthrough":"native_still_restored=true preview_processing=false");
-        printf("LUT_DISABLED native_still_restored=true preview_processing=%s\n",preview_on?"passthrough":"false");return 0;
+        return disable_lut();
     }
     if (!strcmp(argv[1],"off") || !strcmp(argv[1],"stock")) {
         unsigned int generation,strength;char path[256];

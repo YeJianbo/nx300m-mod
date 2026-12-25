@@ -20,6 +20,7 @@
 #include "mod_paths.h"
 #include "nx_atomic_write.h"
 #include "lut_tune.h"
+#include "../../runtime/nx_texture.h"
 #include "lut_choice_store.h"
 #include "nx_favorites_store.h"
 #include "lut_table_cache.h"
@@ -129,11 +130,13 @@ static inline void nx_lut_card_log(const char *event,const char *detail) {
  * (card record + staged selection) and pending (preview table) stay separate
  * facts, each with its own state: pending/syncing/synced/failed/uncertain/
  * cancelled/expired. */
-static inline int nx_lut_preview_pending_write(unsigned staged,const char *state,unsigned synced) {
+static inline int nx_lut_preview_pending_write_fx(unsigned staged,const char *state,unsigned synced,int fx) {
     if (!state || !*state) return 0;
     char tmp[128],body[96];
     if (snprintf(tmp,sizeof tmp,NX_LUT_PREVIEW_PENDING ".tmp.%ld",(long)getpid())>=(int)sizeof tmp) return 0;
-    int len=snprintf(body,sizeof body,"%u %s %u\n",staged,state,synced);
+    int len;
+    if (fx>=0) len=snprintf(body,sizeof body,"%u %s %u %d\n",staged,state,synced,fx);
+    else len=snprintf(body,sizeof body,"%u %s %u\n",staged,state,synced);
     if (len<0||len>=(int)sizeof body) return 0;
     FILE *out=fopen(tmp,"w");if (!out) return 0;
     int ok=fwrite(body,1,(size_t)len,out)==(size_t)len;
@@ -141,19 +144,26 @@ static inline int nx_lut_preview_pending_write(unsigned staged,const char *state
     if (!ok||rename(tmp,NX_LUT_PREVIEW_PENDING)) { unlink(tmp);return 0; }
     return 1;
 }
-static inline int nx_lut_preview_pending_read(unsigned *staged,char *state,size_t cap,unsigned *synced) {
+static inline int nx_lut_preview_pending_write(unsigned staged,const char *state,unsigned synced) {
+    return nx_lut_preview_pending_write_fx(staged,state,synced,-1);
+}
+static inline int nx_lut_preview_pending_read_fx(unsigned *staged,char *state,size_t cap,unsigned *synced,int *fx) {
     FILE *in=fopen(NX_LUT_PREVIEW_PENDING,"r");if (!in) return 0;
     char body[128];
     int got=fgets(body,sizeof body,in)!=NULL;fclose(in);
     if (!got) return 0;
     body[strcspn(body,"\r\n")]=0;
-    unsigned parsed_staged=0,parsed_synced=0;char parsed_state[24];
-    int fields=sscanf(body,"%u %23s %u",&parsed_staged,parsed_state,&parsed_synced);
+    unsigned parsed_staged=0,parsed_synced=0;char parsed_state[24];int parsed_fx=-1;
+    int fields=sscanf(body,"%u %23s %u %d",&parsed_staged,parsed_state,&parsed_synced,&parsed_fx);
     if (fields<2) return 0;
     *staged=parsed_staged;
     snprintf(state,cap,"%s",parsed_state);
     if (synced) *synced=parsed_synced;
+    if (fx) *fx=(fields>=4 && parsed_fx>=0 && nx_tex_valid((unsigned)parsed_fx))?parsed_fx:-1;
     return 1;
+}
+static inline int nx_lut_preview_pending_read(unsigned *staged,char *state,size_t cap,unsigned *synced) {
+    return nx_lut_preview_pending_read_fx(staged,state,cap,synced,NULL);
 }
 
 /* RAM deployment changes executable paths, but the already-running camera
@@ -1739,6 +1749,20 @@ static inline __attribute__((unused)) void nx_lut_sync_exec(
 static inline int nx_lut_sync_preview_ex(int allow_defer) {
     const char *skip=getenv("NX300M_LUT_SKIP_PREVIEW_SYNC");
     if (skip && !strcmp(skip,"1")) return 0;
+    /* The HUD tuner passes the selected texture in the per-request env. Pair
+     * it with this apply's staged generation in the pending record; a later
+     * deferred worker reading the latest selection must not inherit an older
+     * engine's environment value. */
+    int texture_fx=-1;
+    const char *texture_env=getenv("NX300M_TEXTURE_PREVIEW");
+    if(texture_env){
+        const char *p=texture_env;unsigned v=0;int ok=*p!=0;
+        for(;*p;p++){
+            if(*p<'0'||*p>'9'||v>429496729U){ok=0;break;}
+            v=v*10u+(unsigned)(*p-'0');
+        }
+        if(ok&&nx_tex_valid(v))texture_fx=(int)v;
+    }
     char backend[32]="";int have_backend=0;
     FILE *flag=fopen("/var/run/nx300m-preview-backend","r");
     if (flag) { have_backend=fgets(backend,sizeof backend,flag)!=NULL;fclose(flag); }
@@ -1833,7 +1857,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             int already_synced=allow_defer==1 &&
                 nx_lut_preview_pending_read(&pending_staged,pending_state,sizeof pending_state,&synced_generation) &&
                 synced_generation>=defer_generation;
-            nx_lut_preview_pending_write(defer_generation,already_synced?"synced":"pending",already_synced?synced_generation:0);
+            nx_lut_preview_pending_write_fx(defer_generation,already_synced?"synced":"pending",already_synced?synced_generation:0,texture_fx);
             if (!already_synced) {
                 char detail[96];
                 snprintf(detail,sizeof detail,"generation=%u state=pending",defer_generation);
@@ -1906,7 +1930,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
             fputs("PREVIEW-UNCERTAIN outer deadline reached; SmartFilter chain left running for its recovery owner\n",stderr);
             if(!access("/tmp/nx300m-smartfilter-preview.uncertain",F_OK))
                 fputs("PREVIEW-UNCERTAIN uncertainty guard already published by the launcher\n",stderr);
-            if (allow_defer && defer_generation) nx_lut_preview_pending_write(defer_generation,"uncertain",0);
+            if (allow_defer && defer_generation) nx_lut_preview_pending_write_fx(defer_generation,"uncertain",0,texture_fx);
             return 6;
         }
     }
@@ -1918,7 +1942,7 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
          * output drives the panel message. */
         unsigned prev_staged=0,prev_synced=0;char prev_state[24];
         unsigned keep=nx_lut_preview_pending_read(&prev_staged,prev_state,sizeof prev_state,&prev_synced)?prev_synced:0;
-        nx_lut_preview_pending_write(defer_generation,"pending",keep);
+        nx_lut_preview_pending_write_fx(defer_generation,"pending",keep,texture_fx);
         fprintf(stderr,"LUT_PREVIEW_BUSY_PENDING reason=mailbox-armed generation=%u\n",defer_generation);
         return 0;
     }
@@ -1926,10 +1950,10 @@ static inline int nx_lut_sync_preview_ex(int allow_defer) {
         if(!access("/tmp/nx300m-smartfilter-preview.uncertain",F_OK))
             fputs("PREVIEW-UNCERTAIN script failed and the launcher uncertainty guard is present; do not re-arm before it is resolved\n",stderr);
         fprintf(stderr,"PREVIEW-WARNING SmartFilter preview %s failed; still selection retained\n",operation);
-        if (allow_defer && defer_generation) nx_lut_preview_pending_write(defer_generation,"failed",0);
+        if (allow_defer && defer_generation) nx_lut_preview_pending_write_fx(defer_generation,"failed",0,texture_fx);
         return 6;
     }
-    if (allow_defer && defer_generation) nx_lut_preview_pending_write(defer_generation,"synced",defer_generation);
+    if (allow_defer && defer_generation) nx_lut_preview_pending_write_fx(defer_generation,"synced",defer_generation,texture_fx);
     return 0;
 }
 static inline int nx_lut_sync_preview(void) {
@@ -2234,16 +2258,20 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         close(lock);_exit(0);
     }
     unsigned synced_generation=0;char pending_state[24];unsigned pending_staged=0;
-    if (nx_lut_preview_pending_read(&pending_staged,pending_state,sizeof pending_state,&synced_generation) &&
+    int pending_fx=-1;
+    if (nx_lut_preview_pending_read_fx(&pending_staged,pending_state,sizeof pending_state,&synced_generation,&pending_fx) &&
         synced_generation>=generation) {
-        nx_lut_preview_pending_write(pending_staged>staged?pending_staged:staged,"synced",synced_generation);
+        nx_lut_preview_pending_write_fx(pending_staged>staged?pending_staged:staged,"synced",synced_generation,pending_fx);
         nx_lut_journal("preview-sync-skipped","a newer control already synced the current request");
         close(lock);_exit(0);
     }
+    /* Pair the latest selection generation with the texture recorded for that
+     * same generation. Never inherit the spawning engine's older env value. */
+    int sync_fx=(pending_staged==generation)?pending_fx:-1;
     /* From here on the pending record tracks the LATEST saved generation the
      * sync actually targets, not this worker's armed value: rapid re-selection
      * during playback must leave "synced 5", never a stale "3". */
-    nx_lut_preview_pending_write(generation,"syncing",synced_generation);
+    nx_lut_preview_pending_write_fx(generation,"syncing",synced_generation,sync_fx);
     unsigned long long started=nx_lut_control_ms();
     pid_t child=fork();
     if (!child) {
@@ -2251,6 +2279,12 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
          * through as rc 76 (2026-11-19 acceptance A3) so this worker records
          * the honest pending fact instead of a synced preview that never
          * happened. */
+        unsetenv("NX300M_TEXTURE_PREVIEW");
+        if(sync_fx>=0){
+            char texture[16];
+            snprintf(texture,sizeof texture,"%d",sync_fx);
+            if(setenv("NX300M_TEXTURE_PREVIEW",texture,1))_exit(126);
+        }
         if (setenv("NX300M_MOD_ROOT",runtime,1) || setenv("NX_MOD_ROOT",runtime,1) ||
                 setenv("NX300M_MOD_SOURCE_ROOT",source_root,1) || setenv("NX300M_MOD_SOURCE_ID",source_id,1) ||
                 setenv("NX300M_SF_ENGINE_SYNC","1",1) ||
@@ -2279,7 +2313,7 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         if (done!=child) uncertain=1;
     }
     if (uncertain) {
-        nx_lut_preview_pending_write(generation,"uncertain",synced_generation);
+        nx_lut_preview_pending_write_fx(generation,"uncertain",synced_generation,sync_fx);
         nx_lut_journal("preview-uncertain","deferred sync chain left running for its recovery owner");
         snprintf(note,sizeof note,"generation=%u reason=chain-deadline",staged);
         nx_lut_card_log("LUT_PREVIEW_UNCERTAIN",note);
@@ -2291,20 +2325,20 @@ static inline void nx_lut_deferred_sync_worker(unsigned staged,const char *runti
         /* Armed, not applied (hot-apply honest pending): the resident
          * consumes the request at the next safe frame boundary on its own.
          * Keep the pending record pending — never synced. */
-        nx_lut_preview_pending_write(generation,"pending",synced_generation);
+        nx_lut_preview_pending_write_fx(generation,"pending",synced_generation,sync_fx);
         snprintf(note,sizeof note,"generation=%u armed elapsed_ms=%llu",generation,elapsed);
         nx_lut_journal("preview-armed",note);
         nx_lut_card_log("LUT_PREVIEW_ARMED",note);
         _exit(0);
     }
     if (rc) {
-        nx_lut_preview_pending_write(generation,"failed",synced_generation);
+        nx_lut_preview_pending_write_fx(generation,"failed",synced_generation,sync_fx);
         snprintf(note,sizeof note,"generation=%u rc=%d elapsed_ms=%llu",generation,rc,elapsed);
         nx_lut_journal("preview-failed",note);
         nx_lut_card_log("LUT_PREVIEW_FAILED",note);
         _exit(6);
     }
-    nx_lut_preview_pending_write(generation,"synced",generation);
+    nx_lut_preview_pending_write_fx(generation,"synced",generation,sync_fx);
     snprintf(note,sizeof note,"generation=%u strength=%u elapsed_ms=%llu",generation,strength,elapsed);
     nx_lut_journal("preview-sync-complete",note);
     nx_lut_card_log("LUT_PREVIEW_SYNCED",note);

@@ -140,7 +140,12 @@ int nx_sf_effect(struct nx_sf_bridge *s, unsigned effect, void *image) {
     }
     c->effect_seen = 1;
     if (!c->admitted) return passthrough(s, effect, image, 0);
-    if (!s->profile.generation || !s->profile.strength) return passthrough(s, effect, image, 1);
+    /* Both the zero-strength and identity paths skip begin, so recheck the
+     * capture/pause state before the passthrough copy instead of computing
+     * texture on loaned capture frames. */
+    int selected = !get(&s->capture_pending) && !get(&s->paused) && !get(&s->fault);
+    if (!s->profile.generation || !s->profile.strength)
+        return passthrough(s, effect, image, selected);
     int rc = b->begin(b->opaque);
     if (rc) { count(&s->stats.busy); return passthrough(s, effect, image, 0); }
     /* A capture request arriving during begin wins before any new operation. */

@@ -86,7 +86,7 @@ static int still_reclaim_expired(struct nx_sfr_runtime *s) {
         if(best<0||started<oldest) { best=(int)i; oldest=started; }
     }
     if(best>=0&&__sync_bool_compare_and_swap(still_state_at(s,(unsigned)best),
-                                             STILL_EXPIRED,STILL_EMPTY)) {
+                                             STILL_EXPIRED,STILL_BUILD)) {
         still_clear_fields(s,(unsigned)best);
         return best;
     }
@@ -96,9 +96,8 @@ static int still_reclaim_expired(struct nx_sfr_runtime *s) {
  * expire on timeout; the expiring thread only CASes the state, so it can
  * never steal a slot whose ADE entry (PROCESS/COPY -> ACTIVE) won the race.
  * BUILD is synchronous in its maker and ACTIVE is executing its own ADE:
- * both are never expired or stolen here. Expiry retains param/started for
- * a late dispatch clean copy but drops fx, so a late ADE can never revive
- * the old texture on an expired slot. */
+ * both are never expired or stolen here. EXPIRED never reads fx. Do not
+ * touch any field after publishing it: a new builder may own it already. */
 static void still_expire_pending(struct nx_sfr_runtime *s,unsigned now,unsigned owner,unsigned keep_param) {
     for(unsigned i=0;i<NX_SFR_STILL_SLOTS;++i) {
         volatile unsigned *st=still_state_at(s,i);
@@ -109,14 +108,12 @@ static void still_expire_pending(struct nx_sfr_runtime *s,unsigned now,unsigned 
             /* This tid dispatched again: its previous invocation ended
              * without ADE (dispatch->ADE is synchronous on one thread), so
              * the pending entry is a closed leftover regardless of age. */
-            if(__sync_bool_compare_and_swap(st,state,STILL_EXPIRED))
-                still_store(still_fx_at(s,i),0);
+            __sync_bool_compare_and_swap(st,state,STILL_EXPIRED);
             continue;
         }
         unsigned started=still_load(still_started_at(s,i));
-        if(now-started>NX_SFR_STILL_TIMEOUT_MS&&
-           __sync_bool_compare_and_swap(st,state,STILL_EXPIRED)&&state!=STILL_WAIT)
-            still_store(still_fx_at(s,i),0);
+        if(now-started>NX_SFR_STILL_TIMEOUT_MS)
+            __sync_bool_compare_and_swap(st,state,STILL_EXPIRED);
     }
 }
 static unsigned still_next_seq(struct nx_sfr_runtime *s) {
@@ -145,7 +142,7 @@ __attribute__((noinline)) int nx_sfr_make_effect(void *recipe,int source,unsigne
     unsigned now=session_ms();
     still_expire_pending(s,now,0,0);
     int idx=still_claim_slot(s,STILL_BUILD);
-    if(idx<0&&still_reclaim_expired(s)>=0) idx=still_claim_slot(s,STILL_BUILD);
+    if(idx<0) idx=still_reclaim_expired(s);
     if(idx<0) {
         /* Capacity exhausted by other active/pending shots: never steal their
          * work or settings; this one stays clean stock, once, with a counter. */
@@ -164,18 +161,13 @@ __attribute__((noinline)) int nx_sfr_make_effect(void *recipe,int source,unsigne
     r[9]=4;
     int rc=make(recipe,source,ldc);
     r[9]=0;
+    /* BUILD is private until WAIT or EMPTY is published. */
     if(rc>=0) {
-        if(__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_BUILD,STILL_WAIT))
-            __sync_fetch_and_add(&s->still_inserted,1);
-        else {
-            __sync_bool_compare_and_swap(still_state_at(s,slot),STILL_BUILD,STILL_EMPTY);
-            still_clear_fields(s,slot);
-            __sync_fetch_and_add(&s->still_errors,1);
-        }
+        still_store(still_state_at(s,slot),STILL_WAIT);
+        __sync_fetch_and_add(&s->still_inserted,1);
     } else {
+        still_drop_slot(s,slot);
         __sync_fetch_and_add(&s->still_errors,1);
-        if(__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_BUILD,STILL_EMPTY))
-            still_clear_fields(s,slot);
     }
     leave();return rc;
 }
@@ -203,8 +195,12 @@ static unsigned still_dispatch(unsigned lr,void *param,unsigned mode) {
         }
         if(match>=0) {
             unsigned slot=(unsigned)match;
-            if(!__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_WAIT,STILL_PROCESS))
+            if(!__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_WAIT,STILL_BUILD))
                 continue;
+            if(still_load(still_param_at(s,slot))!=key) {
+                still_store(still_state_at(s,slot),STILL_WAIT);
+                continue;
+            }
             still_store(still_owner_at(s,slot),owner);
             still_store(still_seq_at(s,slot),still_next_seq(s));
             still_store(still_work_at(s,slot),~0U);
@@ -215,7 +211,7 @@ static unsigned still_dispatch(unsigned lr,void *param,unsigned mode) {
                 still_store(still_fx_at(s,slot),0);
                 still_store(still_state_at(s,slot),STILL_COPY);
                 __sync_fetch_and_add(&s->still_skipped,1);
-            }
+            } else still_store(still_state_at(s,slot),STILL_PROCESS);
             /* PROCESS is only a pending-ADE marker: the slot's own scratch
              * (slot index) is fixed, so a second shot dispatching while the
              * first ADE runs keeps its own work either way. */
@@ -224,12 +220,17 @@ static unsigned still_dispatch(unsigned lr,void *param,unsigned mode) {
         if(pending>=0) return 1; /* Duplicate read: ADE already claimed. */
         if(expired>=0) {
             unsigned slot=(unsigned)expired;
-            if(!__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_EXPIRED,STILL_COPY))
+            if(!__sync_bool_compare_and_swap(still_state_at(s,slot),STILL_EXPIRED,STILL_BUILD))
                 continue;
+            if(still_load(still_param_at(s,slot))!=key) {
+                still_store(still_state_at(s,slot),STILL_EXPIRED);
+                continue;
+            }
             still_store(still_owner_at(s,slot),owner);
             still_store(still_seq_at(s,slot),still_next_seq(s));
             still_store(still_fx_at(s,slot),0);
             still_store(still_work_at(s,slot),~0U);
+            still_store(still_state_at(s,slot),STILL_COPY);
             __sync_fetch_and_add(&s->still_skipped,1);
             return 1;
         }
@@ -281,6 +282,8 @@ static int still_flush_planes(void *image,unsigned y,unsigned uv,unsigned bytes,
     return rc;
 }
 #ifdef NX_SFR_MIST_NEON
+void nx_texture_mix_neon(unsigned,const unsigned char *,unsigned char *,unsigned char *,
+                         unsigned,unsigned,unsigned,unsigned,unsigned,struct nx_tex_work *);
 void nx_mist_map_neon(unsigned,struct nx_tex_work *,const unsigned char *,unsigned,unsigned,unsigned);
 void nx_mist_uv_neon(const struct nx_tex_work *,const unsigned char *,unsigned char *,
                      unsigned,unsigned,unsigned,unsigned);
@@ -288,36 +291,77 @@ void nx_mist_neon(unsigned,const unsigned char *,unsigned char *,unsigned,unsign
 void nx_mist_grain_rows(unsigned,const unsigned char *,unsigned char *,unsigned,unsigned,
                         unsigned,unsigned,unsigned,const struct nx_tex_work *);
 
+static int session_clock(unsigned,struct nx_ipct_time *);
+static unsigned still_sample_us(void) {
+    struct nx_ipct_time t;
+    if(session_clock(1,&t))return 0;
+    return t.sec*1000000U+t.nsec/1000U;
+}
+static int mist_grain_neon_cached=-1;
 static __attribute__((noinline)) int still_mist_grain(unsigned fx,const unsigned char *src,unsigned char *dst,
                             unsigned w,unsigned h,unsigned stride,unsigned seed,
                             struct nx_tex_work *work) {
     unsigned rows=1u<<work->shift,first=0;
-    int use_neon=0;
-    /* Process four tile rows in ABBA order, once each. Take the faster
-     * observation for each kernel to reduce scheduling noise. Require a
-     * lead beyond the 1 ms clock resolution. A failed clock keeps the
-     * scalar renderer. Chroma was already rendered before this timing pass. */
-    if(h>=16*rows) {
-        unsigned best[2]={~0u,~0u},start=session_ms();
-        for(unsigned i=0;i<4 && start;i++) {
+    int use_neon=mist_grain_neon_cached;
+    /* Probe four tile rows once in ABBA order and cache the winner so
+     * subsequent photos skip repeated runtime benchmarking. A failed
+     * clock keeps the scalar path without poisoning the cache. */
+    if(use_neon<0 && h>=16*rows) {
+        unsigned best[2]={~0u,~0u},start=still_sample_us();
+        int clock_ok=start!=0;
+        for(unsigned i=0;i<4 && clock_ok;i++) {
             unsigned simd=i==1 || i==2;
             unsigned end=first+rows;
             if(simd)nx_mist_grain_rows(fx,src,dst,w,first,end,stride,seed,work);
             else nx_tex_render_prepared(fx,src,dst,0,w,first,end,stride,1,seed,work);
             first=end;
-            unsigned now=session_ms(),elapsed=now-start;
+            unsigned now=still_sample_us();
+            if(!now){clock_ok=0;break;}
+            unsigned elapsed=now-start;
             if(elapsed<best[simd])best[simd]=elapsed;
             start=now;
         }
-        use_neon=start && best[1]+1<best[0];
+        if(clock_ok) {
+            use_neon=best[1]<best[0]-(best[0]>>4);
+            mist_grain_neon_cached=use_neon;
+        } else {
+            use_neon=0;
+        }
     }
-    if(use_neon) {
+    if(use_neon>0) {
         nx_mist_grain_rows(fx,src,dst,w,first,h,stride,seed,work);
         return 0;
     }
     return nx_tex_render_prepared(fx,src,dst,0,w,first,h,stride,1,seed,work);
 }
 #endif
+/* A single grain factor covers at least 4096 pixels at full resolution.
+ * Map the 256 possible luma values once per tile. The caller supplies
+ * disjoint planes and a width divisible by four. */
+static void still_grain(unsigned fx,const unsigned char *src,unsigned char *dst,
+                        unsigned w,unsigned h,unsigned stride,unsigned seed) {
+    unsigned shift=nx_tex_scale_shift(w,h),step=1u<<shift;
+    unsigned char lut[256];
+    for(unsigned by=0;by<h;by+=step) {
+        unsigned bottom=by+step<h?by+step:h;
+        for(unsigned bx=0;bx<w;bx+=step) {
+            int n=nx_tex_grain_factor(fx,bx>>shift,by>>shift,seed);
+            unsigned last=bx+step<w?bx+step:w;
+            for(int i=0;i<256;i++)lut[i]=nx_tex_clip(i+((n*i*(255-i)+524288)>>20));
+            for(unsigned j=by;j<bottom;j++) {
+                const unsigned char *in=src+j*stride;
+                unsigned char *out=dst+j*stride;
+                for(unsigned x=bx;x<last;x+=4) {
+                    out[x]=lut[in[x]];
+                    out[x+1]=lut[in[x+1]];
+                    out[x+2]=lut[in[x+2]];
+                    out[x+3]=lut[in[x+3]];
+                }
+                if(last==w)for(unsigned x=w;x<stride;x++)out[x]=in[x];
+            }
+        }
+    }
+}
 static int still_pixels(void *image,unsigned fx,unsigned seed,struct nx_tex_work *work,unsigned seq) {
     const struct nx_sf_ipcs_api *a=&nx_sfr_config.api;
     unsigned w=a->width(image),h=a->height(image),stride=a->stride(image);
@@ -346,15 +390,21 @@ static int still_pixels(void *image,unsigned fx,unsigned seed,struct nx_tex_work
     unsigned uv_end=session_ms();
     int tex=0;
     if(!fx)still_copy_plane(dy,sy,bytes);
+    else if((fx&0xc0)&&!nx_tex_spatial(fx)&&!(w&3)&&nx_tex_scale_shift(w,h)>=6)
+        still_grain(fx,(const void *)sy,(void *)dy,w,h,stride,seed);
 #ifdef NX_SFR_MIST_NEON
     /* Fine cells cover at least 16 pixels, output spans start on half-cell
      * boundaries and process eight pixels at a time. */
-    else if(nx_sfr_config.still_neon && nx_tex_plain_mist(fx) &&
+    else if(nx_sfr_config.still_neon && nx_tex_spatial(fx) &&
             !(w&15) && !((sy|dy|stride)&7) && nx_tex_scale_shift(w,h)>=5) {
-        nx_mist_map_neon(fx,work,(const void *)sy,w,h,stride);
-        if(nx_mist_scatter(work,fx,(const void *)sy,w,h,stride,(const void *)duv,sam?1:2,0,0))
-            nx_mist_uv_neon(work,(const void *)sy,(void *)duv,w,h,stride,sam?1:2);
-        if(fx&0xc0) {
+        if((fx&3)&&(fx&60)) {
+            nx_mist_map_neon(fx,work,(const void *)sy,w,h,stride);
+            if(nx_mist_scatter(work,fx,(const void *)sy,w,h,stride,(const void *)duv,sam?1:2,0,0))
+                nx_mist_uv_neon(work,(const void *)sy,(void *)duv,w,h,stride,sam?1:2);
+        }
+        if(!nx_tex_plain_mist(fx)) {
+            nx_texture_mix_neon(fx,(const void *)sy,(void *)dy,(void *)duv,w,h,stride,sam?1:2,seed,work);
+        } else if(fx&0xc0) {
             tex=still_mist_grain(fx,(const void *)sy,(void *)dy,w,h,stride,seed,work);
         } else nx_mist_neon(fx,(const void *)sy,(void *)dy,w,h,stride,work);
     }
@@ -411,7 +461,12 @@ static int still_ade(unsigned lr,unsigned mode,void *image,int *result) {
             if(idx<0||sq>seq) { idx=(int)i; state=st; seq=sq; }
         }
         if(idx<0&&expired>=0) { idx=expired; state=STILL_EXPIRED; seq=expired_seq; }
-        if(idx>=0&&!__sync_bool_compare_and_swap(still_state_at(s,(unsigned)idx),state,STILL_ACTIVE)) {
+        if(idx>=0) {
+            if(__sync_bool_compare_and_swap(still_state_at(s,(unsigned)idx),state,STILL_ACTIVE)) {
+                if(still_load(still_owner_at(s,idx))==owner && still_load(still_seq_at(s,idx))==seq)
+                    break;
+                still_store(still_state_at(s,idx),state);
+            }
             idx=-1; state=0; seq=0;
         }
     }

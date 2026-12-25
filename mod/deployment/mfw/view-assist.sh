@@ -71,6 +71,11 @@ case $action in
         if pid=$(running_pid); then printf '进程：运行中 (PID %s)\n' "$pid";
         else printf '进程：未运行\n'; fi ;;
     start|sync)
+        if [ -f "$ROOT/VIEW_ASSIST_DISABLED" ]; then
+            stop_daemon
+            printf '取景辅助已停用\n'
+            exit 0
+        fi
         if ! any_on; then
             stop_daemon
             printf '取景辅助已关闭（全部关闭）\n'

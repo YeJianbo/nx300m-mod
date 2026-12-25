@@ -17,7 +17,7 @@ panel-actions.sh 与共享构建；下列接线由集成方按协议补齐，缺
 构建命令：
 
 ```
-python tools/build_interval.py --mock
+D:\conda\envs\nx300m-mod\python.exe tools\build_interval.py --mock
 ```
 
 打包清单需在 `tools/build_mfw_services.py` 文件映射中补三项（集成方）：

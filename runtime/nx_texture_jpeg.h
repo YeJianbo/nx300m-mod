@@ -40,8 +40,10 @@ enum { NX_TEXTURE_JPEG_COPY_APP = 1U };
  *   flags:   NX_TEXTURE_JPEG_COPY_APP copies the source APPn segments
  *            (except APP0, which the encoder already emits) and COM
  *            segments found before SOS to just after the output SOI. APP1
- *            EXIF is copied verbatim, including any embedded thumbnail, so
- *            the stale thumbnail still shows the untextured image.
+ *            EXIF keeps its metadata, but the IFD1 thumbnail chain and
+ *            embedded preview references are removed so album previews
+ *            fall back to the re-encoded main image instead of showing
+ *            the untextured source thumbnail.
  *   fx:      packed texture bits per nx_texture.h. When fx is valid but
  *            inactive (nx_tex_active() is false), the input bytes are
  *            returned as an unchanged copy (no quality loss); only the SOI
@@ -54,32 +56,34 @@ int nx_texture_jpeg_recode(const unsigned char *jpeg, size_t jpeg_len,
                            unsigned char **out_jpeg, size_t *out_len);
 
 /* File form for UI integration (the intended nxui entry): read all of
- * input_path, recode it, and store the result by exclusively creating
- * output_path itself with O_CREAT|O_EXCL|O_NOFOLLOW and writing it
- * there. No temporary sibling and no rename/link are involved, so no
- * other caller's file can be truncated or replaced, and nothing depends
- * on hard links or renameat2 (unavailable/unreliable on the camera
- * exFAT/Linux 3.5 stack). The input file is never modified. Source
- * APPn/COM segments (EXIF) are always retained in this form regardless
- * of flags. output_path must not already exist: an early access() check
- * rejects the common case, and the O_EXCL create is authoritative
- * (-17 on EEXIST, both races and symlink final names covered). On a
- * write/close failure after creation, the file is unlinked only if
- * __xstat64(3) shows the same device+inode captured from our own fd
- * via __fxstat64(3), so a replacement by another process is never
- * deleted. input_path ==
- * output_path is rejected (-22). Return codes as above, plus -22 for
- * file open/read/write/close failures. Size limit is 64 MiB.
+ * input_path, recode it, write the result to an exclusive same-directory
+ * temporary sibling (output_path + ".tmp<pid>[.n]", no photo suffix),
+ * fsync it, then publish it under output_path without replacing any
+ * existing entry. Publish tries renameat2(RENAME_NOREPLACE), then
+ * link+unlink where hard links exist, and a verified-absent rename only
+ * where the camera exFAT/Linux 3.5 stack lacks both. An interrupted or
+ * ENOSPC write can leave the non-photo temp name, never a partial
+ * official JPEG; completion removes the temp on failure when the process
+ * is still running. The input file is never modified. Source APPn/COM
+ * segments are always retained in this form regardless of flags, with
+ * EXIF thumbnails detached as described above. output_path must not
+ * already exist (-17 for an existing file, directory, or symlink,
+ * including dangling symlinks). Ownership for cleanup is checked via
+ * __fxstat64(3)/__lxstat64(3) device+inode so a replacement by another
+ * process is never deleted. input_path == output_path is rejected (-22).
+ * Return codes as above, plus -22 for file open/read/write/fsync/close/
+ * publish failures or when the combined encoded+APP/COM output would exceed
+ * 64 MiB. Anonymous input limit is 64 MiB. Same-directory publishers share
+ * the .nxd-publish.lock protocol with srw_develop (flock lock file may stay
+ * for reuse on filesystems that support it).
  *
- * Peak memory (20 MP, 5472x3648 4:2:0 example): input buffer (~12 MiB
- * stock JPEG) + Y/UV planes (~30 MiB at 1.5 bytes/pixel) + one MCU-strip
- * decode scratch (~0.2 MiB) + nx_tex_work (~152 KiB) + encode output
- * starting at pixels/2+1 MiB (~10.5 MiB, doubled only on libjpeg
- * output-full, cap 64 MiB) plus the adapter's equal internal copy.
- * Starting capacity therefore keeps the encode stage at about half the
- * previous 2 bytes/pixel allocation; APP/COM insertion grows the output
- * in place (realloc) when possible. The input buffer is freed before
- * the output is written. */
+ * Peak memory (20 MP, 5472x3648 4:2:2 example): input buffer + Y/UV
+ * planes (~38 MiB) + one MCU-strip decode scratch (~0.2 MiB) +
+ * nx_tex_work (~152 KiB) + one encode output starting at pixels/2+1 MiB
+ * (~10.5 MiB). libjpeg continues the same pass after expanding the
+ * private destination, up to 64 MiB. APP/COM insertion grows it in
+ * place (realloc) when possible. The input buffer is freed before the
+ * output is written. */
 int nx_texture_jpeg_recode_file(const char *input_path,
                                 const char *output_path,
                                 unsigned fx, unsigned seed,

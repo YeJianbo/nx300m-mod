@@ -221,6 +221,18 @@ static int inspect(unsigned pid,struct admitted *t,int auth) {
                 }
             }
             if(member){
+                /* A live layer from a different build has a different
+                 * wrapper offset inside the config page. Adopting it would
+                 * patch the wrong addresses with this build's offsets, while
+                 * treating it as absent would stack a second layer. Refuse. */
+                uint32_t expected_wrapper=base-BLOB_NX_SETTINGS_CONFIG+
+                    BLOB_NX_ECORE_SELECT_WRAPPER;
+                if(cand.wrapper_addr!=expected_wrapper){
+                    fprintf(stderr,"FATAL: installed runtime layout differs "
+                            "(wrapper %08x != expected %08x); refusing.\n",
+                            cand.wrapper_addr,expected_wrapper);
+                    return 0;
+                }
                 found=base-BLOB_NX_SETTINGS_CONFIG;
                 t->config=cand;t->installed=1;
                 t->key_prot=address_prot(cand.key_entry,5);

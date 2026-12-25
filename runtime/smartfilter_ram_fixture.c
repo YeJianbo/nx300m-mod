@@ -292,12 +292,17 @@ EXPORTED(void, ram_cache_flush,"_ZN15CLiveviewBuffer10CacheFlushEmj",
          (void *self,unsigned address,unsigned length)) {
     REQUIRE(self==buffer_object);
 #ifdef NX_SFR_SESSION
-    /* The hardware publishes both planes first. A luma-only effect
-     * republishes exactly the output Y plane after the CPU pass. */
-    if(length==PIXELS) {
-        REQUIRE(ram_runtime && address==(unsigned)(uintptr_t)output && flushes>=2);
-        unsigned fx=ram_runtime->bridge.profile.fx;
-        REQUIRE(nx_tex_active(fx) && !(fx&0xc00u));
+    /* After hardware publishes both planes, the CPU may republish all Y
+     * and then just the contiguous chroma rows it changed. */
+    if(length!=FRAME) {
+        unsigned offset=address-(unsigned)(uintptr_t)output;
+        REQUIRE(ram_runtime && nx_tex_active(ram_runtime->bridge.profile.fx));
+        if(!offset) {
+            REQUIRE(length==PIXELS && flushes==2);
+        } else {
+            REQUIRE(flushes==3 && offset>=PIXELS && offset<FRAME && length &&
+                    length<=FRAME-offset && !(offset%W) && !(length%W));
+        }
         ++flushes;
         return;
     }

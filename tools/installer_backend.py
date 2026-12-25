@@ -17,16 +17,40 @@ PREVIEW15_BACKEND_FILES = {
 # from outputs/deployment/smartfilter-session/{smartfilter_ram.bin,
 # smartfilter_loader.arm,smartfilter_probe_launcher.arm} plus
 # mod/deployment/mfw/smartfilter-live-preview.sh.
-CURRENT_SESSION_BUILD = 1614107037
+CURRENT_SESSION_BUILD = 621410374
 CURRENT_SESSION_PROFILE = f'session-{CURRENT_SESSION_BUILD}'
 BACKEND_FILES = {
-    'ipcs-diagnostic/lib/smartfilter_ram.bin': 'd2bd0763c531111a2d2a3e94b286950b958e8688399cbe43be92e41f168245d4',
-    'ipcs-diagnostic/bin/smartfilter_loader.arm': 'b8dc6795df65278e0654cd4f0bdd2543e98219be6b4411761d28506eae9ef3cf',
-    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'daee80a0ead4cd23e79c9cb4ca157c10e612ef4be072273b6d1db3d209886029',
-    'smartfilter-preview.sh': '21af39556c150c071fda9d684c0182c86d54d100670bf1bab47d2248f188028c',
+    'ipcs-diagnostic/lib/smartfilter_ram.bin': '75f42262e80570d7e34007255d39e1884f44f89ea919c9f06b718a403b058117',
+    'ipcs-diagnostic/bin/smartfilter_loader.arm': '9f35a73facb778955cf18dcfe183bf7eb0db24e995c13e3706889dddcef942dd',
+    'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
+    'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
 }
 BACKEND_PROFILES = {
     CURRENT_SESSION_PROFILE: BACKEND_FILES,
+    'session-3009875360': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': 'd4982f777cd5675f08ebcda55a7048d0b6be91e448377b7feef0bef65a8321a0',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': 'a5b2ec4ed433e1efdc4251c085232b624f7ea46e52da0cfcff78b6607f64e68a',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'daee80a0ead4cd23e79c9cb4ca157c10e612ef4be072273b6d1db3d209886029',
+        'smartfilter-preview.sh': 'd456b935a0a46beb63642b978a1139cbad31ebeb755acd49bf13a235476f3b13',
+    },
+    'session-2493868425': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': '9a6d71810f10257e5462c54e0ccf3ea0cd878f1bd9572c06220299034c2c7e05',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '78f689f7cf5b6556f38e576666a0573c8d4b961d666695a5fecd0162b023b05b',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'daee80a0ead4cd23e79c9cb4ca157c10e612ef4be072273b6d1db3d209886029',
+        'smartfilter-preview.sh': 'd456b935a0a46beb63642b978a1139cbad31ebeb755acd49bf13a235476f3b13',
+    },
+    'session-722146952': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': '541f1411db26ffba268956f8f880f6d2814f1d69a5885b920e679995b132b2ad',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '572dc407baf2ec55850466eae3e38b996b9658995a058873b9ec9c45b484518d',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'daee80a0ead4cd23e79c9cb4ca157c10e612ef4be072273b6d1db3d209886029',
+        'smartfilter-preview.sh': 'd456b935a0a46beb63642b978a1139cbad31ebeb755acd49bf13a235476f3b13',
+    },
+    'session-1614107037': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': 'd2bd0763c531111a2d2a3e94b286950b958e8688399cbe43be92e41f168245d4',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': 'b8dc6795df65278e0654cd4f0bdd2543e98219be6b4411761d28506eae9ef3cf',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'daee80a0ead4cd23e79c9cb4ca157c10e612ef4be072273b6d1db3d209886029',
+        'smartfilter-preview.sh': '21af39556c150c071fda9d684c0182c86d54d100670bf1bab47d2248f188028c',
+    },
     'session-1121137627': {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': '1e685320613625c672cd2b3c59e62ff6c682695266141a3e9c544a7646ed7623',
         'ipcs-diagnostic/bin/smartfilter_loader.arm': '88b8ac9a1fd9e75ba35875e3ee1d9cc168ae390a5641793f734821f330f5243d',
@@ -192,6 +216,10 @@ BACKEND_PROFILES = {
 }
 BACKEND_BUILDS = {name: 3392396409 for name in BACKEND_PROFILES}
 BACKEND_BUILDS[CURRENT_SESSION_PROFILE] = CURRENT_SESSION_BUILD
+BACKEND_BUILDS['session-3009875360'] = 3009875360
+BACKEND_BUILDS['session-2493868425'] = 2493868425
+BACKEND_BUILDS['session-722146952'] = 722146952
+BACKEND_BUILDS['session-1614107037'] = 1614107037
 BACKEND_BUILDS['session-1121137627'] = 1121137627
 BACKEND_BUILDS['session-1342154522'] = 1342154522
 BACKEND_BUILDS['session-1342154522-admission-loader'] = 1342154522

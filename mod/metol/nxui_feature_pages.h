@@ -50,6 +50,7 @@ static const char *const feature_hud_theme_names[]={
     [NX_HUD_THEME_SLIM]="精简轮播"
 };
 static int feature_hud_motion,feature_hud_auto_hide,feature_panel_preview;
+static int feature_lut_keep_awake;
 /* 0 = standard photo LUT only (no S2 liveview modification), 1 = experimental S2 live preview. */
 static int feature_saved_preview;
 static int feature_saved_mode_lock,feature_saved_animation,feature_saved_iso_lock;
@@ -74,6 +75,8 @@ static int feature_hotspot_open,feature_hotspot_live_open,feature_hotspot_live_s
  * closes or the hotspot stops. */
 static int feature_saved_value(const char *name,int fallback);
 static char feature_hotspot_password[24],feature_remote_address[32];
+static char feature_auth_key[17];
+static int feature_auth_pairing;
 static int feature_wifi_key_bind;
 /* Body status (H04): last manual helper refresh only. Opening this page
  * samples nothing; the values stay at 尚未读取 until the user presses the
@@ -121,6 +124,9 @@ static const char *const feature_rec_tokens[]={"stock","preview","raw-jpeg","rec
 /* REC back-focus (K02): runtime-only switch state sampled on page entry:
  * 0 off, 1 on, 2 unknown. Available only with both shipped companions. */
 static int feature_back_focus_state=2,feature_back_focus_available;
+static pid_t feature_back_focus_pid;
+static int feature_back_focus_fd=-1,feature_back_focus_requested;
+static long long feature_back_focus_deadline;
 /* High-ISO NR (N01): the panel action writes this preference only after
  * the control script's verified read-back, mirroring fw-shutter-safe. */
 static int feature_highiso_nr;
@@ -803,18 +809,19 @@ static int feature_auto_iso_query(const char *control,const char *service,int *c
     for(int i=0;i<4;i++)if(raw==codes[i]){*ceiling=steps[i];return 1;}
     return 0;
 }
-/* One bounded panel-actions status query for the back-focus row. The
- * action answers from the blob re-read plus its published-marker check;
- * only a complete enabled+published or disabled+unpublished pair names
- * the switch state, anything else stays unknown. */
-static int feature_back_focus_query(const char *launcher,const char *service,
-                                    const char *state_dir,int *state) {
-    if(!launcher||access(launcher,R_OK))return 0;
-    int pipefd[2];if(pipe(pipefd))return 0;
+static void feature_back_focus_start(void) {
+    char runtime[NXUI_PATH],state_dir[NXUI_PATH],launcher[NXUI_PATH];
+    const char *service=mfw_control_root(runtime,state_dir);
+    if(!service||snprintf(launcher,sizeof launcher,"%s/mfw-panel-actions.sh",service)>=(int)sizeof launcher||
+       access(launcher,R_OK))return;
+    int pipefd[2];if(pipe(pipefd))return;
+    if(fcntl(pipefd[0],F_SETFL,O_NONBLOCK)<0){close(pipefd[0]);close(pipefd[1]);return;}
     pid_t parent=getpid(),pid=fork();
-    if(pid<0){close(pipefd[0]);close(pipefd[1]);return 0;}
+    if(pid<0){close(pipefd[0]);close(pipefd[1]);return;}
     if(!pid){
         if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent)_exit(126);
+        setpgid(0,0);
+        setpriority(PRIO_PROCESS,0,10);
         close(pipefd[0]);
         if(dup2(pipefd[1],STDOUT_FILENO)<0)_exit(126);
         int devnull=open("/dev/null",O_WRONLY);
@@ -822,34 +829,49 @@ static int feature_back_focus_query(const char *launcher,const char *service,
         close(pipefd[1]);mfw_child_close_fds();
         if(service&&*service&&setenv("NX300M_MOD_ROOT",service,1))_exit(126);
         if(service&&*service&&setenv("NX_FN_SERVICE_ROOT",service,1))_exit(126);
-        if(state_dir&&*state_dir&&setenv("NX_STATE_DIR",state_dir,1))_exit(126);
+        if(*state_dir&&setenv("NX_STATE_DIR",state_dir,1))_exit(126);
         execl("/bin/sh","sh",launcher,"back-focus-status",(char *)0);
         _exit(127);
     }
+    setpgid(pid,pid);
     close(pipefd[1]);
-    fcntl(pipefd[0],F_SETFL,O_NONBLOCK);
-    char text[128];unsigned used=0;int status=0,exited=0;
-    long long deadline=now_ms()+2000;
-    while(!exited&&now_ms()<deadline){
-        ssize_t n=read(pipefd[0],text+used,sizeof text-1-used);
-        if(n>0)used+=(unsigned)n;
-        pid_t done=waitpid(pid,&status,WNOHANG);
-        if(done==pid)exited=1;
-        else if(done<0&&errno!=EINTR)break;
-        else{struct timespec pause={0,20000000};nanosleep(&pause,NULL);}
+    feature_back_focus_pid=pid;
+    feature_back_focus_fd=pipefd[0];
+    feature_back_focus_deadline=now_ms()+2000;
+}
+static void feature_back_focus_tick(long long now) {
+    int active=mfw_services&&mfw_preview==5&&!queue.close_requested;
+    if(feature_back_focus_pid){
+        int status;
+        pid_t done=waitpid(feature_back_focus_pid,&status,WNOHANG);
+        if(done==0){
+            if(now>=feature_back_focus_deadline||!active||feature_back_focus_requested)
+                kill(-feature_back_focus_pid,SIGKILL);
+            return;
+        }
+        if(done<0&&errno==EINTR)return;
+        char text[128];
+        ssize_t got=read(feature_back_focus_fd,text,sizeof text-1);
+        close(feature_back_focus_fd);
+        feature_back_focus_fd=-1;feature_back_focus_pid=0;
+        if(!active||feature_back_focus_requested||done<0||!WIFEXITED(status)||WEXITSTATUS(status)||got<=0)return;
+        text[got]=0;
+        /* The loader and the published marker must agree. */
+        const char *enabled=strstr(text,"enabled="),*published=strstr(text,"published=");
+        if(!enabled||!published||!strstr(text,"phase=")||!strstr(text,"installed="))return;
+        char e=enabled[8],p=published[10];
+        if(e!=p||(e!='0'&&e!='1'))return;
+        feature_back_focus_state=e=='1';
+        for(int i=0;i<item_count;i++){
+            if(strcmp(items[i].command,"back-focus-menu"))continue;
+            snprintf(feature_values[i],sizeof feature_values[i],"%s",e=='1'?"开":"关");
+            dirty=1;
+            break;
+        }
+    }else if(active&&!child&&feature_back_focus_requested){
+        feature_back_focus_requested=0;
+        feature_back_focus_start();
     }
-    if(!exited){kill(pid,SIGKILL);while(waitpid(pid,&status,0)<0&&errno==EINTR);}
-    else{ssize_t n;while((n=read(pipefd[0],text+used,sizeof text-1-used))>0)used+=(unsigned)n;}
-    close(pipefd[0]);text[used]=0;
-    if(!exited||!WIFEXITED(status)||WEXITSTATUS(status))return 0;
-    const char *enabled=strstr(text,"enabled="),*published=strstr(text,"published=");
-    if(!enabled||!published||!strstr(text,"phase=")||!strstr(text,"installed="))return 0;
-    char e=enabled[8],p=published[10];
-    if((e!='0'&&e!='1')||(p!='0'&&p!='1'))return 0;
-    if(e=='1'&&p=='1')*state=1;
-    else if(e=='0'&&p=='0')*state=0;
-    else return 0;
-    return 1;
 }
 static void feature_snapshot(void) {
     char path[NXUI_PATH],line[256];
@@ -936,17 +958,13 @@ static void feature_snapshot(void) {
         int live=-1;
         if(feature_auto_iso_query(path,service,&live))feature_auto_iso_live=live;
     }
-    feature_back_focus_state=2;feature_back_focus_available=0;
+    feature_back_focus_state=2;feature_back_focus_available=0;feature_back_focus_requested=0;
     if(service&&snprintf(path,sizeof path,"%s/mfw-back-focus-control.sh",service)<(int)sizeof path&&
        access(path,R_OK)==0&&
        snprintf(path,sizeof path,"%s/bin/back_focus_ram.arm",service)<(int)sizeof path&&
        access(path,X_OK)==0){
         feature_back_focus_available=1;
-        if(mfw_preview==5&&
-           snprintf(path,sizeof path,"%s/mfw-panel-actions.sh",service)<(int)sizeof path){
-            int state=2;
-            if(feature_back_focus_query(path,service,state_dir,&state))feature_back_focus_state=state;
-        }
+        if(mfw_preview==5)feature_back_focus_requested=1;
     }
     fprintf(stderr,"FW_STATE loaded=%d current=%d locked=%d animation=%d iso=%d\n",
         feature_fw_loaded,feature_current_mode,feature_mode_locked,feature_animation_mode,feature_iso_lock);
@@ -974,6 +992,7 @@ static void feature_snapshot(void) {
     feature_hud_motion=nx_ui_pref_read_switch("lut-hud-motion",1);
     feature_hud_auto_hide=nx_ui_pref_read_switch("lut-hud-auto-hide",1);
     feature_panel_preview=nx_ui_pref_read_switch("lut-panel-preview",0);
+    feature_lut_keep_awake=nx_ui_pref_read_switch("lut-keep-awake",1);
     feature_view_grid=feature_saved_value("view-grid",0);
     if(feature_view_grid<0||feature_view_grid>2)feature_view_grid=0;
     feature_view_mask=feature_saved_value("view-mask",0);
@@ -1096,6 +1115,12 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_begin(mfw_preview,row,feature_panel_preview);
         feature_popup_add("关","lut-panel-preview-0");
         feature_popup_add("开","lut-panel-preview-1");
+        return 1;
+    }
+    if(!strcmp(action,"lut-keep-awake")){
+        feature_popup_begin(mfw_preview,row,feature_lut_keep_awake);
+        feature_popup_add("关","lut-keep-awake-off");
+        feature_popup_add("开","lut-keep-awake-on");
         return 1;
     }
     if(!strcmp(action,"lut-hud-theme")){
@@ -1225,7 +1250,8 @@ static int feature_popup_open_for(const char *action,int row) {
     }
     if(!strcmp(action,"remote-auth-on")||!strcmp(action,"remote-auth-off")){
         feature_popup_begin(mfw_preview,row,!strcmp(action,"remote-auth-on")?0:1);
-        feature_popup_add("关","remote-auth-off");
+        if(feature_auth_pairing){feature_popup_current=-1;feature_popup_selected=1;}
+        feature_popup_add("关 · 免登录","remote-auth-off");
         feature_popup_add("开","remote-auth-on");
         return 1;
     }
@@ -1406,7 +1432,7 @@ static int texture_current_look(char *key,size_t size) {
     char path[512];int strength;
     if(!lut_hud_read_runtime(path,sizeof path,&strength)){
         if(access("/var/run/nx300m-lut-selection",F_OK)==0)return -1;
-        snprintf(key,size,"identity");return 0;
+        return 0;
     }
     const char *data=nx_ui_data_root();
     size_t len=strlen(data);
@@ -1419,6 +1445,7 @@ static int texture_current_look(char *key,size_t size) {
     return nx_tex_look(data,id,key)?1:-1;
 }
 static void feature_page(int page_id) {
+    memset(feature_auth_key,0,sizeof feature_auth_key);
     mfw_preview=page_id;feature_snapshot();item_count=0;mfw_selected=0;menu=1;mfw_services=1;mfw_quick=0;
     mfw_status[0]=status[0]=0;
     /* Every page rebuild drops a popup that belonged to the previous rows;
@@ -1485,17 +1512,21 @@ static void feature_page(int page_id) {
             char flag[NXUI_PATH];snprintf(flag,sizeof flag,"%s/DISABLED",nx_ui_data_root());
             feature_add("开机自动启用 MOD",access(flag,F_OK)?"disable-autostart":"enable-autostart",access(flag,F_OK)?"开":"关",1);
         }
-        snprintf(value,sizeof value,"%d fps",feature_saved_fps);
-        feature_add("LUT 取景帧率","lut-fps-menu",value,1);
+        int applied_lut=access("/var/run/nx300m-lut-selection",F_OK)==0;
+        if(applied_lut){
+            snprintf(value,sizeof value,"%d fps",feature_saved_fps);
+            feature_add("LUT 取景帧率","lut-fps-menu",value,1);
+        }
         feature_add("LUT 界面布局","lut-hud-layout",
             feature_saved_layout==0?"全屏":feature_saved_layout==1?"悬浮":"全屏轮播",1);
+        feature_add("LUT 面板防息屏","lut-keep-awake",feature_lut_keep_awake?"开":"关",1);
         if(feature_saved_layout==1){
             feature_add("悬浮界面主题","lut-hud-theme",feature_hud_theme_names[feature_hud_theme],1);
             if(feature_hud_theme){
                 feature_add("轮播动效","lut-hud-motion",feature_hud_motion?"开":"关",1);
                 feature_add("卡片自动收起","lut-hud-auto-hide",feature_hud_auto_hide?"开":"关",1);
             }
-            feature_add("仅面板内预览","lut-panel-preview",feature_panel_preview?"开":"关",1);
+            if(applied_lut)feature_add("仅面板内预览","lut-panel-preview",feature_panel_preview?"开":"关",1);
         }else if(feature_saved_layout==0){
             feature_add("参考样图","lut-reference-sample",feature_reference_sample?"开":"关",1);
         }
@@ -1526,8 +1557,12 @@ static void feature_page(int page_id) {
             feature_back_focus_state==1?"开":
             feature_back_focus_state==0?"关":"未确认",
             feature_back_focus_available);
-        feature_add("取景辅助","view-assist","",1);
-        feature_add("柔光与颗粒","texture","",1);
+        {char flag[NXUI_PATH];
+         if(snprintf(flag,sizeof flag,"%s/VIEW_ASSIST_DISABLED",nx_ui_data_root())<(int)sizeof flag&&access(flag,F_OK))
+             feature_add("取景辅助","view-assist","",1);}
+        {int tex_on=nx_tex_enabled(nx_ui_data_root());
+         feature_add("柔光与颗粒（实验）","texture-master",tex_on?"开":"关",1);
+         if(tex_on&&applied_lut)feature_add("调整柔光与颗粒","texture","",1);}
         feature_add("间隔拍摄","interval","",1);
         feature_add("拍摄优化","capture-options","",1);
         feature_add("系统调试与状态","debug","",1);
@@ -1556,31 +1591,42 @@ static void feature_page(int page_id) {
             feature_hotspot_open?"关 · 开放网络":"开",1);
         feature_add("网络信息","network-info","",1);
         /* 连接鉴权 state combines the persisted flag with the runtime's own
-         * publication (.state/remote-auth.status = on/off/failed, rewritten by
+         * publication (remote-auth.status = pairing/on/off/failed, rewritten by
          * the daemon after every load and reload). A flag the daemon has not
          * confirmed shows 待确认 instead of pretending the toggle already
          * applies — e.g. the service is down or the fsync was unconfirmed.
          * Damaged or non-regular files show 配置异常: the daemon fails closed
          * and rejects outside connections until the config is repaired. */
         char auth_path[NXUI_PATH],auth_status_path[NXUI_PATH];
+        char auth_runtime[NXUI_PATH],auth_state[NXUI_PATH];
+        const char *auth_root=mfw_control_root(auth_runtime,auth_state);
         snprintf(auth_path,sizeof auth_path,"%s/.state/remote-auth.enabled",nx_ui_data_root());
-        snprintf(auth_status_path,sizeof auth_status_path,"%s/.state/remote-auth.status",nx_ui_data_root());
+        /* The preference belongs to the card. The daemon confirms it in
+         * the same runtime STATE directory used by panel-actions. */
+        const char *auth_dir=auth_state[0]?auth_state:getenv("NX_STATE_DIR");
+        int status_len=auth_dir&&*auth_dir?
+            snprintf(auth_status_path,sizeof auth_status_path,"%s/remote-auth.status",auth_dir):
+            snprintf(auth_status_path,sizeof auth_status_path,"%s/.state/remote-auth.status",
+                     auth_root?auth_root:nx_ui_data_root());
         char auth_mode[8]="0\n",auth_status[16]="";
         int auth_bad=0,auth_saved_on=0;
+        feature_auth_pairing=0;
         extern int __fxstat(int,int,struct stat *);   /* glibc 2.13 strict-c99: fstat has no plain symbol */
-        int auth_fd=open(auth_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        int auth_fd=open(auth_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
         if(auth_fd>=0){
             struct stat auth_st;
             ssize_t auth_n=-1;
             if(!__fxstat(3,auth_fd,&auth_st)&&S_ISREG(auth_st.st_mode)&&auth_st.st_size>0&&auth_st.st_size<(off_t)sizeof auth_mode)
                 auth_n=read(auth_fd,auth_mode,sizeof auth_mode-1);
-            if(auth_n>0){auth_mode[auth_n]=0;
+            if(auth_n==2&&auth_st.st_size==2){auth_mode[auth_n]=0;
                 if(!strcmp(auth_mode,"1\n"))auth_saved_on=1;
                 else if(strcmp(auth_mode,"0\n"))auth_bad=1;
             }else{auth_bad=1;strcpy(auth_mode,"0\n");}
             close(auth_fd);
-        }else if(errno!=ENOENT)auth_bad=1;
-        auth_fd=open(auth_status_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        }else if(errno==ENOENT)feature_auth_pairing=1;
+        else auth_bad=1;
+        auth_fd=status_len>0&&status_len<(int)sizeof auth_status_path?
+            open(auth_status_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK):-1;
         if(auth_fd>=0){
             struct stat auth_st;
             ssize_t auth_n=-1;
@@ -1594,6 +1640,7 @@ static void feature_page(int page_id) {
         int auth_confirmed=auth_saved_on?!strcmp(auth_status,"on"):!strcmp(auth_status,"off");
         int open_network=feature_hotspot_open||(hotspot_on&&feature_hotspot_live_open);
         const char *auth_value=auth_bad||auth_runtime_failed?"配置异常":
+            feature_auth_pairing?(!strcmp(auth_status,"pairing")?"未配对":"未配对 · 待确认"):
             auth_saved_on?auth_confirmed?"开":"开 · 待确认":
             open_network?"关 · 建议开启":
             auth_confirmed?"关 · 兼容旧版":"关 · 待确认";
@@ -1639,18 +1686,24 @@ static void feature_page(int page_id) {
          * entering only scans DCIM, it decodes nothing yet. */
         srw_page_init();
     }else if(page_id==15){
-        feature_tex_selected=texture_current_look(feature_tex_look,sizeof feature_tex_look);
-        if(feature_tex_selected<0||nx_tex_read(nx_ui_data_root(),feature_tex_look,&feature_tex_fx)<0){
-            feature_add("无法读取当前风格","unavailable","",0);
+        if(!nx_tex_enabled(nx_ui_data_root())){
+            feature_add("柔光与颗粒（实验）未开启","unavailable","",0);
         }else{
-            feature_add("当前风格","unavailable",feature_tex_selected?feature_tex_look:"原厂",0);
-            for(int i=0;i<TEX_FIELDS;i++){
-                char cmd[32];snprintf(cmd,sizeof cmd,"texture-field-%d",i);
-                tex_format(value,sizeof value,i,tex_value(feature_tex_fx,i));
-                feature_add(tex_labels[i],cmd,*value?value:"自定",1);
+            feature_tex_selected=texture_current_look(feature_tex_look,sizeof feature_tex_look);
+            if(!feature_tex_selected){
+                feature_add("请先应用 LUT","unavailable","",0);
+            }else if(feature_tex_selected<0||nx_tex_read_raw(nx_ui_data_root(),feature_tex_look,&feature_tex_fx)<0){
+                feature_add("无法读取当前风格","unavailable","",0);
+            }else{
+                feature_add("当前风格","unavailable",feature_tex_look,0);
+                for(int i=0;i<TEX_FIELDS;i++){
+                    char cmd[32];snprintf(cmd,sizeof cmd,"texture-field-%d",i);
+                    tex_format(value,sizeof value,i,tex_value(feature_tex_fx,i));
+                    feature_add(tex_labels[i],cmd,*value?value:"自定",1);
+                }
+                feature_add("重置质感","texture-reset","",feature_tex_fx!=0);
+                feature_add("另存 JPEG","texture-files","",nx_tex_active(feature_tex_fx));
             }
-            feature_add("重置质感","texture-reset","",feature_tex_fx!=0);
-            feature_add("另存 JPEG","texture-files","",nx_tex_active(feature_tex_fx));
         }
     }else if(page_id==16){
         texture_list_jpegs();
@@ -1745,7 +1798,25 @@ static void feature_page(int page_id) {
     resize_panel();dirty=1;
 }
 static int feature_action(const char *action) {
+    if(!strcmp(action,"texture-master")){
+        int cur=nx_tex_enabled(nx_ui_data_root());
+        feature_popup_begin(5,mfw_selected,cur);
+        feature_popup_add("关","texture-master-0");
+        feature_popup_add("开","texture-master-1");
+        return 1;
+    }
+    if(!strcmp(action,"texture-master-0")||!strcmp(action,"texture-master-1")){
+        if(!feature_popup_applying||mfw_readonly)return 1;
+        int on=action[15]=='1';
+        if(!nx_ui_pref_write("texture-enabled",on?"1\n":"0\n")){message("保存失败");return 1;}
+        int needs_sync=access("/var/run/nx300m-lut-selection",F_OK)==0;
+        int synced=!needs_sync||start_mfw_action("texture-sync");
+        feature_page(5);
+        message(synced?(on?"已开启实验性柔光与颗粒":"已关闭柔光与颗粒"):(on?"已开启 · 同步失败":"已关闭 · 同步失败"));
+        return 1;
+    }
     if(!strcmp(action,"texture")){
+        if(!nx_tex_enabled(nx_ui_data_root())){message("请先开启柔光与颗粒（实验）");return 1;}
         texture_from_home=mfw_preview==0;
         feature_page(15);return 1;
     }
@@ -1966,7 +2037,7 @@ static int feature_action(const char *action) {
     if(!feature_popup_applying&&
        (!strcmp(action,"lut-fps-menu")||!strcmp(action,"lut-hud-layout")||!strcmp(action,"lut-hud-motion")||
        !strcmp(action,"lut-hud-theme")||!strcmp(action,"lut-hud-auto-hide")||!strcmp(action,"lut-panel-preview")||
-       !strcmp(action,"lut-reference-sample")||
+       !strcmp(action,"lut-reference-sample")||!strcmp(action,"lut-keep-awake")||
        !strcmp(action,"fw-mode-lock")||!strcmp(action,"dial-boot")||!strcmp(action,"fw-animation")||
        !strcmp(action,"fw-mode")||!strcmp(action,"fw-auto-iso")||
        !strcmp(action,"fw-auto-iso-max")||
@@ -2055,6 +2126,13 @@ static int feature_action(const char *action) {
             if(!nx_ui_pref_write("lut-panel-preview","0\n")){message("保存失败");return 1;}
             feature_page(5);
         }
+        return 1;
+    }
+    if(!strcmp(action,"lut-keep-awake-off")||!strcmp(action,"lut-keep-awake-on")){
+        if(mfw_readonly)return 1;
+        int enabled=!strcmp(action,"lut-keep-awake-on");
+        if(!nx_ui_pref_write("lut-keep-awake",enabled?"1\n":"0\n")){message("保存失败");return 1;}
+        feature_page(5);
         return 1;
     }
     if(!strcmp(action,"lut-hud-theme-0")||!strcmp(action,"lut-hud-theme-1")||!strcmp(action,"lut-hud-theme-2")){

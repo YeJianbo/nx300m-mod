@@ -4,8 +4,10 @@
 # Duty cycle comes from the on-camera shutter helper (interval_shutter):
 # S1 (Super_L) down -> AF wait -> S2 (Super_R) down -> S2 up -> S1 up.
 # Delivery by XTest is logged as delivered, never as saved. A shot counts
-# as saved only when a new media file appears, its size is stable across
-# two polls, and the stock capture-busy bit (helper `status`) is clear.
+# as saved only when the same valid photo path (JPEG/SRW, temp/hidden
+# files excluded) is seen with the same positive integer size on two
+# consecutive polls and the camera body is idle (status ok, ui=1, busy
+# bit clear, not recording, preview ok, no key held).
 # Before slot 1 the daemon waits (bounded, stoppable, screen lit)
 # for a genuinely idle viewfinder with correct stock focus and no
 # held key, because the MOD panel returns focus only after `start`
@@ -201,17 +203,174 @@ card_free_ok() {
     case ${_avail:-} in *[!0-9]*|'') return 0 ;; esac
     [ "$_avail" -ge "$MIN_FREE_KB" ]
 }
-media_snapshot() {
-    # Sorted path list; empty when media root unavailable. Paths only:
-    # the NR==FNR awk idiom breaks on an empty baseline file, so new-file
-    # detection below keys on FILENAME instead (empty-safe).
-    _root=$1
-    [ -d "$_root" ] || return 0
-    find "$_root" -type f 2>/dev/null | LC_ALL=C sort
+media_filter_photos() {
+    # Valid still-photo file names from newline paths on stdin. Regular
+    # files come from find; here drop hidden names and anything that is
+    # not JPEG/RAW, so temp/partial files (.tmp/.part/other) never count.
+    awk '
+        {
+            base = $0
+            sub(/^.*\//, "", base)
+            if (base == "" || base ~ /^\./) next
+            low = tolower(base)
+            if (low !~ /\.(jpg|jpeg|srw)$/) next
+            print $0
+        }'
 }
-first_new_path() {
-    # $1 before-snapshot $2 after-snapshot: first path only in $2.
-    awk 'FILENAME==ARGV[1] {seen[$0]=1; next} !($0 in seen) {print; exit}' "$1" "$2"
+media_is_photo_path() {
+    # $1 path: same filename rule as media_filter_photos.
+    _ipb=${1##*/}
+    case $_ipb in ''|.*) return 1 ;; esac
+    case $_ipb in
+        *.[Jj][Pp][Gg]|*.[Jj][Pp][Ee][Gg]|*.[Ss][Rr][Ww]) return 0 ;;
+    esac
+    return 1
+}
+media_dir_photos() {
+    # $1 directory: valid photo regular files directly inside it, in
+    # find order (no recursion below the directory, no sort).
+    [ -d "$1" ] || return 0
+    find "$1" -maxdepth 1 -type f 2>/dev/null | media_filter_photos
+}
+media_capture_dir() {
+    # $1 directory $2 output file: atomically capture the valid photo
+    # paths directly in $1. Fails closed with nonzero on scan/filter/
+    # write/mv failure so callers never treat a partial/empty baseline
+    # as proof that files are new. Existing output is replaced only on
+    # complete success.
+    _cdir=$1
+    _cout=$2
+    _craw="$_cout.raw.$$"
+    _ctmp="$_cout.tmp.$$"
+    [ -d "$_cdir" ] || return 1
+    [ -d "$_cout" ] && return 1
+    rm -f "$_craw" "$_ctmp" 2>/dev/null || :
+    if ! find "$_cdir" -maxdepth 1 -type f 2>/dev/null > "$_craw"; then
+        rm -f "$_craw" "$_ctmp" 2>/dev/null || :
+        return 1
+    fi
+    if ! media_filter_photos < "$_craw" > "$_ctmp"; then
+        rm -f "$_craw" "$_ctmp" 2>/dev/null || :
+        return 1
+    fi
+    rm -f "$_craw" 2>/dev/null || :
+    [ -f "$_ctmp" ] || return 1
+    if ! mv "$_ctmp" "$_cout" 2>/dev/null; then
+        rm -f "$_ctmp" 2>/dev/null || :
+        return 1
+    fi
+    return 0
+}
+media_subdirs() {
+    # $1 media root: immediate subdirectories only (stock per-folder layout).
+    # Uses a temp file rather than a pipeline so a failing find is not
+    # mistaken for "no subdirectories".
+    _msdir=$1
+    [ -d "$_msdir" ] || return 0
+    _mstmp="$RT/.media-subdirs.$$"
+    rm -f "$_mstmp" 2>/dev/null || :
+    if ! find "$_msdir" -maxdepth 1 -type d 2>/dev/null > "$_mstmp"; then
+        rm -f "$_mstmp" 2>/dev/null || :
+        return 1
+    fi
+    if ! awk -v root="$_msdir" '$0 != root' "$_mstmp"; then
+        rm -f "$_mstmp" 2>/dev/null || :
+        return 1
+    fi
+    rm -f "$_mstmp" 2>/dev/null || :
+    return 0
+}
+media_dirs_capture() {
+    # $1 media root $2 output: complete immediate dir list including root.
+    # Only a successful find+rename publishes the file.
+    _mdroot=$1
+    _mdout=$2
+    _mdraw="$_mdout.raw.$$"
+    [ -d "$_mdroot" ] || return 1
+    [ -d "$_mdout" ] && return 1
+    rm -f "$_mdraw" 2>/dev/null || :
+    if ! find "$_mdroot" -maxdepth 1 -type d 2>/dev/null > "$_mdraw"; then
+        rm -f "$_mdraw" 2>/dev/null || :
+        return 1
+    fi
+    [ -f "$_mdraw" ] || { rm -f "$_mdraw" 2>/dev/null || :; return 1; }
+    if ! mv "$_mdraw" "$_mdout" 2>/dev/null; then
+        rm -f "$_mdraw" 2>/dev/null || :
+        return 1
+    fi
+    return 0
+}
+media_dir_known() {
+    # $1 dir. rc 0: known existing folder; rc 1: list read OK and dir
+    # definitely absent (new folder); rc 2: list unavailable/unreadable
+    # (callers must treat the dir as existing and re-capture baseline).
+    # Require a non-empty complete list containing the media root; a
+    # failed/partial awk read can never be mistaken for "new".
+    _mdk=$1
+    [ "${_dirs_ok:-0}" = 1 ] || return 2
+    [ -n "${D_MEDIA:-}" ] || return 2
+    [ -s "$RT/dirs.txt" ] && [ -r "$RT/dirs.txt" ] || return 2
+    _mdout=$(awk -v d="$_mdk" -v root="$D_MEDIA" '
+        $0 == root { has_root = 1 }
+        $0 == d { found = 1 }
+        END {
+            if (!has_root) exit 3
+            print (found ? "known" : "new")
+        }' "$RT/dirs.txt" 2>/dev/null)
+    _krc=$?
+    [ "$_krc" = 0 ] || return 2
+    [ "$_mdout" = known ] && return 0
+    [ "$_mdout" = new ] && return 1
+    return 2
+}
+media_dir_sig() {
+    # Cheap change signature for a directory: mtime/ctime/size. Empty on
+    # stat failure so callers fall back to a bounded rescan, never a miss.
+    stat -c '%y|%z|%s' "$1" 2>/dev/null || :
+}
+media_pick_dir() {
+    # $1 media root -> current shooting directory. The stock firmware
+    # keeps photos in per-folder dirs one level below DCIM; pick the most
+    # recently modified subdir, or the root itself when it directly holds
+    # photos (flat/mock roots). Never choose an empty subdir over root
+    # direct photos when root is the flat layout.
+    _pdr=$1
+    [ -d "$_pdr" ] || { printf '%s\n' "$_pdr"; return 0; }
+    _pdsubs=$(media_subdirs "$_pdr")
+    if [ -z "$_pdsubs" ]; then
+        printf '%s\n' "$_pdr"
+        return 0
+    fi
+    _pdbest= _pdbest_m=-1
+    if [ -n "$(media_dir_photos "$_pdr" | head -n 1)" ]; then
+        _pdbest=$_pdr
+        _pdbest_m=$(stat -c '%Y' "$_pdr" 2>/dev/null) || _pdbest_m=0
+        case $_pdbest_m in ''|*[!0-9]*) _pdbest_m=0 ;; esac
+    fi
+    while IFS= read -r _pdsd; do
+        [ -n "$_pdsd" ] || continue
+        _pdm=$(stat -c '%Y' "$_pdsd" 2>/dev/null) || _pdm=0
+        case $_pdm in ''|*[!0-9]*) _pdm=0 ;; esac
+        _pdtake=0
+        if [ -z "$_pdbest" ] || [ "$_pdm" -gt "$_pdbest_m" ]; then
+            _pdtake=1
+        elif [ "$_pdm" -eq "$_pdbest_m" ] && [ -n "$_pdbest" ] && \
+             awk -v a="$_pdsd" -v b="$_pdbest" 'BEGIN { exit !(a > b) }'; then
+            _pdtake=1
+        fi
+        if [ "$_pdtake" = 1 ]; then
+            _pdbest=$_pdsd
+            _pdbest_m=$_pdm
+        fi
+    done <<EOF
+$_pdsubs
+EOF
+    [ -n "$_pdbest" ] || _pdbest=$_pdr
+    printf '%s\n' "$_pdbest"
+}
+media_new_from() {
+    # $1 baseline $2 current $3 output: paths in current not in baseline.
+    awk 'FILENAME==ARGV[1] {seen[$0]=1; next} !($0 in seen) {print}' "$1" "$2" > "$3"
 }
 
 # ---------------- daemon (run) ----------------
@@ -668,6 +827,19 @@ helper_status() {
     case $_out in 'status ok=1'*) printf '%s\n' "$_out"; return 0 ;; esac
     return 1
 }
+status_is_idle() {
+    # $1 full helper status line: camera body idle (ui=1, busy bit
+    # clear, not recording, preview ok, no shutter key held). Any
+    # missing/unknown token fails closed.
+    case " $1 " in *' status ok=1 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' ui_state=1 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' busy_bit=0 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' recording=0 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' preview_ok=1 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' s1_held=0 '*) ;; *) return 1 ;; esac
+    case " $1 " in *' s2_held=0 '*) ;; *) return 1 ;; esac
+    return 0
+}
 run_daemon() {
     _cfgfile=$1
     KEY= VAL=
@@ -898,7 +1070,24 @@ run_daemon() {
     _slot_due=$(( $(mono_cs) + D_DELAY * 100 ))
     D_DUE_CS=$_slot_due
     _first_slot=1
-    media_snapshot "$D_MEDIA" > "$RT/before.txt"
+    # Watch only the current shooting directory (one level below the
+    # stock DCIM layout; the root itself for flat/mock media roots).
+    # The unsorted baseline is maintained incrementally per shot; a
+    # full recursive find+sort on every settle poll is avoided.
+    _media_dir=$(media_pick_dir "$D_MEDIA")
+    _media_sig=$(media_dir_sig "$_media_dir")
+    _media_root_sig=$(media_dir_sig "$D_MEDIA")
+    rm -f "$RT/dirs.txt" 2>/dev/null || :
+    if media_dirs_capture "$D_MEDIA" "$RT/dirs.txt"; then
+        _dirs_ok=1
+    else
+        _dirs_ok=0
+    fi
+    if media_capture_dir "$_media_dir" "$RT/before.txt"; then
+        _media_base_ok=1
+    else
+        _media_base_ok=0
+    fi
     while :; do
         if [ "$D_COUNT" != 0 ] && [ "$D_DONE" -ge "$D_COUNT" ]; then
             D_REASON=done
@@ -962,11 +1151,56 @@ run_daemon() {
             break
         fi
 
-        media_snapshot "$D_MEDIA" > "$RT/before.txt"
+        # Refresh the watched-dir baseline only when the directory or
+        # the media root signature actually changed since the last
+        # scan (external writes / new stock folder), or when a previous
+        # baseline capture failed. Normally the baseline was updated
+        # incrementally after the previous shot, so the tap path pays
+        # only one stat, never a directory scan.
+        _media_refresh=0
+        if [ "$D_MEDIA" != "$_media_dir" ]; then
+            _rsig_pre=$(media_dir_sig "$D_MEDIA")
+            if [ -z "$_media_root_sig" ] || [ "$_rsig_pre" != "$_media_root_sig" ]; then
+                _newdir_pre=$(media_pick_dir "$D_MEDIA")
+                if [ -n "$_newdir_pre" ] && [ "$_newdir_pre" != "$_media_dir" ]; then
+                    _media_dir=$_newdir_pre
+                    media_dir_known "$_newdir_pre"
+                    _krc=$?
+                    if [ "$_krc" = 1 ]; then
+                        printf '%s\n' "$_newdir_pre" >> "$RT/dirs.txt" 2>/dev/null || _dirs_ok=0
+                    fi
+                    _media_refresh=1
+                fi
+                _media_root_sig=$_rsig_pre
+            fi
+        fi
+        _pre_sig=$(media_dir_sig "$_media_dir")
+        if [ -z "$_media_sig" ] || [ "$_media_sig" != "$_pre_sig" ]; then
+            _media_refresh=1
+        fi
+        if [ "$_media_base_ok" != 1 ]; then
+            _media_refresh=1
+        fi
+        if [ "$_media_refresh" = 1 ]; then
+            _media_sig=$_pre_sig
+            if media_capture_dir "$_media_dir" "$RT/before.txt"; then
+                _media_base_ok=1
+            else
+                _media_base_ok=0
+            fi
+        fi
+        if [ "$_media_base_ok" != 1 ]; then
+            D_SKIP=$((D_SKIP + 1))
+            log "skip slot=$((D_DONE + 1)) reason=media-baseline"
+            D_DONE=$((D_DONE + 1))
+            _slot_due=$((_slot_due + D_INTERVAL * 100))
+            daemon_status waiting
+            continue
+        fi
         # Final pre-key gate: a stop/TERM that landed at any point
-        # during helper_status, battery/card checks, or the full
-        # media scan above (D_CHILD still empty, nothing pressed
-        # yet by this slot) must prevent this tap entirely.
+        # during helper_status, battery/card checks, or the baseline
+        # check above (D_CHILD still empty, nothing pressed yet by this
+        # slot) must prevent this tap entirely.
         daemon_stop_pending && break
         # Snapshot this owner's pressed ledger entries before the
         # tap: only an entry that newly appears at ":p" after an
@@ -1023,32 +1257,157 @@ run_daemon() {
             daemon_status waiting
             continue
         fi
-        # Confirm by new stable file (+ busy bit clear when readable).
+        # Confirm by the same valid photo path seen with the same
+        # positive integer size on two consecutive idle polls. The
+        # current shooting directory is watched by its cheap signature;
+        # a changed directory is rescanned (one level, unsorted) and a
+        # bounded baseline-difference rescan runs every 2 s even when
+        # the signature is unchanged (exFAT directory mtime can have a
+        # 2 s granularity). Touching an old file never makes it new:
+        # membership is always judged against the captured baseline.
+        # While a candidate is pending only its own size is re-read.
         _deadline=$(( $(mono_cs) + D_SETTLE * 100 ))
         _confirmed=0
-        _prev_size=
+        _cand_path=
+        _cand_size=
+        _need_scan=0
+        _fallback_at=$(( $(mono_cs) + 200 ))
+        _new_log_ok=0
+        if printf '' > "$RT/new.txt" 2>/dev/null; then
+            _new_log_ok=1
+        fi
         while [ "$(mono_cs)" -lt "$_deadline" ] && [ "$D_STOP" = 0 ]; do
             sleep 1 2>/dev/null || sleep 1
             if [ $(( $(mono_cs) - D_LAST_RENEW_CS )) -ge 1500 ]; then
                 power_call renew "$D_HOLDER" 60 $$ || :
                 D_LAST_RENEW_CS=$(mono_cs)
             fi
-            media_snapshot "$D_MEDIA" > "$RT/after.txt"
-            _newp=$(first_new_path "$RT/before.txt" "$RT/after.txt")
-            if [ -n "$_newp" ]; then
-                _size=$(wc -c < "$_newp" 2>/dev/null || echo -1)
-                _st2=$(helper_status) || _st2=
-                case $_st2 in
-                    'status ok=1'*' busy_bit=0 '*)
-                        if [ -n "$_size" ] && [ "$_size" = "${_prev_size:-}" ] && [ "$_size" != 0 ]; then
-                            _confirmed=1
-                            break
+            _st2=$(helper_status) || _st2=
+            _body_idle=0
+            status_is_idle "$_st2" && _body_idle=1
+            _need_scan=0
+            if [ -n "$_cand_path" ]; then
+                if [ ! -f "$_cand_path" ] || ! media_is_photo_path "$_cand_path"; then
+                    _cand_path=
+                    _cand_size=
+                    _need_scan=1
+                else
+                    _size=$(stat -c '%s' "$_cand_path" 2>/dev/null) || _size=
+                    case $_size in ''|*[!0-9]*|0) _size= ;; esac
+                    if [ -z "$_size" ]; then
+                        # Read failed or zero length: never confirm; a
+                        # later successful read starts a fresh window.
+                        _cand_size=
+                    elif [ "$_body_idle" = 1 ] && [ -n "$_cand_size" ] && \
+                         [ "$_size" = "$_cand_size" ]; then
+                        _confirmed=1
+                        break
+                    elif [ "$_body_idle" = 1 ]; then
+                        _cand_size=$_size
+                    else
+                        _cand_size=
+                    fi
+                fi
+            fi
+            if [ "$_confirmed" = 0 ] && [ -z "$_cand_path" ]; then
+                _scan_now=0
+                if [ "$_need_scan" = 1 ]; then _scan_now=1; fi
+                if [ "$D_MEDIA" != "$_media_dir" ]; then
+                    _rsig=$(media_dir_sig "$D_MEDIA")
+                    if [ -z "$_media_root_sig" ] || [ "$_rsig" != "$_media_root_sig" ]; then
+                        _newdir=$(media_pick_dir "$D_MEDIA")
+                        if [ -n "$_newdir" ] && [ "$_newdir" != "$_media_dir" ]; then
+                            _media_dir=$_newdir
+                            _media_sig=$(media_dir_sig "$_media_dir")
+                            media_dir_known "$_newdir"
+                            _krc=$?
+                            if [ "$_krc" = 1 ]; then
+                                # Brand-new folder: nothing in it predates the shot.
+                                if printf '' > "$RT/before.txt" 2>/dev/null; then
+                                    _media_base_ok=1
+                                else
+                                    _media_base_ok=0
+                                fi
+                                printf '%s\n' "$_newdir" >> "$RT/dirs.txt" 2>/dev/null || _dirs_ok=0
+                            else
+                                # Existing folder (or dir list unreadable):
+                                # snapshot its old files as baseline first, so
+                                # old photos can never be reported as this
+                                # shot; only later additions can confirm.
+                                if media_capture_dir "$_media_dir" "$RT/before.txt"; then
+                                    _media_base_ok=1
+                                else
+                                    _media_base_ok=0
+                                fi
+                            fi
+                            _scan_now=1
                         fi
-                        _prev_size=$_size ;;
-                    *) _prev_size= ;;
-                esac
+                        _media_root_sig=$_rsig
+                    fi
+                fi
+                _asig=$(media_dir_sig "$_media_dir")
+                if [ -z "$_media_sig" ] || [ "$_asig" != "$_media_sig" ]; then
+                    _scan_now=1
+                fi
+                if [ "$_scan_now" = 0 ] && [ "$(mono_cs)" -ge "$_fallback_at" ]; then
+                    _scan_now=1
+                    _fallback_at=$(( $(mono_cs) + 200 ))
+                fi
+                if [ "$_scan_now" = 1 ]; then
+                    if [ "$_media_base_ok" != 1 ]; then
+                        # Baseline unavailable: never confirm against an
+                        # unknown/partial baseline. Re-establish it from the
+                        # current listing (this can swallow this shot's file,
+                        # leaving it honestly unconfirmed).
+                        _media_sig=$(media_dir_sig "$_media_dir")
+                        if media_capture_dir "$_media_dir" "$RT/before.txt"; then
+                            _media_base_ok=1
+                        fi
+                    else
+                        _asig=$(media_dir_sig "$_media_dir")
+                        _media_sig=$_asig
+                        if media_capture_dir "$_media_dir" "$RT/after.txt"; then
+                            if media_new_from "$RT/before.txt" "$RT/after.txt" "$RT/new1.txt"; then
+                                if [ -s "$RT/new1.txt" ]; then
+                                    if [ "$_new_log_ok" = 1 ]; then
+                                        cat "$RT/new1.txt" >> "$RT/new.txt" 2>/dev/null || _new_log_ok=0
+                                    fi
+                                    _cand_path=$(head -n 1 "$RT/new1.txt")
+                                fi
+                            fi
+                        fi
+                    fi
+                fi
+                if [ -n "$_cand_path" ]; then
+                    if [ -f "$_cand_path" ] && media_is_photo_path "$_cand_path"; then
+                        _size=$(stat -c '%s' "$_cand_path" 2>/dev/null) || _size=
+                        case $_size in ''|*[!0-9]*|0) _size= ;; esac
+                        if [ -n "$_size" ] && [ "$_body_idle" = 1 ]; then
+                            _cand_size=$_size
+                        fi
+                    else
+                        _cand_path=
+                        _cand_size=
+                    fi
+                fi
             fi
         done
+        # Keep the watched-dir baseline in step with everything this
+        # shot added (unique, unsorted); any later directory change is
+        # detected by the signature check before the next tap. A failed
+        # truncate/append/update forces a fresh capture (or a safe skip)
+        # before the next tap instead of trusting a partial baseline.
+        if [ "$_new_log_ok" != 1 ]; then
+            _media_base_ok=0
+        elif [ -s "$RT/new.txt" ]; then
+            if [ ! -f "$RT/before.txt" ] || [ ! -r "$RT/before.txt" ] || \
+               ! awk '!seen[$0]++' "$RT/before.txt" "$RT/new.txt" > "$RT/before.tmp" 2>/dev/null || \
+               [ ! -f "$RT/before.tmp" ] || \
+               ! mv "$RT/before.tmp" "$RT/before.txt" 2>/dev/null; then
+                _media_base_ok=0
+                rm -f "$RT/before.tmp" 2>/dev/null || :
+            fi
+        fi
         if [ "$_confirmed" = 1 ]; then
             D_OK=$((D_OK + 1))
             log "shot slot=$((D_DONE + 1)) saved size=$_size"

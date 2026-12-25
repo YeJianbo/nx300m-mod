@@ -69,6 +69,12 @@ consume_marker() {
     mv "$STATE/control-receipts/$1.pending-copy" "$STATE/control-receipts/$1.copy"
     mv "$STATE/control-receipts/$1.pending-id" "$STATE/control-receipts/$1.id"
 }
+snapshot_matches_source() {
+    [ -f "$STATE/verify.snapshot" ] || return 1
+    { IFS= read -r snap_root && IFS= read -r snap_source; } < "$STATE/verify.snapshot" || return 1
+    [ "$snap_root" = "manifest root=$SOURCE" ] &&
+        [ "$snap_source" = "manifest source_id=$SOURCE_ID" ]
+}
 
 stage=
 file_list=
@@ -273,7 +279,7 @@ if [ "$deferred" -eq 1 ]; then
         validate_relative "$relative" || fail 'invalid runtime file list entry'
         set -- "$@" "$SOURCE/$relative"
     done < "$stage/runtime-files.list"
-    printf 'manifest root=%s\n' "$SOURCE" > "$deferred_manifest" || fail 'cannot record deferred manifest snapshot'
+    printf 'manifest root=%s\nmanifest source_id=%s\n' "$SOURCE" "$SOURCE_ID" > "$deferred_manifest" || fail 'cannot record deferred manifest snapshot'
     if [ "$#" -gt 0 ]; then
         stat -c '%n:%s:%Y' "$@" >> "$deferred_manifest" || fail 'cannot stat deferred manifest files'
     fi
@@ -317,6 +323,7 @@ if [ "$run" -eq 1 ]; then
     fn_note 'ram run launching services'
     /bin/sh "$ROOT/mfw-services.sh" </dev/null >> "$STATE/mfw-entry.log" 2>&1 6>&-
     result=$?
+    unset NX300M_RESTART_PENDING
     fn_note "ram run services exit=$result"
     set -e
     if [ "$result" -eq 0 ] && [ -e "$STATE/control-receipts/TRACE_HTTP.pending-id" ] && [ ! -e "$ROOT/TRACE_HTTP" ]; then
@@ -339,7 +346,6 @@ exec 6> "$RAM/stage.lock"
 flock -n 6 || { fn_note 'ram stage exit: staging lock busy'; exit 0; }
 [ ! -e "$SOURCE/DISABLED" ] || { fn_note 'ram stage exit: DISABLED marker'; exit 0; }
 [ -s "$SOURCE/runtime-files.list" ] && [ ! -L "$SOURCE/runtime-files.list" ] || fail 'runtime file list is unavailable'
-stage=$(mktemp -d "$RAM/stage.XXXXXX") || fail 'cannot allocate RAM staging directory'
 # A failed copy, process-ownership refusal or full tmpfs must not leave a new
 # full resource tree behind on every subsequent MFW entry. Only this shell's
 # mktemp directory is disposable; published/previous generations are excluded.
@@ -347,104 +353,109 @@ trap cleanup_stage 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'RAM staging source=%s source_id=%s candidate=%s\n' "$SOURCE" "$SOURCE_ID" "$stage"
-cp "$SOURCE/runtime-files.list" "$stage/runtime-files.list" || fail 'cannot snapshot runtime file list'
-cmp -s "$SOURCE/runtime-files.list" "$stage/runtime-files.list" || fail 'source file list changed while copying'
-file_list=$stage/runtime-files.list
-defer_assets=0
-if [ "$mode" = mfw ]; then
-    : > "$stage/.runtime-core.list"
-    : > "$stage/.runtime-deferred.list"
-    while IFS= read -r relative; do
-        validate_relative "$relative" || fail 'invalid runtime file list entry'
-        case $relative in
-            web_root/*) list=.runtime-deferred.list ;;
-            *) list=.runtime-core.list ;;
-        esac
-        printf '%s\n' "$relative" >> "$stage/$list"
-    done < "$stage/runtime-files.list"
-    if [ -s "$stage/.runtime-deferred.list" ]; then
-        defer_assets=1
-        file_list=$stage/.runtime-core.list
-        chmod 400 "$stage/.runtime-core.list" "$stage/.runtime-deferred.list"
-    fi
-fi
-# Repeated MFW entry must not allocate another full tmpfs tree just to discover
-# that the resident bytes already match. The small manifest snapshot also keeps
-# both comparisons on the same list if the source is changed while staging.
-#
-# Wake fast path (2026-11-28): every half-press wake previously ran
-# ram_asset_verify.arm over every listed file, re-reading tens of files from
-# the card. The RAM runtime is read-only (chmod 400/500, tmpfs) and survives a
-# RAM suspend with the same daemon process. When the source directory id and
-# every manifest file's stat tuple are unchanged, the daemon's recorded
-# (pid, starttime, boot id, executable inode) still match, and no
-# RESTART_SERVICE is pending, skip the byte pass entirely. A cold boot has no
-# snapshot, and any source/metadata change falls back to the full verify.
 same=0
-manifest_now=$STATE/verify.snapshot.now
-core_list=$file_list
-if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
-    file_list=$stage/runtime-files.list
-fi
-set --
-while IFS= read -r relative; do
-    validate_relative "$relative" || fail 'invalid runtime file list entry'
-    set -- "$@" "$SOURCE/$relative"
-done < "$file_list"
-printf 'manifest root=%s\n' "$SOURCE" > "$manifest_now" || fail 'cannot record manifest snapshot'
-if [ "$#" -gt 0 ]; then
-    stat -c '%n:%s:%Y' "$@" >> "$manifest_now" || fail 'cannot stat manifest files'
-fi
-file_list=$core_list
-if [ -d "$ROOT" ] && [ -f "$STATE/verify.snapshot" ] && [ -r "$ROOT/common.sh" ] &&
-   ! marker_new RESTART_SERVICE &&
-   cmp -s "$manifest_now" "$STATE/verify.snapshot" &&
+manifest_now=
+stage=
+defer_assets=0
+restart_new=0
+if marker_new RESTART_SERVICE; then restart_new=1; fi
+# Wake fast path: repeated wakes reuse the verified RAM generation without
+# reading the card manifest or statting every asset. Deployments signal
+# replacement with RESTART_SERVICE; cold boot, changed source id, a dead
+# daemon, or a pending replacement take the full staging/verification path.
+if [ -d "$ROOT" ] && [ -r "$ROOT/common.sh" ] && [ "$restart_new" -eq 0 ] &&
+   snapshot_matches_source &&
    ( NX300M_MOD_ROOT=$ROOT NX_STATE_DIR=$STATE . "$ROOT/common.sh" && record_alive ); then
     same=1
+    if [ -s "$ROOT/.runtime-deferred.list" ] && [ ! -L "$ROOT/.runtime-deferred.list" ]; then
+        defer_assets=1
+    fi
+    printf 'RAM staging source=%s source_id=%s candidate=reuse\n' "$SOURCE" "$SOURCE_ID"
     printf 'RAM runtime bytes reused; manifest metadata and daemon identity unchanged\n'
 fi
-if [ "$same" -eq 0 ] && [ -d "$ROOT" ]; then
-    file_list=$core_list
+if [ "$same" -eq 0 ]; then
+    stage=$(mktemp -d "$RAM/stage.XXXXXX") || fail 'cannot allocate RAM staging directory'
+    printf 'RAM staging source=%s source_id=%s candidate=%s\n' "$SOURCE" "$SOURCE_ID" "$stage"
+    cp "$SOURCE/runtime-files.list" "$stage/runtime-files.list" || fail 'cannot snapshot runtime file list'
+    cmp -s "$SOURCE/runtime-files.list" "$stage/runtime-files.list" || fail 'source file list changed while copying'
+    file_list=$stage/runtime-files.list
+    if [ "$mode" = mfw ]; then
+        : > "$stage/.runtime-core.list"
+        : > "$stage/.runtime-deferred.list"
+        while IFS= read -r relative; do
+            validate_relative "$relative" || fail 'invalid runtime file list entry'
+            case $relative in
+                web_root/*) list=.runtime-deferred.list ;;
+                *) list=.runtime-core.list ;;
+            esac
+            printf '%s\n' "$relative" >> "$stage/$list"
+        done < "$stage/runtime-files.list"
+        if [ -s "$stage/.runtime-deferred.list" ]; then
+            defer_assets=1
+            file_list=$stage/.runtime-core.list
+            chmod 400 "$stage/.runtime-core.list" "$stage/.runtime-deferred.list"
+        fi
+    fi
+    # The small manifest snapshot keeps both comparisons on the same list if
+    # the source is changed while staging.
+    manifest_now=$STATE/verify.snapshot.now
+    core_list=$file_list
     if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
         file_list=$stage/runtime-files.list
     fi
-    # A resident file whose size differs from its source cannot pass the byte
-    # verifier, so do not spend that pass on a generation that is about to be
-    # replaced; the new stage still gets the complete verify below. Compare
-    # the resident generation itself: the stored manifest snapshot predates
-    # this invocation's copy and can disagree with the published bytes, so it
-    # cannot stand in for them. Only a size difference skips; equal sizes
-    # (mtime-only or same-size edits) keep the byte pass, and any entry that
-    # cannot be sized from RAM keeps it too, as do added or removed paths.
-    size_diff=0
-    ram_sizes=$STATE/verify.ram-sizes
     set --
     while IFS= read -r relative; do
-        set -- "$@" "$ROOT/$relative"
+        validate_relative "$relative" || fail 'invalid runtime file list entry'
+        set -- "$@" "$SOURCE/$relative"
     done < "$file_list"
-    if [ "$#" -gt 0 ] && stat -c '%s' "$@" > "$ram_sizes" 2>/dev/null; then
-        size_diff=$(awk -F: '
-            FNR==NR {
-                if (FNR==1) next
-                if ($2 !~ /^[0-9]+$/) bad=1
-                count++; source[count]=$2; next
-            }
-            { ram++; if ($0 !~ /^[0-9]+$/) bad=1; else if ($0 != source[ram]) diff=1 }
-            END {
-                if (bad || !count || ram != count) exit 2
-                print diff ? 1 : 0
-            }
-        ' "$manifest_now" "$ram_sizes" 2>/dev/null) || size_diff=0
-        case $size_diff in 0|1) ;; *) size_diff=0 ;; esac
-    fi
-    if [ "$size_diff" -eq 0 ] && verify_files "$ROOT"; then
-        if [ "$defer_assets" -eq 0 ] ||
-           { [ ! -L "$ROOT/.runtime-core.list" ] && [ ! -L "$ROOT/.runtime-deferred.list" ] &&
-             cmp -s "$stage/.runtime-core.list" "$ROOT/.runtime-core.list" &&
-             cmp -s "$stage/.runtime-deferred.list" "$ROOT/.runtime-deferred.list"; }; then same=1; fi
+    printf 'manifest root=%s\nmanifest source_id=%s\n' "$SOURCE" "$SOURCE_ID" > "$manifest_now" || fail 'cannot record manifest snapshot'
+    if [ "$#" -gt 0 ]; then
+        stat -c '%n:%s:%Y' "$@" >> "$manifest_now" || fail 'cannot stat manifest files'
     fi
     file_list=$core_list
+    if [ "$restart_new" -eq 0 ] && marker_new RESTART_SERVICE; then restart_new=1; fi
+    if [ -d "$ROOT" ]; then
+        file_list=$core_list
+        if [ "$defer_assets" -eq 0 ] || [ -f "$ROOT/.runtime-assets-ready" ]; then
+            file_list=$stage/runtime-files.list
+        fi
+        # A resident file whose size differs from its source cannot pass the byte
+        # verifier, so do not spend that pass on a generation that is about to be
+        # replaced; the new stage still gets the complete verify below. Compare
+        # the resident generation itself: the stored manifest snapshot predates
+        # this invocation's copy and can disagree with the published bytes, so it
+        # cannot stand in for them. Only a size difference skips; equal sizes
+        # (mtime-only or same-size edits) keep the byte pass, and any entry that
+        # cannot be sized from RAM keeps it too, as do added or removed paths.
+        size_diff=0
+        ram_sizes=$STATE/verify.ram-sizes
+        set --
+        while IFS= read -r relative; do
+            set -- "$@" "$ROOT/$relative"
+        done < "$file_list"
+        if [ "$#" -gt 0 ] && stat -c '%s' "$@" > "$ram_sizes" 2>/dev/null; then
+            size_diff=$(awk -F: '
+                FNR==NR {
+                    if (FNR<=2) next
+                    if ($2 !~ /^[0-9]+$/) bad=1
+                    count++; source[count]=$2; next
+                }
+                { ram++; if ($0 !~ /^[0-9]+$/) bad=1; else if ($0 != source[ram]) diff=1 }
+                END {
+                    if (bad || !count || ram != count) exit 2
+                    print diff ? 1 : 0
+                }
+            ' "$manifest_now" "$ram_sizes" 2>/dev/null) || size_diff=0
+            case $size_diff in 0|1) ;; *) size_diff=0 ;; esac
+        fi
+        if [ "$size_diff" -eq 0 ] && verify_files "$ROOT"; then
+            if [ "$defer_assets" -eq 0 ] ||
+               { [ ! -L "$ROOT/.runtime-core.list" ] && [ ! -L "$ROOT/.runtime-deferred.list" ] &&
+                 cmp -s "$stage/.runtime-core.list" "$ROOT/.runtime-core.list" &&
+                 cmp -s "$stage/.runtime-deferred.list" "$ROOT/.runtime-deferred.list"; }; then same=1; fi
+        fi
+        file_list=$core_list
+    fi
 fi
 verified=$ROOT
 if [ "$same" -eq 0 ]; then
@@ -476,56 +487,51 @@ ROOT=$RAM/runtime
 REMOTE=$ROOT/bin/nx-remote-controller.arm
 QUICKSHARE=$ROOT/bin/nx-quickshare-armv7
 export NX300M_MOD_ROOT="$ROOT"
+# Publishing and starting share this mutex. A concurrent crash restart or
+# on-demand start cannot create a process between the process audit below and
+# the runtime directory replacement.
+operation_lock || fail 'another start/stop operation is still active'
 owned=0
-if record_alive; then owned=1; fi
-owned_remote_process() {
-    [ "$owned" -eq 1 ] && [ "$2" = "$REMOTE" ] || return 1
-    record_alive || return 1
-    [ "$1" = "$REC_PID" ] && return 0
-    # REC also forks a persistent back-focus worker. Verify both links
-    # before accepting that worker as part of this RAM generation.
-    local helper_start helper_comm helper_stat helper_fields helper_pid helper_parent rec_start rec_comm
-    helper_start=$(process_start "$1") || return 1
-    IFS= read -r helper_comm < "/proc/$1/comm" || return 1
-    case $helper_comm in nx-x11-worker|nx-custom-key|nx-wifi-key|nx-menu-key|nx-usb-worker|nx-fn-srw|nx-rec-key|nx-rec-bf) ;; *) return 1 ;; esac
-    IFS= read -r helper_stat < "/proc/$1/stat" || return 1
-    helper_fields=${helper_stat##*) }
-    set -- "$1" $helper_fields
-    [ "$#" -ge 3 ] || return 1
-    helper_pid=$1
-    helper_parent=$3
-    if [ "$helper_comm" = nx-rec-bf ]; then
-        rec_start=$(process_start "$helper_parent") || return 1
-        IFS= read -r rec_comm < "/proc/$helper_parent/comm" || return 1
-        [ "$rec_comm" = nx-rec-key ] || return 1
-        owned_remote_process "$helper_parent" "$REMOTE" || return 1
-        identity_alive "$helper_parent" "$rec_start" "$REC_BOOT" "$REC_EXE" "$REC_EXE_ID" || return 1
-    else
-        [ "$helper_parent" = "$REC_PID" ] || return 1
-    fi
-    identity_alive "$helper_pid" "$helper_start" "$REC_BOOT" "$REC_EXE" "$REC_EXE_ID" || return 1
-    record_alive || return 1
-    IFS= read -r helper_stat < "/proc/$helper_pid/stat" || return 1
-    helper_fields=${helper_stat##*) }
-    set -- $helper_fields
-    [ "$#" -ge 2 ] && [ "$2" = "$helper_parent" ]
-}
-processes=$("$verified/bin/ram_asset_verify.arm" --process-scan "$SOURCE") || fail 'cannot audit existing service processes'
+scan_pid=0
+scan_start=0
+scan_boot=-
+scan_exe=/-
+scan_exe_id=0:0
+if read_record; then
+    scan_pid=$REC_PID
+    scan_start=$REC_START
+    scan_boot=$REC_BOOT
+    scan_exe=$REC_EXE
+    scan_exe_id=$REC_EXE_ID
+fi
+# One scan in the verified helper re-checks boot/starttime/exe path and
+# dev:inode for the recorded main process and every known helper fork
+# (nx-rec-bf only through nx-rec-key) without forking per helper.
+processes=$("$verified/bin/ram_asset_verify.arm" --process-scan "$SOURCE" "$scan_pid" "$scan_start" "$scan_boot" "$scan_exe" "$scan_exe_id") || fail 'cannot audit existing service processes'
 while read -r kind pid; do
     case $kind in
+        owned)
+            if [ "$pid" = "$scan_pid" ]; then owned=1; fi ;;
         remote)
-            executable=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
-            if ! owned_remote_process "$pid" "$executable"; then
-                fail "existing remote pid=$pid is not this verified RAM instance; old SD or unknown service was not stopped"
-            fi ;;
+            fail "existing remote pid=$pid is not this verified RAM instance; old SD or unknown service was not stopped" ;;
         shell) fail "old SD service shell pid=$pid remains active; no process was stopped" ;;
     esac
 done <<EOF
 $processes
 EOF
+# The audit ran on the record snapshot above; the recorded daemon must not
+# have been replaced or removed while it ran. read_record is pure shell
+# reads, so this recheck forks nothing.
+if [ "$scan_pid" -eq 0 ]; then
+    if read_record; then fail 'daemon appeared during process audit'; fi
+elif ! read_record || [ "$REC_PID" != "$scan_pid" ] ||
+       [ "$REC_START" != "$scan_start" ] || [ "$REC_BOOT" != "$scan_boot" ] ||
+       [ "$REC_EXE" != "$scan_exe" ] || [ "$REC_EXE_ID" != "$scan_exe_id" ]; then
+    fail 'daemon record changed during process audit'
+fi
 
-restart=0
-if marker_new RESTART_SERVICE; then snapshot_marker RESTART_SERVICE; restart=1; fi
+restart=$restart_new
+if [ "$restart" -eq 1 ]; then snapshot_marker RESTART_SERVICE; fi
 fn_note "ram stage publish decision same=$same restart=$restart owned=$owned"
 if [ "$owned" -eq 1 ] && [ "$same" -eq 0 ] && [ "$restart" -eq 0 ]; then
     fail 'RAM assets differ while an owned service is running; a new RESTART_SERVICE request is required'
@@ -545,8 +551,14 @@ fi
 if [ "$restart" -eq 1 ] && [ -d "$ROOT" ]; then
     # The previous generation remains intact until its exact-process stop
     # succeeds. Its state and cleanup are RAM-only, unlike the old SD service.
-    [ -r "$ROOT/stop.sh" ] && [ -r "$ROOT/common.sh" ] || fail 'previous RAM stop path is unavailable'
-    /bin/sh "$ROOT/stop.sh" 6>&- || fail 'owned RAM service stop failed; RAM generation was not replaced'
+    [ -r "$verified/stop.sh" ] && [ -r "$ROOT/common.sh" ] || fail 'previous RAM stop path is unavailable'
+    # Run the verified current stop script against the old runtime root: an
+    # older generation's stop.sh does not know NX300M_LOCK_HELD and would
+    # deadlock on the lock this shell already holds.
+    NX300M_MOD_ROOT="$ROOT" NX_STATE_DIR="$STATE" \
+        NX300M_REPLACE_SERVICE=1 NX300M_LOCK_HELD=1 \
+        /bin/sh "$verified/stop.sh" 6>&- 9>&- ||
+        fail 'owned RAM service stop failed; RAM generation was not replaced'
     fn_note 'ram stage: restart stop complete'
 fi
 if [ "$restart" -eq 1 ]; then
@@ -569,17 +581,22 @@ if [ "$same" -eq 0 ]; then
     stage=
 else
     # Only this invocation's mktemp directory, under verified tmpfs, is removed.
-    case $stage in "$RAM"/stage.*) rm -rf "$stage" ;; *) fail 'unexpected staging directory' ;; esac
+    case ${stage:-} in
+        "$RAM"/stage.*) rm -rf "$stage" ;;
+        '') ;;
+        *) fail 'unexpected staging directory' ;;
+    esac
     stage=
 fi
 # The next wake reuses this snapshot only if every tuple still matches.
-if [ -f "$manifest_now" ]; then
+if [ -n "$manifest_now" ] && [ -f "$manifest_now" ]; then
     cp "$manifest_now" "$STATE/verify.snapshot" 2>/dev/null || :
 fi
 export NX300M_AUTO_START=1
+unset NX300M_RESTART_PENDING
 if [ "$restart" -eq 1 ]; then
-    consume_marker RESTART_SERVICE
-    export NX300M_AUTO_START=0
+    # Keep the request pending until start.sh confirms the new daemon ready.
+    export NX300M_AUTO_START=0 NX300M_RESTART_PENDING=1
 fi
 # Mirror persistent control policy into RAM; original SD markers are untouched.
 for marker in DISABLED NO_PANEL_SHORTCUT; do

@@ -35,6 +35,7 @@
 #include "nx_model.h"
 #include "status.h"
 #include "http_auth.h"
+#include "media_replace.h"
 
 extern Bool XTestFakeKeyEvent(Display *, unsigned int, Bool, unsigned long);
 extern Bool XTestFakeButtonEvent(Display *, unsigned int, Bool, unsigned long);
@@ -635,6 +636,32 @@ static void dirlist(struct mg_connection *c,struct http_message *h) {
         !realpath(media_root,base) || !media_path_from_base(base,relative,path)) { reply(c,404,"{\"ok\":false,\"err\":\"media directory unavailable\"}");return; }
     struct dirent **entries;int count=scandir(path,&entries,NULL,alphasort);
     if (count<0) { reply(c,404,"{\"ok\":false,\"err\":\"directory unavailable\"}");return; }
+    /* Recovery only runs under the album edit lock, on a fixed directory fd
+     * opened after taking the lock, and only for dedicated transaction
+     * markers read from this listing. No card mutation happens before the
+     * lock, and a concurrent upload/restore simply leaves recovery to its
+     * own locked path. */
+    int transaction_pending=0;
+    for (int i=0;i<count;i++)
+        if (nx_media_is_transaction_name(entries[i]->d_name)) { transaction_pending=1;break; }
+    if (transaction_pending) {
+        int lock=nx_media_edit_lock(media_root);
+        if (lock>=0) {
+            int dir_fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            int recovered=0;
+            if (dir_fd>=0) {
+                recovered=nx_media_recover_dir_transactions(dir_fd);
+                close(dir_fd);
+            }
+            close(lock);
+            if (recovered>0) {
+                for (int i=0;i<count;i++) free(entries[i]);
+                free(entries);
+                count=scandir(path,&entries,NULL,alphasort);
+                if (count<0) { reply(c,404,"{\"ok\":false,\"err\":\"directory unavailable\"}");return; }
+            }
+        }
+    }
     struct directory_item { int kind;off_t size;long long mtime_ms; };
     struct directory_item *items=calloc(count?count:1,sizeof *items);
     if (!items) {
@@ -1291,10 +1318,6 @@ static int upload_parse_length(const char *value,size_t size,unsigned long long 
     }
     *length=result;return 1;
 }
-/* media_replace.h is included here (before the staged-write code) so the
- * dirfd-pinned helpers below are available to both the stage and the
- * gallery handlers. It is self-contained and included only once. */
-#include "media_replace.h"
 /* --- gallery card guard --------------------------------------------------
  * A bound-card client freezes the media-changes card token for its listing
  * and sends it back as ?card=<token> on gallery/upload and gallery/restore.
@@ -1369,7 +1392,7 @@ static const char *gallery_leaf_of(const char *path) {
 /* Stat a leaf inside a pinned directory via openat+fstat (the stock ARM
  * libc has no linkable public fstatat64; openat64/fstat64 both exist). */
 static int gallery_stat_leaf_at(int dir_fd,const char *leaf,struct stat *out) {
-    int fd=openat(dir_fd,leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    int fd=openat(dir_fd,leaf,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
     if (fd<0) return -1;
     int failed=fstat(fd,out)!=0;
     int error=errno;
@@ -1564,8 +1587,9 @@ struct upload_stage {
     char card_token[64];          /* that supplied token, re-proved live at every commit */
     int dir_fd;                   /* pinned photo-parent dir for bound writes, -1 legacy */
     char temp_leaf[PATH_MAX],backup_temp_leaf[PATH_MAX]; /* bound temp leaves inside dir_fd */
+    long long next_slice_ms;
 };
-static struct upload_stage upload_stage_state={0,-1,-1,-1,-1,0,{0},{0},{0},{0},0,0,0,0,0,0,NULL,0,0,{0},-1,{0},{0}};
+static struct upload_stage upload_stage_state={.edit_lock=-1,.src_fd=-1,.dst_fd=-1,.fd=-1,.dir_fd=-1};
 /* A pipelined request can share the packet with the upload body. The body
  * steal below takes the whole receive allocation, so those trailing bytes
  * must be copied out first and replayed after the upload response has fully
@@ -1646,6 +1670,7 @@ static void defer_flush(struct mg_connection *c) {
     }
 }
 #define NX_UPLOAD_SLICE_BYTES (512U*1024U)
+#define NX_UPLOAD_SLICE_INTERVAL_MS 5
 #define NX_UPLOAD_STAGE_DEADLINE_MS 60000
 static char upload_slice_buffer[NX_UPLOAD_SLICE_BYTES];
 static void upload_stage_reset(void) {
@@ -1677,11 +1702,12 @@ static void upload_stage_reset(void) {
  * failure (response sent, original untouched). */
 static int upload_stage_step(struct mg_connection *c) {
     struct upload_stage *s=&upload_stage_state;
+    int restore_stage=s->stage==3;
     /* Pause/USB mount may turn on between polls; never write another slice
      * while media is paused, and abandon the staged temp honestly. */
     if (media_paused) {
-        fprintf(stderr,"NX_REMOTE_UPLOAD write stage=aborted reason=media_pause bytes=%zu/%zu\n",
-                s->written,s->body_len);
+        fprintf(stderr,"%s write stage=aborted reason=media_pause bytes=%zu/%zu\n",
+                restore_stage?"NX_REMOTE_RESTORE":"NX_REMOTE_UPLOAD",s->written,s->body_len);
         upload_stage_reset();
         reply(c,503,"{\"ok\":false,\"err\":\"media access paused\",\"code\":\"media_paused\"}");
         return -1;
@@ -1691,17 +1717,130 @@ static int upload_stage_step(struct mg_connection *c) {
      * (bound stages), so the abort cannot delete a same-named temp on
      * the new mount either. */
     if (s->card_guard && !gallery_card_guard_token_matches(s->card_token)) {
-        fprintf(stderr,"NX_REMOTE_UPLOAD write stage=card-mismatch stage=%d bytes=%zu/%zu\n",
+        fprintf(stderr,"%s write stage=card-mismatch stage=%d bytes=%zu/%zu\n",
+                restore_stage?"NX_REMOTE_RESTORE":"NX_REMOTE_UPLOAD",
                 s->stage,s->written,s->body_len);
         upload_stage_reset();
         reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
         return -1;
     }
     if (now_ms()-s->stage_started>NX_UPLOAD_STAGE_DEADLINE_MS) {
-        fprintf(stderr,"NX_REMOTE_UPLOAD write stage=timeout bytes=%zu/%zu\n",s->written,s->body_len);
+        fprintf(stderr,"%s write stage=timeout bytes=%zu/%zu\n",
+                restore_stage?"NX_REMOTE_RESTORE":"NX_REMOTE_UPLOAD",s->written,s->body_len);
         upload_stage_reset();
-        reply(c,500,"{\"ok\":false,\"err\":\"upload failed; original preserved\"}");
+        reply(c,500,restore_stage?
+            "{\"ok\":false,\"err\":\"restore timed out; original preserved\"}":
+            "{\"ok\":false,\"err\":\"upload failed; original preserved\"}");
         return -1;
+    }
+    if (s->stage==3) {
+        /* Gallery restore uses the same bounded slice loop as upload: copy
+         * the synced original backup into a temp inside the pinned parent,
+         * then publish without overwriting. The edit lock and pinned dirfd
+         * stay held across slices; the card token is re-proved per slice and
+         * immediately before/after publish. */
+        int failed=0;size_t done=0;
+        while (done<NX_UPLOAD_SLICE_BYTES) {
+            size_t space=NX_UPLOAD_SLICE_BYTES-done;
+            ssize_t count=read(s->src_fd,upload_slice_buffer+done,space);
+            if (count<0 && errno==EINTR) continue;
+            if (count<0) { failed=1;s->err=errno;break; }
+            if (!count) break;
+            if ((size_t)count>s->body_len-s->written) { failed=1;s->err=ESTALE;break; }
+            const unsigned char *p=(const unsigned char *)upload_slice_buffer+done;
+            size_t left=(size_t)count;
+            while (left) {
+                ssize_t wrote=write(s->dst_fd,p,left);
+                if (wrote<0 && errno==EINTR) continue;
+                if (wrote<=0) { failed=1;s->err=wrote<0?errno:EIO;break; }
+                p+=wrote;left-=(size_t)wrote;
+            }
+            if (failed) break;
+            s->written+=(size_t)count;done+=(size_t)count;
+        }
+        if (failed) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=copy-error errno=%d\n",s->err);
+            upload_stage_reset();
+            reply(c,500,"{\"ok\":false,\"err\":\"restore failed; original preserved\"}");
+            return -1;
+        }
+        if (done) return 0;
+        if (s->written!=s->body_len) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=size-mismatch bytes=%zu/%zu\n",
+                    s->written,s->body_len);
+            upload_stage_reset();
+            reply(c,500,"{\"ok\":false,\"err\":\"restore failed; original preserved\"}");
+            return -1;
+        }
+        {int sync_err=fsync(s->dst_fd)?errno:0;
+         int close_err=close(s->dst_fd)?errno:0;
+         int source_err=close(s->src_fd)?errno:0;
+         s->dst_fd=-1;s->src_fd=-1;
+         if (sync_err||close_err||source_err) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=sync errno=%d\n",
+                    sync_err?sync_err:close_err?close_err:source_err);
+            upload_stage_reset();
+            reply(c,500,"{\"ok\":false,\"err\":\"restore failed; original preserved\"}");
+            return -1;
+         }}
+        if (s->card_guard && !gallery_card_guard_token_matches(s->card_token)) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=card-mismatch stage=publish\n");
+            upload_stage_reset();
+            reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
+            return -1;
+        }
+        int published=s->dir_fd>=0
+            ? nx_media_publish_dir_guarded(s->dir_fd,s->temp_leaf,gallery_leaf_of(s->path),NULL,NULL)
+            : nx_media_publish_path_guarded(s->temp,s->path,NULL,NULL);
+        if (published) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=publish errno=%d\n",errno);
+            upload_stage_reset();
+            reply(c,500,"{\"ok\":false,\"err\":\"restore failed; original preserved\"}");
+            return -1;
+        }
+        s->temp[0]=0;s->temp_leaf[0]=0;
+        if (s->card_guard && !gallery_card_guard_token_matches(s->card_token)) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=card-mismatch stage=committed\n");
+            upload_stage_reset();
+            reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
+            return -1;
+        }
+        int dirfsync=0;
+        if (s->dir_fd>=0) {
+            dirfsync=!fsync(s->dir_fd);
+        } else {
+            char parent[PATH_MAX];
+            const char *slash=strrchr(s->path,'/');
+            if (slash && (size_t)(slash-s->path)<sizeof parent) {
+                memcpy(parent,s->path,(size_t)(slash-s->path));parent[slash-s->path]=0;
+                int dir=open(parent,O_RDONLY|O_DIRECTORY);
+                if (dir>=0) { dirfsync=!fsync(dir);close(dir); }
+            }
+        }
+        if (!dirfsync) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=dirsync errno=%d\n",errno);
+        }
+        struct stat restored;int stated=s->dir_fd>=0
+            ? gallery_stat_leaf_at(s->dir_fd,gallery_leaf_of(s->path),&restored)
+            : stat(s->path,&restored);
+        if (stated) {
+            fprintf(stderr,"NX_REMOTE_RESTORE write stage=stat-after-publish\n");
+            upload_stage_reset();
+            reply(c,500,"{\"ok\":false,\"err\":\"restored file unavailable\"}");
+            return -1;
+        }
+        if (dirfsync) {
+            if (s->dir_fd>=0) nx_media_finalize_dir(s->dir_fd,gallery_leaf_of(s->path));
+            else nx_media_finalize_path(s->path);
+        }
+        size_t delivered=(size_t)restored.st_size;
+        upload_stage_reset();
+        gp_clear();
+        char json[224];
+        snprintf(json,sizeof json,"{\"ok\":true,\"backup_available\":true,\"bytes\":%zu,%s\"message\":\"original restored\"}",
+                delivered,dirfsync?"":"\"durability\":\"unconfirmed\",");
+        reply(c,200,json);
+        return 1;
     }
     if (s->stage==1) {
         /* EOF and error are distinct: an error must never fall through to the
@@ -1749,12 +1888,12 @@ static int upload_stage_step(struct mg_connection *c) {
             reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
             return -1;
         }
-        /* Bound stages rename inside the pinned parent: a swap in the
-         * check-to-rename window can only publish the backup on the old
-         * mount, never onto the new card's same-named backup. */
+        /* Bound stages publish inside the pinned parent without overwriting
+         * an existing dirent: a swap in the check-to-rename window can only
+         * publish the backup on the old mount, never onto the new card. */
         int renamed=s->dir_fd>=0
-            ? renameat(s->dir_fd,s->backup_temp_leaf,s->dir_fd,gallery_leaf_of(s->backup))
-            : rename(s->backup_temp,s->backup);
+            ? nx_media_publish_dir_guarded(s->dir_fd,s->backup_temp_leaf,gallery_leaf_of(s->backup),NULL,NULL)
+            : nx_media_publish_path_guarded(s->backup_temp,s->backup,NULL,NULL);
         if (renamed) {
             fprintf(stderr,"NX_REMOTE_UPLOAD write stage=preserve-rename errno=%d\n",errno);
             upload_stage_reset();
@@ -1787,6 +1926,9 @@ static int upload_stage_step(struct mg_connection *c) {
              * durability as unconfirmed instead of failing a committed state. */
             fprintf(stderr,"NX_REMOTE_UPLOAD write stage=preserve-dirsync errno=%d\n",errno);
             s->unconfirmed=1;
+        } else {
+            if (s->dir_fd>=0) nx_media_finalize_dir(s->dir_fd,gallery_leaf_of(s->backup));
+            else nx_media_finalize_path(s->backup);
         }
         close(s->src_fd);s->src_fd=-1;
         s->stage=2;s->written=0;
@@ -1856,12 +1998,12 @@ static int upload_stage_step(struct mg_connection *c) {
             reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
             return -1;
         }
-        /* Bound stages rename inside the pinned parent: a swap in the
-         * check-to-rename window can only replace the photo on the old
-         * mount, never the new card's same-named photo. */
+        /* Bound stages publish inside the pinned parent without overwriting
+         * an existing dirent: the old photo is moved to its recoverable
+         * intermediate before the new temp is published, never renamed over. */
         int renamed=s->dir_fd>=0
-            ? renameat(s->dir_fd,s->temp_leaf,s->dir_fd,gallery_leaf_of(s->path))
-            : rename(s->temp,s->path);
+            ? nx_media_publish_dir_guarded(s->dir_fd,s->temp_leaf,gallery_leaf_of(s->path),NULL,NULL)
+            : nx_media_publish_path_guarded(s->temp,s->path,NULL,NULL);
         if (renamed) {
             fprintf(stderr,"NX_REMOTE_UPLOAD write stage=replace-rename errno=%d\n",errno);
             upload_stage_reset();
@@ -1894,9 +2036,13 @@ static int upload_stage_step(struct mg_connection *c) {
         int unconfirmed=s->unconfirmed;
         if (!dirfsync) {
             /* The replacement rename already committed: report success with
-             * durability unconfirmed, never "original preserved". */
+             * durability unconfirmed, never "original preserved". Keep the
+             * recoverable old intermediate for restart recovery. */
             fprintf(stderr,"NX_REMOTE_UPLOAD write stage=replace-dirsync errno=%d\n",errno);
             unconfirmed=1;
+        } else {
+            if (s->dir_fd>=0) nx_media_finalize_dir(s->dir_fd,gallery_leaf_of(s->path));
+            else nx_media_finalize_path(s->path);
         }
         upload_stage_reset();
         gp_clear();
@@ -1909,11 +2055,12 @@ static int upload_stage_step(struct mg_connection *c) {
     return 0;
 }
 static void upload_stage_poll(struct mg_connection *c) {
-    while (upload_stage_state.c==c && upload_stage_state.stage) {
-        if (upload_stage_step(c)) break;   /* response sent or failed */
-        /* Slice bound: one slice per poll keeps health/input gaps bounded. */
-        break;
-    }
+    struct upload_stage *s=&upload_stage_state;
+    if (s->c!=c || !s->stage) return;
+    /* A readable socket can wake select early. Bound the write cadence
+     * independently so network traffic cannot remove the gap between slices. */
+    if (!media_paused && now_ms()<s->next_slice_ms) return;
+    if (!upload_stage_step(c)) s->next_slice_ms=now_ms()+NX_UPLOAD_SLICE_INTERVAL_MS;
 }
 static void upload_closed(struct mg_connection *c) {
     c->flags&=~MG_F_USER_6;
@@ -1990,11 +2137,14 @@ static void gallery_restore(struct mg_connection *c,struct http_message *h) {
     if (!gallery_card_guard_check_reply(c,h,&guard)) return;
     char path[PATH_MAX],backup[PATH_MAX];
     if (!gallery_edit_target(h,path,backup)) { reply(c,400,"{\"ok\":false,\"err\":\"existing JPEG required\"}");return; }
+    if (upload_stage_state.stage) {
+        reply(c,409,"{\"ok\":false,\"err\":\"another write is in progress\"}");return;
+    }
     /* Pin the media root and photo parent before the lock file is opened:
      * the lock is then opened relative to the pinned root (never created
-     * on a swapped card), and the copy below resolves every leaf inside
-     * the pinned parent. Pinning itself proves the token around the opens
-     * and refuses when *at is unavailable. */
+     * on a swapped card), and the staged copy below resolves every leaf
+     * inside the pinned parent. Pinning itself proves the token around the
+     * opens and refuses when *at is unavailable. */
     if (guard.present && !gallery_card_guard_token_matches(guard.token)) {
         reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");return;
     }
@@ -2011,47 +2161,65 @@ static void gallery_restore(struct mg_connection *c,struct http_message *h) {
     }
     int available=pinned_dir_fd>=0?nx_media_backup_available_at(pinned_dir_fd,gallery_leaf_of(backup))
                                   :nx_media_backup_available(backup);
-    /* The guarded copy re-proves the token before temp creation and before
-     * the rename onto the photo; the dirfd variant additionally pins every
-     * operation to the proved directory, so a swap in the last-check
-     * window can at most commit on the old mount (handled below). */
-    int copy_result=-1;
-    if (available==1)
-        copy_result=pinned_dir_fd>=0
-            ? nx_media_copy_dir_guarded(pinned_dir_fd,gallery_leaf_of(backup),gallery_leaf_of(path),
-                                        gallery_card_guard_context_matches,&guard)
-            : nx_media_copy_guarded(backup,path,
-                    guard.present?gallery_card_guard_context_matches:NULL,&guard);
-    if (available!=1 || copy_result) {
+    if (available!=1) {
         close(lock);
         if (pinned_dir_fd>=0) close(pinned_dir_fd);
-        /* A guard refusal is a 409, not a copy failure: distinguish it by
-         * re-checking the token once -- an unguarded or still-matching card
-         * keeps the original 500. */
         if (guard.present && !gallery_card_guard_token_matches(guard.token))
             reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");
         else
             reply(c,500,"{\"ok\":false,\"err\":\"restore failed or backup unavailable\"}");
         return;
     }
-    /* The rename committed inside the pinned directory at most. If the card
-     * changed in the commit-to-stat window, fail honestly (409) instead of
-     * confirming a restore on a card that is no longer mounted, and do not
-     * report the new card's same-named file as the result. */
-    if (guard.present && !gallery_card_guard_token_matches(guard.token)) {
+    int src_fd=pinned_dir_fd>=0
+        ? openat(pinned_dir_fd,gallery_leaf_of(backup),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)
+        : open(backup,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+    struct stat source_state;
+    if (src_fd<0 || fstat(src_fd,&source_state) || !S_ISREG(source_state.st_mode) ||
+        source_state.st_size<=0 || source_state.st_size>120*1024*1024) {
+        int error=errno;
+        if (src_fd>=0) close(src_fd);
         close(lock);
         if (pinned_dir_fd>=0) close(pinned_dir_fd);
-        gp_clear();
-        reply(c,409,"{\"ok\":false,\"err\":\"media card changed or unverifiable\",\"code\":\"card_mismatch\"}");return;
+        fprintf(stderr,"NX_REMOTE_RESTORE open-failed errno=%d\n",error);
+        reply(c,500,"{\"ok\":false,\"err\":\"restore failed or backup unavailable\"}");
+        return;
     }
-    struct stat restored;
-    int stated=pinned_dir_fd>=0?gallery_stat_leaf_at(pinned_dir_fd,gallery_leaf_of(path),&restored)
-                               :stat(path,&restored);
-    close(lock);
-    if (pinned_dir_fd>=0) close(pinned_dir_fd);
-    gp_clear();
-    if (stated) { reply(c,500,"{\"ok\":false,\"err\":\"restored file unavailable\"}");return; }
-    char json[180];snprintf(json,sizeof json,"{\"ok\":true,\"backup_available\":true,\"bytes\":%lld,\"message\":\"original restored\"}",(long long)restored.st_size);reply(c,200,json);
+    int mode=source_state.st_mode&0777;
+    char temp_leaf[PATH_MAX]={0},temp_path[PATH_MAX]={0};
+    int dst_fd=-1;
+    if (pinned_dir_fd>=0) {
+        dst_fd=nx_media_temp_open_at(pinned_dir_fd,gallery_leaf_of(path),".copy-",mode,
+                                     temp_leaf,sizeof temp_leaf);
+    } else {
+        if (snprintf(temp_path,sizeof temp_path,"%s.copy-XXXXXX",path)<(int)sizeof temp_path) {
+            dst_fd=mkstemp(temp_path);
+            if (dst_fd>=0 && fchmod(dst_fd,mode)) {
+                close(dst_fd);unlink(temp_path);dst_fd=-1;
+            }
+        }
+    }
+    if (dst_fd<0) {
+        int error=errno;
+        close(src_fd);close(lock);
+        if (pinned_dir_fd>=0) close(pinned_dir_fd);
+        fprintf(stderr,"NX_REMOTE_RESTORE temp-open-failed errno=%d\n",error);
+        reply(c,500,"{\"ok\":false,\"err\":\"restore failed; original preserved\"}");
+        return;
+    }
+    struct upload_stage *s=&upload_stage_state;
+    memset(s,0,sizeof *s);
+    s->src_fd=src_fd;s->dst_fd=dst_fd;s->fd=-1;
+    s->dir_fd=pinned_dir_fd;pinned_dir_fd=-1;
+    s->c=c;s->edit_lock=lock;s->mode=mode;s->stage=3;
+    s->card_guard=guard.present;
+    if (guard.present) snprintf(s->card_token,sizeof s->card_token,"%s",guard.token);
+    snprintf(s->path,sizeof s->path,"%s",path);
+    snprintf(s->backup,sizeof s->backup,"%s",backup);
+    if (s->dir_fd>=0) snprintf(s->temp_leaf,sizeof s->temp_leaf,"%s",temp_leaf);
+    else snprintf(s->temp,sizeof s->temp,"%s",temp_path);
+    s->body_len=(size_t)source_state.st_size;
+    s->stage_started=now_ms();
+    fprintf(stderr,"NX_REMOTE_RESTORE write stage=begin bytes=%zu\n",s->body_len);
 }
 static void gallery_upload(struct mg_connection *c,struct http_message *h) {
     char path[PATH_MAX],backup[PATH_MAX],required[8];
@@ -2158,8 +2326,10 @@ static void gallery_upload(struct mg_connection *c,struct http_message *h) {
         s->stage=1;
         if (s->dir_fd>=0) {
             /* Source and backup temp both resolve inside the pinned parent. */
-            s->src_fd=openat(s->dir_fd,gallery_leaf_of(path),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-            s->dst_fd=s->src_fd>=0?nx_media_temp_open_at(s->dir_fd,gallery_leaf_of(backup),".copy-",s->mode,
+            s->src_fd=openat(s->dir_fd,gallery_leaf_of(path),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+            struct stat source_state;
+            int source_bad=s->src_fd<0||fstat(s->src_fd,&source_state)||!S_ISREG(source_state.st_mode);
+            s->dst_fd=(!source_bad)?nx_media_temp_open_at(s->dir_fd,gallery_leaf_of(backup),".copy-",s->mode,
                                                          s->backup_temp_leaf,sizeof s->backup_temp_leaf):-1;
             if (s->dst_fd<0) {
                 fprintf(stderr,"NX_REMOTE_UPLOAD write stage=preserve-open errno=%d\n",errno);
@@ -2167,9 +2337,11 @@ static void gallery_upload(struct mg_connection *c,struct http_message *h) {
                 reply(c,500,"{\"ok\":false,\"err\":\"upload failed; original preserved\"}");return;
             }
         } else {
-            s->src_fd=open(path,O_RDONLY|O_NOFOLLOW);
+            s->src_fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+            struct stat source_state;
+            int source_bad=s->src_fd<0||fstat(s->src_fd,&source_state)||!S_ISREG(source_state.st_mode);
             snprintf(s->backup_temp,sizeof s->backup_temp,"%s.copy-XXXXXX",backup);
-            s->dst_fd=s->src_fd>=0?mkstemp(s->backup_temp):-1;
+            s->dst_fd=(!source_bad)?mkstemp(s->backup_temp):-1;
             if (s->dst_fd<0 || fchmod(s->dst_fd,s->mode)) {
                 fprintf(stderr,"NX_REMOTE_UPLOAD write stage=preserve-open errno=%d\n",errno);
                 upload_stage_reset();
@@ -2479,9 +2651,13 @@ static void handler(struct mg_connection *c,int event,void *data) {
         reply(c,409,"{\"error\":\"原生配方控制任务正在运行\"}");return;
     }
     if (!strcmp(uri,"/api/v1/health")) {
-        reply(c,200,nx_http_auth_enabled?"{\"ok\":true,\"service\":\"nx300m-remote\",\"http_auth\":true}":"{\"ok\":true,\"service\":\"nx300m-remote\",\"http_auth\":false}");
+        reply(c,200,nx_auth_report_enabled()?"{\"ok\":true,\"service\":\"nx300m-remote\",\"http_auth\":true}":
+                  nx_auth_pairing_required()?"{\"ok\":true,\"service\":\"nx300m-remote\",\"http_auth\":false,\"pairing_required\":true}":
+                  "{\"ok\":true,\"service\":\"nx300m-remote\",\"http_auth\":false}");
     } else if (!strcmp(uri,"/api/v1/auth/status")) {
-        reply(c,200,nx_http_auth_enabled?"{\"http_auth\":true}":"{\"http_auth\":false}");
+        reply(c,200,nx_auth_report_enabled()?"{\"http_auth\":true}":
+                  nx_auth_pairing_required()?"{\"http_auth\":false,\"pairing_required\":true}":
+                  "{\"http_auth\":false}");
     } else if (!strcmp(uri,"/api/v1/camera/info")) {
         /* Capability checks must not open the source card without a live hook. */
         int lut_ready=lk_ready(),recipe_ready=rp_ready(NULL);
@@ -2495,7 +2671,7 @@ static void handler(struct mg_connection *c,int event,void *data) {
         if (nx_discovery.mac[0]) snprintf(mac_json,sizeof mac_json,"\"%s\"",nx_discovery.mac);
         if (nx_discovery.instance[0]) snprintf(instance_json,sizeof instance_json,"\"%s\"",nx_discovery.instance);
         char custom_json[768],menu_json[768],wifi_json[512],rec_json[768];custom_key_status(custom_json,sizeof custom_json);menu_key_status(menu_json,sizeof menu_json);wifi_key_status(wifi_json,sizeof wifi_json);rec_key_status(rec_json,sizeof rec_json);
-        char json[8192];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"osd_overlay\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":true,\"body_status\":true,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"looks_import\":true,\"media_changes\":true,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"wifi_key\":%s,\"menu_key\":%s,\"rec_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_http_auth_enabled?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,wifi_json,menu_json,rec_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
+        char json[8192];snprintf(json,sizeof json,"{\"service_revision\":\"20261031-fn-evdev\",\"http_auth\":%s,\"pairing_required\":%s,\"model\":\"%s\",\"fw_ver\":\"%s\",\"mac_address\":%s,\"instance_id\":%s,\"media_paused\":%s,\"capabilities\":{\"osd\":true,\"osd_overlay\":true,\"input\":true,\"gallery\":true,\"gallery_preview\":true,\"gallery_writeback\":true,\"gallery_original_backup\":true,\"screen_mirroring\":true,\"sensor_liveview\":false,\"liveview\":false,\"liveview_mjpg\":true,\"lcd\":false,\"lcd_control\":false,\"silent_shutter\":false,\"key_input\":true,\"keep_alive\":true,\"time_sync\":true,\"body_status\":true,\"quickshare_native\":%s,\"exposure_status\":%s,\"iso_controls\":%s,\"shutter_limit\":%s,\"color_style\":%s,\"chroma_style\":%s,\"contrast_style\":%s,\"sharpness_style\":%s,\"source_rgb_style\":%s,\"picture_wizard\":%s,\"dial_lock\":%s,\"looks\":%s,\"looks_import\":true,\"media_changes\":true,\"lut_selection\":%s,\"recipes\":%s,\"recipe_style\":%s},\"osd\":{\"width\":800,\"height\":480,\"block_width\":80,\"block_height\":40},\"screen_source\":\"%s\",\"video_source\":\"%s\",\"custom_key\":%s,\"wifi_key\":%s,\"menu_key\":%s,\"rec_key\":%s,\"x11\":{\"background_enabled\":%s,\"helper_running\":%s,\"held_input\":%s}}",nx_auth_report_enabled()?"true":"false",nx_auth_pairing_required()?"true":"false",get_nx_model_name(),get_nx_model_version(),mac_json,instance_json,media_paused?"true":"false",qs_available()?"true":"false",exposure_ready?"true":"false",exposure_writable?"true":"false",ex_ready(1,NULL)?"true":"false",ex_ready(2,NULL)?"true":"false",ex_ready(4,NULL)?"true":"false",ex_ready(5,NULL)?"true":"false",ex_ready(6,NULL)?"true":"false",ex_ready(7,NULL)?"true":"false",pw_ready?"true":"false",pw_ready?"true":"false",lut_available?"true":"false",lut_ready?"true":"false",recipe_available?"true":"false",recipe_ready?"true":"false",lcd_screen_source(),lcd_video_source(),custom_json,wifi_json,menu_json,rec_json,panel_shortcut_allowed()?"true":"false",xw.pid && !xw.retiring?"true":"false",xw_has_held()?"true":"false");reply(c,200,json);
     } else if (!strcmp(uri,"/api/v1/mods/status")) mm_request(c,h,0);
     else if (!strcmp(uri,"/api/v1/panel/entry")) {
         if (mg_vcmp(&h->method,"GET")) reply(c,405,"{\"error\":\"GET required\"}");
@@ -2605,6 +2781,7 @@ int main(int argc,char **argv) {
     int result=0;
     if (publish_ready()<0) { perror("NX REMOTE: readiness notification");stopping=1;result=6; }
     unsigned int traced_polls=0;
+    long long last_slow_poll_ms=0;
     while (!stopping) {
         if(nx_http_auth_reload){nx_http_auth_reload=0;if(!nx_auth_load())fputs("NX_REMOTE_AUTH reload failed; private routes locked\n",stderr);}
         int trace_poll=trace_http && traced_polls<3;
@@ -2616,12 +2793,23 @@ int main(int argc,char **argv) {
          * would delay key reports, X capture completion, the 1.5 s X deadline,
          * the 5 s input watchdog and the 1 s discovery refresh. Keep 50 ms
          * until a wakeup channel and on-device latency measurements exist. */
-        int poll_ms = media_transfers_active ? 5 : (mjpeg_active_count > 0 ? 16 : 50);
+        int poll_ms = upload_stage_state.stage || media_transfers_active ?
+            NX_UPLOAD_SLICE_INTERVAL_MS : (mjpeg_active_count > 0 ? 16 : 50);
         mg_mgr_poll(&manager, poll_ms);
         if (trace_poll) { fprintf(stderr,"NX_REMOTE_HTTP poll_end=%u\n",traced_polls);traced_polls++; }
-        media_power_poll();qs_poll();nx_body_poll();ex_poll();rp_poll();usb_storage_poll(0);media_io_poll(&manager);xw_poll();nx_media_watch_poll();panel_shortcut_poll();custom_key_poll();wifi_key_poll();menu_key_poll();rec_key_poll();
-        nx_discovery_poll(media_paused);
-        xw_input_watchdog();
+        /* Low-frequency housekeeping polls are throttled to 250 ms during
+         * high-rate file transfers, MJPEG streaming, or staged uploads so
+         * the single-core SoC stops spinning them 60-200 times/s. */
+        long long poll_now=now_ms();
+        ex_poll();rp_poll();
+        if (media_paused) media_io_poll(&manager);
+        xw_poll();panel_shortcut_poll();custom_key_poll();wifi_key_poll();menu_key_poll();rec_key_poll();
+        if (!last_slow_poll_ms || poll_ms>=50 || poll_now-last_slow_poll_ms>=250) {
+            last_slow_poll_ms=poll_now;
+            media_power_poll();qs_poll();nx_body_poll();usb_storage_poll(0);
+            if (!media_paused) media_io_poll(&manager);
+            nx_media_watch_poll();nx_discovery_poll(media_paused);xw_input_watchdog();
+        }
     }
     usb_storage_shutdown();custom_key_shutdown();wifi_key_shutdown();menu_key_shutdown();rec_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_scratch);mjpeg_scratch=NULL;mjpeg_scratch_cap=0;media_power_shutdown();mg_mgr_free(&manager);xw_shutdown();return result;
 }

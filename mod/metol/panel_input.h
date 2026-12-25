@@ -56,6 +56,7 @@ static void nx_panel_input_finish(struct nx_panel_input *input, int hide) {
     if (!hide && !restore) return;
     XErrorHandler old = XSetErrorHandler(nx_panel_input_ignore_error);
     Window current = None, target = None;
+    int target_revert = input->previous_revert;
     if (restore) {
         input->focus_restored = 1;
         int revert; XWindowAttributes attributes;
@@ -63,7 +64,6 @@ static void nx_panel_input_finish(struct nx_panel_input *input, int hide) {
         /* A stock dialog may already have reclaimed focus. */
         if (current == input->window) {
             target = input->previous_focus;
-            int target_revert = input->previous_revert;
             if (target == None || (target != PointerRoot &&
                 (!XGetWindowAttributes(input->display, target, &attributes) || attributes.map_state != IsViewable))) {
                 target = PointerRoot;
@@ -73,12 +73,12 @@ static void nx_panel_input_finish(struct nx_panel_input *input, int hide) {
                     target_revert = RevertToParent;
                 }
             }
-            XSetInputFocus(input->display, target, target_revert, CurrentTime);
         }
     }
-    /* Focus and unmap are ordered on one connection. Fence both requests
-     * before forwarding any queued input, with the error handler in place. */
+    /* Uncover stock before it receives focus and repaints. Fence both requests
+     * before forwarding queued input. */
     if (hide) XUnmapWindow(input->display, input->window);
+    if (target != None) XSetInputFocus(input->display, target, target_revert, CurrentTime);
     if (hide || target != None) XSync(input->display, False);
     XSetErrorHandler(old);
     if (hide) input->unmapped = 1;

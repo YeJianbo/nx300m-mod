@@ -11,6 +11,38 @@ static void put(volatile unsigned *p,unsigned n) { __atomic_store_n(p,n,__ATOMIC
 static void copy(void *to,const void *from,unsigned n) {
     unsigned char *d=to; const unsigned char *s=from; while(n--) *d++=*s++;
 }
+#ifdef NX_SFR_SESSION
+/* Bounded retry for transient 0x39 send/restart failures on one config key.
+ * Every failure skips at least one frame, then backs off 1,2,4,8... frame
+ * opportunities so a persistent reject stops hammering without pinning the
+ * key forever after a single transient error. */
+#define NX_SFR_REFRESH_MAX_FAILURES 5U
+static volatile unsigned refresh_retry_key,refresh_retry_count,refresh_retry_skip;
+static void refresh_retry_reset(void) {
+    refresh_retry_key=0; refresh_retry_count=0; refresh_retry_skip=0;
+}
+static int refresh_retry_admit(unsigned key) {
+    if(refresh_retry_key!=key) {
+        refresh_retry_key=key; refresh_retry_count=0; refresh_retry_skip=0;
+        return 1;
+    }
+    if(refresh_retry_skip) { --refresh_retry_skip; return 0; }
+    return 1;
+}
+static void refresh_retry_failed(struct nx_sfr_runtime *s,unsigned key) {
+    if(refresh_retry_key!=key) {
+        refresh_retry_key=key; refresh_retry_count=0; refresh_retry_skip=0;
+    }
+    unsigned count=++refresh_retry_count;
+    if(count>=NX_SFR_REFRESH_MAX_FAILURES) {
+        put(&s->refresh_attempt,key);
+        refresh_retry_skip=0;
+    } else refresh_retry_skip=1U<<(count-1U);
+}
+static void refresh_retry_succeeded(unsigned key) {
+    refresh_retry_key=key; refresh_retry_count=0; refresh_retry_skip=0;
+}
+#endif
 /* An active texture keeps the S2 topology up even at LUT strength 0:
  * without the inserted path the stock effect would bypass both the LUT
  * passthrough texture and this module entirely. Session/S2 only. */
@@ -266,6 +298,17 @@ static int restore(void *opaque) {
     if(rc) probe_note(r,NX_SFR_PROBE_RESTORE);
     return rc;
 }
+/* The zero-strength and identity passthrough paths do not run begin(), so
+ * recheck the same capture/pause classes before copying with texture. */
+static int passthrough_suppressed(void) {
+    struct nx_sfr_runtime *s=&nx_sfr_runtime;
+    if(get(&s->captures)||get(&s->control_pause)||get(&s->bridge.capture_pending)||
+       get(&s->bridge.paused)||get(&s->bridge.fault)||get(&s->s2_fault)) return 1;
+#ifdef NX_SFR_SESSION
+    if(get(&s->b2y_leases)||get(&s->stream_stopped)==1) return 1;
+#endif
+    return 0;
+}
 static int passthrough(void *opaque,void *image,unsigned fx) {
 #ifndef NX_SFR_TEST_SYSCALL
     menu_frame_publish(image);
@@ -277,6 +320,7 @@ static int passthrough(void *opaque,void *image,unsigned fx) {
         else if(r->path==NX_SFT_PATH_RENDER) r->path=NX_SFT_PATH_FALLBACK;
         else if(r->path==NX_SFT_PATH_UNKNOWN||r->path==NX_SFT_PATH_STOCK) r->path=bypass_path(r);
     }
+    if(passthrough_suppressed()) fx=0;
     return nx_sf_ipcs_passthrough(opaque,image,fx);
 }
 static unsigned real_mode(void) {
@@ -330,6 +374,29 @@ static int synthetic_scope(void) {
     struct nx_sfr_origin *o=origin(tid((void *)0),0);
     return o&&get(&o->active);
 }
+/* Match the bridge's integer identity grid and strength mix exactly, once per
+ * selection (never per frame). A strength-100 identity table is the HUD's
+ * "原厂色彩直出" preview: keep cfg.strength and the S2 topology for
+ * diagnostics, but hand the bridge effective strength 0 so it copies instead
+ * of uploading/rendering an identity LUT. probe_once keeps the full render
+ * path for its diagnostic contract. */
+static unsigned identity_sample(unsigned channel,unsigned index) {
+    unsigned coord=channel==0?index/81U:channel==1?(index/9U)%9U:index%9U;
+    return coord*1023U/8U;
+}
+static int selection_identity(const struct nx_sfr_config *c) {
+    unsigned strength=c->strength;
+    if(!strength) return 1;
+    for(unsigned channel=0;channel<3;++channel) {
+        unsigned base_idx=channel*NX_SF_CHANNEL_WORDS;
+        for(unsigned i=0;i<729;++i) {
+            unsigned base=identity_sample(channel,i);
+            unsigned value=c->table[base_idx+i];
+            if((base*(100U-strength)+value*strength+50U)/100U!=base) return 0;
+        }
+    }
+    return 1;
+}
 static int ensure_body(struct nx_sft_record *r) {
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
     struct nx_sfr_config *c=&nx_sfr_config;
@@ -371,9 +438,11 @@ static int ensure_body(struct nx_sft_record *r) {
        __atomic_load_n(&s->bridge.profile.fx,__ATOMIC_ACQUIRE)!=fx) {
         if(r) r->flags|=NX_SFT_F_SELECT;
         struct nx_sft_mark m=nx_sft_enter_stage(r,NX_SFT_SELECT);
+        unsigned strength=c->strength;
+        if(strength&&!c->probe_once&&selection_identity(c)) strength=0;
         /* The adapter reads the same FRAME-owned profile as the LUT. */
-        int rc=nx_sf_select_fx(&s->bridge,c->look_id,generation,c->strength,
-                           c->strength?c->table:(void *)0,c->strength?sizeof c->table:0,fx);
+        int rc=nx_sf_select_fx(&s->bridge,c->look_id,generation,strength,
+                           strength?c->table:(void *)0,strength?sizeof c->table:0,fx);
         nx_sft_leave_stage(r,m,rc);
         if(rc) return rc;
         __atomic_store_n(&s->synced_generation,generation,__ATOMIC_RELEASE);
@@ -483,12 +552,13 @@ int nx_sfr_prepare(void *self,void (*callback)(void)) {
      * bounded owner drain. Its caller already owns +0x44 at this point; a
      * retained power reference is not an active preview transaction.
      * Unknown/direct callers still must not wait for the owner here. */
-    struct nx_sfr_capture_owner *capture=capture_owner(0);
-    if(nx_sfr_config.session_mode&&get(&s->session_initialized)==2&&
-       !(capture&&capture->native)&&
-       (get(&s->session.held)||get(&s->session.state)==NX_IPS_OPENING||
-        get(&s->session.state)==NX_IPS_DRAINING)) {
-        nx_ips_fault(&s->session,-123); commit_trace(r,-16); leave(); return -16;
+    if(nx_sfr_config.session_mode&&get(&s->session_initialized)==2) {
+        struct nx_sfr_capture_owner *capture=capture_owner(0);
+        if(!(capture&&capture->native)&&
+           (get(&s->session.held)||get(&s->session.state)==NX_IPS_OPENING||
+            get(&s->session.state)==NX_IPS_DRAINING)) {
+            nx_ips_fault(&s->session,-123); commit_trace(r,-16); leave(); return -16;
+        }
     }
 #endif
     /* Keep this lease until the real FinishOperation, even when Prepare fails:
@@ -573,6 +643,7 @@ __attribute__((noinline)) unsigned nx_sfr_liveview_mode(void *self) {
             put(&s->s2_path,0);
             #ifdef NX_SFR_SESSION
             put(&s->refresh_attempt,0);
+            refresh_retry_reset();
             sync_sensor_fps(0);
             #endif
             goto stock;
@@ -861,6 +932,12 @@ void nx_sfr_frame_callback(void *self,int which,void *image,void *data,unsigned 
      * operation, healthy session) — exactly where the refresh queue below is
      * allowed to act. */
     if(which!=1||c->profile!=NX_SFR_S2||c->probe_once) { leave(); return; }
+    /* A stopped preview still owes any queued work, path teardown and
+     * factory FPS restoration. Only a fully settled stop can skip them. */
+    if(!c->enabled&&!get(&s->s2_path)&&!get(&s->saved_sensor_fps)&&
+       !get(&s->refresh_pending)&&!get(&s->refresh_queued)&&!get(&s->mail.seq)) {
+        leave(); return;
+    }
     /* The native focus transition owns the stream until its return. Leave
      * mail queued and never ask the controller to reinsert S2 underneath it. */
     if(native_focus(c->common_instance())) { leave(); return; }
@@ -890,10 +967,14 @@ void nx_sfr_frame_callback(void *self,int which,void *image,void *data,unsigned 
         unsigned wanted=refresh_goal(),key=(c->generation<<1)|wanted;
         /* A cap change arrives as a config poke (generation++), so the rate
          * difference is the only signal; the safe switch point is the same
-         * queued 0x39 rebuild, deferred while capture/encoding is settling. */
+         * queued 0x39 rebuild, deferred while capture/encoding is settling.
+         * The disable direction tears the topology down too, so it uses the
+         * same encoder guard; the effect itself has already stopped through
+         * the config state. */
         int need_fps=fps_pending(wanted);
         if((wanted!=get(&s->s2_path)||need_fps)&&get(&s->refresh_attempt)!=key&&
-           real_mode()==15&&refresh_running()&&(!wanted||!capture_settling(c,s))&&
+           !get(&s->refresh_queued)&&real_mode()==15&&refresh_running()&&
+           !capture_settling(c,s)&&refresh_retry_admit(key)&&
            __sync_bool_compare_and_swap(&s->refresh_queued,0,1)) {
             /* Same 12-byte payload as ChangeUserInfo(0x39), with IPC_NOWAIT.
              * Stock Send uses blocking msgsnd; a full controller queue must
@@ -905,7 +986,7 @@ void nx_sfr_frame_callback(void *self,int which,void *image,void *data,unsigned 
             if(!rc) {
                 unsigned now=session_ms();
                 put(&s->refresh_start_ms,now?now:1U);
-            } else { put(&s->refresh_attempt,key); put(&s->refresh_queued,0); }
+            } else { refresh_retry_failed(s,key); put(&s->refresh_queued,0); }
         }
     }
     leave();
@@ -944,25 +1025,25 @@ int nx_sfr_message_handle(void *self) {
     int result=original(self);
     struct nx_sfr_config *c=&nx_sfr_config;
     struct nx_sfr_runtime *s=&nx_sfr_runtime;
-    if(__sync_bool_compare_and_swap(&s->refresh_queued,1,2)) {
+    if(get(&s->refresh_queued)==1&&__sync_bool_compare_and_swap(&s->refresh_queued,1,2)) {
         if(!get(&s->refresh_pending)&&!get(&s->captures)&&!get(&s->b2y_leases)&&!get(&s->control_pause)&&
            c->profile==NX_SFR_S2&&!c->probe_once&&!native_focus(c->common_instance())&&
            real_mode()==15&&refresh_running()) {
             unsigned wanted=refresh_goal();
             /* The frame callback saw an idle encoder, but the controller can
-             * consume this request later. Re-read the same factory counters
-             * here: a rebuild authorized while encoding is busy is exactly
-             * what the settling window forbids. Only the enable direction is
-             * gated; closing the preview keeps the stock direct path. A
-             * rejected request releases the queue slot, leaves the expected
-             * goal (s2_path/fps) in place and does not record refresh_attempt,
-             * so the next frame retries. */
-            if(wanted&&capture_encode_busy(c)) {
-                __sync_fetch_and_add(&s->refresh_deferred,1);
+             * consume this request later. Re-run the full settling guard here
+             * (factory counters plus the post-capture quiet window): a rebuild
+             * authorized during either is what the guard forbids. This applies
+             * to both enable and disable: effect stop stays immediate, teardown
+             * waits. A rejected request releases the queue slot, leaves the
+             * expected goal (s2_path/fps) in place and does not record
+             * refresh_attempt, so the next frame retries (bounded by the retry
+             * fallback). */
+            if(capture_settling(c,s)) {
                 s->refresh_error=-12;
             }
             else if(wanted!=get(&s->s2_path)||fps_pending(wanted)) {
-                put(&s->refresh_attempt,(c->generation<<1)|wanted);
+                unsigned key=(c->generation<<1)|wanted;
                 void *liveview=c->liveview_instance();
                 /* Native Start does not refresh its cached SmartFilter mode.
                  * After a native-first Create that cache can already equal
@@ -970,13 +1051,22 @@ int nx_sfr_message_handle(void *self) {
                  * Keep the stock mode-admission check and cache update, then
                  * rebuild for the observed topology mismatch itself. */
                 if(c->liveview_restart_allowed(liveview)) {
+                    put(&s->refresh_attempt,key);
+                    refresh_retry_succeeded(key);
                     (void)c->liveview_changed(liveview,0x39);
                     put(&s->refresh_pending,1);
                     __sync_fetch_and_add(&s->refresh_dispatches,1);
                     c->liveview_change_state(liveview,14);
-                } else s->refresh_error=-11;
+                } else {
+                    s->refresh_error=-11;
+                    refresh_retry_failed(s,key);
+                }
             }
-            else put(&s->refresh_attempt,(c->generation<<1)|wanted);
+            else {
+                unsigned key=(c->generation<<1)|wanted;
+                put(&s->refresh_attempt,key);
+                refresh_retry_succeeded(key);
+            }
         }
         put(&s->refresh_queued,0);
     }

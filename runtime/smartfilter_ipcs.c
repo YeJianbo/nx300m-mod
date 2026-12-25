@@ -1,7 +1,11 @@
 /* Native API adapter. The VM replaces the UDD device boundary, not this
  * transaction, cache handoff, LUT upload or restoration implementation. */
 #include "smartfilter_ipcs.h"
+#ifdef NX_SFR_SESSION
+#define NX_TEXTURE_PREVIEW_TINT_BOUNDS
+#endif
 #include "nx_texture.h"
+#undef NX_TEXTURE_PREVIEW_TINT_BOUNDS
 
 static void clear(void *p, unsigned n) { unsigned char *v=p; while(n--) *v++=0; }
 static __attribute__((noinline)) void copy(void *to, const void *from, unsigned n) {
@@ -96,7 +100,11 @@ int nx_sf_ipcs_begin(void *opaque) {
     return NX_SF_OK;
 }
 
-struct frame { unsigned y,uv,oy,ouv,bytes,chroma,w,h,stride,texture_uv; };
+struct frame {
+    unsigned y,uv,oy,ouv,bytes,chroma,w,h,stride;
+    struct nx_tex_dirty_rows texture_uv;
+    unsigned texture_start;
+};
 /* Only the single admitted preview frame uses this slot. Emergency
  * passthrough has fx=0 and cannot touch it or the static grain cache. */
 #ifdef NX_SFR_SESSION
@@ -106,8 +114,12 @@ struct frame { unsigned y,uv,oy,ouv,bytes,chroma,w,h,stride,texture_uv; };
 static unsigned tex_last_fx,tex_overruns,tex_active,tex_cooldown;
 #ifdef NX_SFR_MIST_NEON
 static unsigned tex_trial,tex_best[2];
-void nx_preview_map_neon(struct nx_tex_work *,const unsigned char *,unsigned,unsigned,unsigned,unsigned);
+void nx_preview_map_neon(struct nx_tex_work *,const unsigned char *,unsigned,unsigned,unsigned,unsigned,int);
 void nx_preview_luma_neon(struct nx_tex_work *,unsigned char *,unsigned,unsigned,unsigned,unsigned);
+void nx_preview_luma_grain_neon(struct nx_tex_work *,unsigned char *,unsigned,unsigned,unsigned,unsigned,const short (*)[100]);
+void nx_preview_detail_neon(struct nx_tex_work *,const unsigned char *,unsigned,unsigned,unsigned);
+void nx_preview_mix_neon(const struct nx_tex_work *,unsigned char *,unsigned char *,unsigned,unsigned,
+                         unsigned,unsigned,const short (*)[100],struct nx_tex_dirty_rows *);
 #endif
 static unsigned tex_us(void) {
     unsigned ts[2];
@@ -163,13 +175,19 @@ static inline __attribute__((always_inline)) void preview_blur(unsigned char *ma
     nx_tex_blur(map,cols,rows);
 }
 static void preview_detail(struct nx_tex_work *t,const unsigned char *y,unsigned w,
-                        unsigned h,unsigned stride,unsigned fx) {
+                        unsigned h,unsigned stride,unsigned fx,int simd) {
     unsigned s=nx_tex_scale_shift(w,h),step=1u<<s;
     t->shift=s;t->cols=(w+step-1)>>s;t->rows=(h+step-1)>>s;
     if(!nx_tex_spatial(fx))return;
     /* Four samples per axis, clamped at the actual picture boundary.
      * Retain the peak term so highlights survive downsampling. */
     unsigned skip=step>4?step>>2:1, bits=s>2?4:2*s;
+#ifdef NX_SFR_MIST_NEON
+    if(simd&&!(w&31))nx_preview_detail_neon(t,y,stride,(fx>>12)!=5,fx&0xc00);
+    else
+#else
+    (void)simd;
+#endif
 #ifdef __arm__
     /* At 800x480 with an eight-byte aligned plane, unroll the four sampled
      * words per tile and keep the alignment test and DSP constants outside
@@ -266,8 +284,8 @@ static void preview_detail(struct nx_tex_work *t,const unsigned char *y,unsigned
 }
 /* Keep the sampling loop independent of register pressure in scatter. */
 static __attribute__((noinline)) void preview_map(struct nx_tex_work *t,const unsigned char *y,unsigned w,
-                        unsigned h,unsigned stride,unsigned fx) {
-    if(!nx_tex_plain_mist(fx))preview_detail(t,y,w,h,stride,fx);
+                        unsigned h,unsigned stride,unsigned fx,int light) {
+    if(!nx_tex_plain_mist(fx))preview_detail(t,y,w,h,stride,fx,0);
     if(!(fx&3)||!(fx&60))return;
     if(nx_tex_scale_shift(w,h)!=3 || ((w|h)&3u) || (((unsigned long)y|stride)&3u)) {
         nx_mist_prepare(t,y,w,h,stride,fx);
@@ -282,12 +300,13 @@ static __attribute__((noinline)) void preview_map(struct nx_tex_work *t,const un
         for(unsigned x=0;x<w;x+=4) {
             unsigned sum=0;
             for(unsigned r=0;r<4;r++) {
+                if(light&&(r==1||r==2))continue;
                 unsigned v;
                 __builtin_memcpy(&v,row+r*stride+x,4);
                 __asm__("" : "+r"(v));
                 sum+=response[v&255]+response[(v>>8)&255]+response[(v>>16)&255]+response[v>>24];
             }
-            out[x>>2]=sum; /* 16 samples, Q4. */
+            out[x>>2]=light?sum*2:sum; /* Normalise both samplers to Q4. */
         }
     }
     nx_mist_finish(t,fx);
@@ -319,16 +338,87 @@ static inline unsigned preview_mist_word(unsigned y,const unsigned char *row) {
  * 800x480 grid, never luma or the brightness-dependent grain delta. */
 static short preview_noise[60][100];
 static unsigned preview_noise_fx;
+static unsigned preview_grain_tiles[60][4];
+static void preview_cache_grain(unsigned fx) {
+    unsigned grain_fx=fx&0x3c0;
+    if(preview_noise_fx!=grain_fx) {
+        for(unsigned by=0;by<60;by++) {
+            unsigned mask=0;
+            for(unsigned bx=0;bx<100;bx++) {
+                int noise=nx_tex_grain_factor(fx,bx,by,0x529af137u);
+                preview_noise[by][bx]=noise;
+                /* At peak luma envelope 16256, |noise| <= 32 still
+                 * rounds to zero. Those tiles need no pixel reads. */
+                if(noise < -32 || noise > 32)mask|=1u<<(bx&31);
+                if((bx&31)==31||bx==99) {
+                    preview_grain_tiles[by][bx>>5]=mask;
+                    mask=0;
+                }
+            }
+        }
+        preview_noise_fx=grain_fx;
+    }
+}
+static inline __attribute__((always_inline)) void preview_grain_tile(unsigned char *p,
+        unsigned stride,int noise) {
+#ifdef __arm__
+    unsigned a2;
+    __builtin_memcpy(&a2,p+2*stride,4);
+    /* Reuse the centre word when applying the correction. */
+    __asm__("" : "+r"(a2));
+    int v=((unsigned char *)&a2)[2];
+#else
+    int v=p[2*stride+2];
+#endif
+    /* Even the largest factor (765) shifts the centre by less than its
+     * distance to either endpoint, after rounding. */
+    int delta=(noise*v*(255-v)+524288)>>20;
+    if(!delta)return;
+#ifdef __arm__
+    unsigned a0,a1,a3;
+    unsigned amount=(unsigned)(delta<0?-delta:delta)*0x01010101u;
+    __builtin_memcpy(&a0,p,4);
+    __builtin_memcpy(&a1,p+stride,4);
+    __builtin_memcpy(&a3,p+3*stride,4);
+    if(delta>0) {
+        __asm__("uqadd8 %0,%0,%4\n\tuqadd8 %1,%1,%4\n\tuqadd8 %2,%2,%4\n\tuqadd8 %3,%3,%4"
+            :"+&r"(a0),"+&r"(a1),"+&r"(a2),"+r"(a3):"r"(amount));
+    } else {
+        __asm__("uqsub8 %0,%0,%4\n\tuqsub8 %1,%1,%4\n\tuqsub8 %2,%2,%4\n\tuqsub8 %3,%3,%4"
+            :"+&r"(a0),"+&r"(a1),"+&r"(a2),"+r"(a3):"r"(amount));
+    }
+    __builtin_memcpy(p,&a0,4);
+    __builtin_memcpy(p+stride,&a1,4);
+    __builtin_memcpy(p+2*stride,&a2,4);
+    __builtin_memcpy(p+3*stride,&a3,4);
+#else
+    for(unsigned row=0;row<4;row++)preview_delta(p+row*stride,4,delta);
+#endif
+}
+static void preview_grain_800(unsigned char *y,unsigned stride,unsigned fx) {
+    preview_cache_grain(fx);
+    for(unsigned j=0;j<480;j+=4) {
+        const short *noise=preview_noise[j>>3];
+        const unsigned *tiles=preview_grain_tiles[j>>3];
+        unsigned char *row=y+j*stride;
+        for(unsigned group=0;group<4;group++) {
+            unsigned mask=tiles[group];
+            while(mask) {
+                unsigned col=group*32+__builtin_ctz(mask);
+                mask&=mask-1;
+                unsigned char *p=row+8*col;
+                int factor=noise[col];
+                preview_grain_tile(p,stride,factor);
+                preview_grain_tile(p+4,stride,factor);
+            }
+        }
+    }
+}
 static inline __attribute__((always_inline)) void preview_luma8(const struct nx_tex_work *t,unsigned char *y,
         unsigned w,unsigned h,unsigned stride,unsigned fx,int mist,int grain) {
     unsigned gain=mist?nx_mist_gain(fx):0;
     int cached=grain && w==800 && h==480;
-    unsigned grain_fx=fx&0x3c0;
-    if(cached && preview_noise_fx!=grain_fx) {
-        for(unsigned by=0;by<60;by++)for(unsigned bx=0;bx<100;bx++)
-            preview_noise[by][bx]=nx_tex_grain_factor(fx,bx,by,0x529af137u);
-        preview_noise_fx=grain_fx;
-    }
+    if(cached)preview_cache_grain(fx);
     for(unsigned j=0;j<h;j+=4) {
         unsigned char *p=y+j*stride;
         const unsigned char *field=(const unsigned char *)t->energy+(j>>2)*NX_MIST_W;
@@ -366,48 +456,9 @@ static inline __attribute__((always_inline)) void preview_luma8(const struct nx_
                 for(unsigned z=0;z<4;z++)__builtin_memcpy(p+z*stride,&rows[z],4);
                 continue;
             }
-#ifdef __arm__
-            /* Reuse the centre sample's row when applying the correction. */
-            unsigned a2;
-            __builtin_memcpy(&a2,p+2*stride,4);
-            /* Keep one aligned word load. Clang otherwise splits it into
-             * a halfword and two bytes to extract the centre sample. */
-            __asm__("" : "+r"(a2));
-            int v=((unsigned char *)&a2)[2],delta;
-#else
-            int v=p[2*stride+2],delta;
-#endif
             if(cached)noise=preview_noise[j>>3][i>>3];
             else if(!(i&4))noise=nx_tex_grain_factor(fx,i>>3,j>>3,0x529af137u);
-            delta=nx_tex_clip(v+((noise*v*(255-v)+524288)>>20))-v;
-            if(!delta)continue;
-#ifdef __arm__
-            /* Grain alone shares a signed correction. Broadcast once
-             * and saturate all 16 luma samples without touching chroma. */
-            {
-                unsigned a0,a1,a3;
-                unsigned amount=(unsigned)(delta<0?-delta:delta)*0x01010101u;
-                __builtin_memcpy(&a0,p,4);
-                __builtin_memcpy(&a1,p+stride,4);
-                __builtin_memcpy(&a3,p+3*stride,4);
-                if(delta>0) {
-                    __asm__("uqadd8 %0,%0,%4\n\tuqadd8 %1,%1,%4\n\tuqadd8 %2,%2,%4\n\tuqadd8 %3,%3,%4"
-                        :"+&r"(a0),"+&r"(a1),"+&r"(a2),"+r"(a3):"r"(amount));
-                } else {
-                    __asm__("uqsub8 %0,%0,%4\n\tuqsub8 %1,%1,%4\n\tuqsub8 %2,%2,%4\n\tuqsub8 %3,%3,%4"
-                        :"+&r"(a0),"+&r"(a1),"+&r"(a2),"+r"(a3):"r"(amount));
-                }
-                __builtin_memcpy(p,&a0,4);
-                __builtin_memcpy(p+stride,&a1,4);
-                __builtin_memcpy(p+2*stride,&a2,4);
-                __builtin_memcpy(p+3*stride,&a3,4);
-            }
-#else
-            preview_delta(p,4,delta);
-            preview_delta(p+stride,4,delta);
-            preview_delta(p+2*stride,4,delta);
-            preview_delta(p+3*stride,4,delta);
-#endif
+            preview_grain_tile(p,stride,noise);
         }
     }
 }
@@ -420,35 +471,47 @@ static __attribute__((noinline)) void preview_grain_only8(const struct nx_tex_wo
         unsigned w,unsigned h,unsigned stride,unsigned fx) {
     preview_luma8(t,y,w,h,stride,fx,0,1);
 }
-static void preview_texture(struct frame *f,unsigned char *y,unsigned char *uv,unsigned fx,int simd) {
+static void preview_texture(struct frame *f,unsigned char *y,unsigned char *uv,unsigned fx,int simd,int light) {
 #ifndef NX_SFR_MIST_NEON
     (void)simd;
 #endif
     unsigned w=f->w,h=f->h,stride=f->stride;
     struct nx_tex_work *work=(struct nx_tex_work *)(unsigned long)
         (nx_sfr_config.work_base+NX_SFR_PREVIEW_WORK_OFFSET);
+    int spatial=nx_tex_spatial(fx);
 #ifdef NX_SFR_MIST_NEON
     if(simd) {
-        nx_mist_geometry(work,w,h);
-        nx_preview_map_neon(work,y,w,h,stride,fx);
+        if(!nx_tex_plain_mist(fx))preview_detail(work,y,w,h,stride,fx,1);
+        if((fx&3)&&(fx&60)) {
+            nx_mist_geometry(work,w,h);
+            nx_preview_map_neon(work,y,w,h,stride,fx,light);
+        }
     } else
 #endif
-        preview_map(work,y,w,h,stride,fx);
-    f->texture_uv=fx&0xc00u;
+        preview_map(work,y,w,h,stride,fx,light);
+    f->texture_uv=(struct nx_tex_dirty_rows){h,0};
     if((fx&3)&&(fx&60)&&nx_mist_scatter(work,fx,y,w,h,stride,uv,2,0,0)){
-        nx_mist_uv(work,y,uv,w,h,stride,2);
-        f->texture_uv=1;
+        f->texture_uv=nx_mist_uv(work,y,uv,w,h,stride,2);
     }
 #ifdef NX_SFR_MIST_NEON
-    if(simd) {
-        nx_preview_luma_neon(work,y,w,h,stride,fx);
+    if(simd && nx_tex_plain_mist(fx)) {
+        if(fx&0xc0) {
+            preview_cache_grain(fx);
+            nx_preview_luma_grain_neon(work,y,w,h,stride,fx,preview_noise);
+        } else nx_preview_luma_neon(work,y,w,h,stride,fx);
+        return;
+    }
+    if(simd && spatial) {
+        if(fx&0xc0)preview_cache_grain(fx);
+        nx_preview_mix_neon(work,y,uv,w,h,stride,fx,(fx&0xc0)?preview_noise:0,&f->texture_uv);
         return;
     }
 #endif
     if(work->shift==3 && !((w|h)&7u) &&
        !(((unsigned long)y|stride)&3u)) {
-        if(!nx_tex_spatial(fx)) {
-            preview_grain_only8(work,y,w,h,stride,fx);
+        if(!spatial) {
+            if(w==800&&h==480)preview_grain_800(y,stride,fx);
+            else preview_grain_only8(work,y,w,h,stride,fx);
             return;
         }
         if(nx_tex_plain_mist(fx)) {
@@ -458,18 +521,31 @@ static void preview_texture(struct frame *f,unsigned char *y,unsigned char *uv,u
         }
     }
     unsigned shift=8-work->shift;
-    /* Share the low-frequency correction across a 4x4 patch. Keep the
-     * original luma detail and never write the padded end of a row. */
+    int cached_grain=(fx&0xc0)&&w==800&&h==480;
+    if(cached_grain)preview_cache_grain(fx);
+    /* At 800x480 each 4x4 centre already lies on a mist sample. Keep
+     * that same centre under load, including near the edge of a light. */
     for(unsigned j=0;j<h;j+=4)for(unsigned i=0;i<w;i+=4){
         unsigned nx=w-i<4?w-i:4,ny=h-j<4?h-j:4;
         unsigned x=i+nx/2,row=j+ny/2;
-        int warm,base=y[row*stride+x];
-        int delta=nx_tex_pixel(fx,work,x<<shift,row<<shift,x,row,
+        int warm,base=y[row*stride+x],delta;
+        if(work->shift==3 && nx==4 && ny==4) {
+            int detail=(fx>>12)!=5?nx_tex_sample(work->light,NX_TEX_W,work->cols,work->rows,x<<5,row<<5):0;
+            int glow=(fx&0xc00)?nx_tex_sample(work->glow,NX_TEX_W,work->cols,work->rows,x<<5,row<<5):0;
+            int mist=(fx&3)&&(fx&60)?nx_mist_field(work)[(j>>2)*NX_MIST_W+(i>>2)]:0;
+            int noise=cached_grain?preview_noise[row>>3][x>>3]:
+                (fx&0xc0)?nx_tex_grain_factor(fx,x>>3,row>>3,0x529af137u):0;
+            delta=nx_tex_mapped(fx,detail,glow,mist,noise,base,&warm)-base;
+        } else delta=nx_tex_pixel(fx,work,x<<shift,row<<shift,x,row,
                                0x529af137u,base,&warm)-base;
         if(delta)for(unsigned k=0;k<ny;k++)preview_delta(y+(j+k)*stride+i,nx,delta);
-        if(warm)for(unsigned k=0;k<ny;k+=2)for(unsigned a=0;a<nx;a+=2){
-            unsigned char *c=uv+((j+k)>>1)*stride+i+a;
-            c[0]=nx_tex_clip(c[0]-((warm+1)>>1));c[1]=nx_tex_clip(c[1]+warm);
+        if(warm){
+            if(j<f->texture_uv.first)f->texture_uv.first=j;
+            if(j+ny>f->texture_uv.end)f->texture_uv.end=j+ny;
+            for(unsigned k=0;k<ny;k+=2)for(unsigned a=0;a<nx;a+=2){
+                unsigned char *c=uv+((j+k)>>1)*stride+i+a;
+                c[0]=nx_tex_clip(c[0]-((warm+1)>>1));c[1]=nx_tex_clip(c[1]+warm);
+            }
         }
     }
 }
@@ -486,6 +562,7 @@ static int apply_texture(struct nx_sf_ipcs *s, struct frame *f, unsigned y, unsi
 #ifndef NX_SFR_SESSION
     (void)s; (void)f; (void)y; (void)uv; (void)fx; return 0;
 #else
+    if(!fx)return 0; /* Emergency copies do not own the sampler state. */
     if(fx!=tex_last_fx){
         if (!nx_tex_valid(fx)) { ++s->tex_failures; return -1; }
         tex_last_fx=fx;tex_overruns=tex_cooldown=0;
@@ -497,26 +574,28 @@ static int apply_texture(struct nx_sf_ipcs *s, struct frame *f, unsigned y, unsi
         tex_active=nx_tex_active(fx);
     }
     if(!tex_active)return 0;
-    /* Back off briefly under sustained load. A capture can stall the
-     * preview thread twice without a new settings word ever arriving. */
-    if(tex_cooldown){--tex_cooldown;++s->tex_failures;return -1;}
+    /* Under pressure keep the current frame, colour and scattering radii.
+     * Reduce exposure samples until compute plus cache publication recovers. */
+    int light=tex_cooldown!=0;
     int simd=0;
 #ifdef NX_SFR_MIST_NEON
     /* Compare complete frames in ABBA order. Do not run both kernels on
      * one frame or use a stale frame when capture delays the next one. */
-    int eligible=nx_sfr_config.still_neon && nx_tex_plain_mist(fx) && !(fx&0xc0) &&
-        !(f->w&15) && !(f->h&7) && !((y|f->stride)&7) && nx_tex_scale_shift(f->w,f->h)==3;
-    if(eligible)simd=tex_trial<4?(tex_trial==1||tex_trial==2):tex_best[1]<tex_best[0];
+    int eligible=nx_sfr_config.still_neon && nx_tex_spatial(fx) &&
+        !(f->w&15) && !(f->h&7) && !((y|f->stride)&7) && nx_tex_scale_shift(f->w,f->h)==3 &&
+        (!(fx&0xc0) || (f->w==800 && f->h==480));
+    if(eligible)simd=!light&&tex_trial<4?(tex_trial==1||tex_trial==2):tex_best[1]<tex_best[0];
 #endif
     unsigned begin=tex_us();
+    f->texture_start=begin;
     ++s->tex_frames;
-    preview_texture(f,(unsigned char *)y,(unsigned char *)uv,fx,simd);
+    preview_texture(f,(unsigned char *)y,(unsigned char *)uv,fx,simd,light);
     unsigned end=tex_us();
     s->tex_done_us=end;
     s->tex_width=f->w;s->tex_height=f->h;s->tex_stride=f->stride;
     if(begin&&end) {
 #ifdef NX_SFR_MIST_NEON
-        if(eligible && tex_trial<4) {
+        if(eligible && !light && tex_trial<4) {
             if(end-begin<tex_best[simd])tex_best[simd]=end-begin;
             ++tex_trial;
         }
@@ -524,13 +603,23 @@ static int apply_texture(struct nx_sf_ipcs *s, struct frame *f, unsigned y, unsi
         s->tex_compute_us+=end-begin;
         if(end-begin>s->tex_compute_max_us)s->tex_compute_max_us=end-begin;
     }
-    /* Leave at least 9 ms for the rest of the common 30 fps path. */
-    unsigned budget=nx_sfr_config.fps_limit==30?24000u:16000u;
-    tex_overruns=begin&&end&&end-begin>budget?tex_overruns+1:0;
-    if(tex_overruns>=2){tex_overruns=0;tex_cooldown=4;}
     return 1;
 #endif
 }
+#ifdef NX_SFR_SESSION
+static void texture_budget(const struct frame *f,unsigned published) {
+    if(!f->texture_start||!published)return;
+    unsigned elapsed=published-f->texture_start;
+    unsigned budget=nx_sfr_config.fps_limit==30?24000u:16000u;
+    if(tex_cooldown) {
+        if(elapsed<budget-budget/4)--tex_cooldown;
+        else tex_cooldown=4;
+    } else {
+        tex_overruns=elapsed>budget?tex_overruns+1:0;
+        if(tex_overruns>=2){tex_overruns=0;tex_cooldown=4;}
+    }
+}
+#endif
 static int geometry(struct nx_sf_ipcs *s,void *image,struct frame *f,struct nx_sft_record *r) {
     const struct nx_sf_ipcs_api *a=&s->api;
     unsigned w=a->width(image),h=a->height(image),stride=a->stride(image);
@@ -613,14 +702,23 @@ int nx_sf_ipcs_render(void *opaque,void *image,const unsigned short *lut) {
     unsigned publish_begin=s->tex_done_us;
     ++s->tex_publishes;
 #endif
-    /* Neutral light needs only the luma publish, even with mist on. */
-    if(!f.texture_uv) {
+    /* The CPU edits chroma only in affected rows. The earlier full flush
+     * already handles the device's writes for all other UV rows. */
+    if(f.texture_uv.first==0&&f.texture_uv.end==f.h)
+        rc=timed_cache(s,image,f.oy,f.ouv,&f,r,NX_SFT_FLUSH_OUT);
+    else {
         m=nx_sft_enter_stage(r,NX_SFT_FLUSH_OUT);
         rc=s->api.flush(image,f.oy,f.bytes);
+        if(!rc&&f.texture_uv.end) {
+            unsigned first=f.texture_uv.first/2*f.stride;
+            unsigned end=f.texture_uv.end/2*f.stride;
+            rc=s->api.flush(image,f.ouv+first,end-first);
+        }
         nx_sft_leave_stage(r,m,rc);
-    } else rc=timed_cache(s,image,f.oy,f.ouv,&f,r,NX_SFT_FLUSH_OUT);
+    }
 #ifdef NX_SFR_SESSION
     unsigned published=tex_us();
+    texture_budget(&f,published);
     if(publish_begin&&published) {
         s->tex_publish_us+=published-publish_begin;
         if(published-publish_begin>s->tex_publish_max_us)s->tex_publish_max_us=published-publish_begin;
@@ -678,6 +776,12 @@ int nx_sf_ipcs_passthrough(void *opaque,void *image,unsigned fx) {
     /* Strength-0 / identity selections reach the output through this copy;
      * texture belongs on the just-copied current frame, before the single
      * flush below publishes it. A rejected texture keeps the clean copy. */
-    (void)apply_texture(s,&f,f.oy,f.ouv,fx);
-    return timed_cache(s,image,f.oy,f.ouv,&f,r,NX_SFT_FLUSH_OUT);
+    int tex=apply_texture(s,&f,f.oy,f.ouv,fx);
+    rc=timed_cache(s,image,f.oy,f.ouv,&f,r,NX_SFT_FLUSH_OUT);
+#ifdef NX_SFR_SESSION
+    if(tex>0)texture_budget(&f,tex_us());
+#else
+    (void)tex;
+#endif
+    return rc;
 }

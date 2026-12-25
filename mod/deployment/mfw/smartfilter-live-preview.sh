@@ -7,10 +7,12 @@ PATH=/bin:/usr/bin:/sbin:/usr/sbin
 export PATH
 fail() { printf 'SmartFilter preview: %s\n' "$*" >&2; exit 1; }
 command=${1:-status}
+boot_restore=0
 [ "$#" -le 1 ] || fail 'unexpected arguments'
 case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
-    panel-session|panel-enable|panel-pause) ;;
+    boot-enable) boot_restore=1; command=enable-s2 ;;
+    panel-session|panel-enable|panel-pause|lut-off) ;;
     probe-once|test-identity) command=probe-once ;;
     enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|texture-sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, texture-sync, stock, status, stop, restore, diag-export or probe-once' ;;
@@ -31,6 +33,8 @@ case $command in
             /bin/sh "$0" panel-pause </dev/null && exit "$rc"
             [ "$attempt" = 3 ] || sleep 1
         done
+        # Keep the lease record: the next panel-session uses it under the
+        # preview lock to finish this restore before taking over.
         fail '面板预览未恢复' ;;
     panel-enable|panel-pause)
         case ${NX300M_SF_PANEL_LEASE:-} in ''|*[!0-9]*) fail 'panel preview lease required' ;; esac
@@ -165,6 +169,35 @@ panel_owns_preview() {
     [ -f "$panel_owner" ] && [ ! -L "$panel_owner" ] &&
         IFS= read -r owned_by < "$panel_owner" && [ "$owned_by" = "${NX300M_SF_PANEL_LEASE:-}" ]
 }
+panel_owner_exited() {
+    [ -f "$panel_owner" ] && [ ! -L "$panel_owner" ] || return 1
+    IFS= read -r panel_old_owner < "$panel_owner" 2>/dev/null || return 1
+    case $panel_old_owner in ''|*[!0-9]*) return 1 ;; esac
+    [ "$panel_old_owner" -gt 1 ] || return 1
+    kill -0 "$panel_old_owner" 2>/dev/null || return 0
+    panel_owner_stat=
+    IFS= read -r panel_owner_stat 2>/dev/null < "/proc/$panel_old_owner/stat" || return 1
+    case ${panel_owner_stat##*) } in Z*) return 0 ;; esac
+    return 1
+}
+clear_stale_panel_owner() {
+    panel_owner_exited || return 0
+    rm -f "$panel_owner" 2>/dev/null || :
+}
+# Caller holds the preview lock. A failed panel exit leaves its lease record
+# and possibly a still-active panel preview. Finish that panel-pause with the
+# recorded lease before another owner may enable anything; never touch a live
+# panel lease or a preview without this stale panel record as evidence.
+panel_reclaim_stale() {
+    [ -f "$panel_owner" ] && [ ! -L "$panel_owner" ] || return 0
+    panel_owner_exited || return 0
+    IFS= read -r panel_old_lease < "$panel_owner" 2>/dev/null || return 1
+    case $panel_old_lease in ''|*[!0-9]*) return 1 ;; esac
+    [ "$panel_old_lease" -gt 1 ] || return 1
+    NX300M_SF_PANEL_LEASE=$panel_old_lease NX300M_SF_PANEL_LOCK_HELD=1 \
+        /bin/sh "$0" panel-pause </dev/null >/dev/null 5>&- 6>&- || return 1
+    return 0
+}
 [ "$panel_scope" != stop ] || panel_owns_preview || exit 0
 # Pause is often called when preview is already stopped (for example the LUT
 # engine's disable path after a previous pause, or a repeated panel toggle).
@@ -179,6 +212,7 @@ if [ "$command" = pause ] && [ "$panel_scope" != stop ] && [ -z "$value" ] &&
     flock -n 9 || fail 'another preview operation is running'
     backend_value
     if [ -z "$value" ] && [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        clear_stale_panel_owner
         printf 'LUT_PREVIEW_PAUSED already=1\n'
         exit 0
     fi
@@ -286,34 +320,82 @@ if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ]; then
     if [ -f "$source_root/.state/lut-panel-preview" ] &&
        IFS= read -r panel_only < "$source_root/.state/lut-panel-preview" &&
        [ "$panel_only" = 1 ]; then fail '已启用仅面板内预览'; fi
-    engine=$HERE/bin/lut_engine.arm
-    [ -f "$engine" ] && [ ! -L "$engine" ] && [ -x "$engine" ] || fail 'LUT selection backend unavailable'
-    activate_rc=0
-    NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$engine" activate || activate_rc=$?
-    case $activate_rc in
-        0) ;;
-        6|75) exit "$activate_rc" ;;
-        *) fail 'selected photo LUT could not be activated' ;;
-    esac
-fi
-[ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
-exec 9>/tmp/nx300m-smartfilter-preview.lock
-if ! flock -n 9; then
-    # The boot owner retries a busy preview lock only before admission.
-    if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ] &&
-       [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
-        printf 'SmartFilter preview: another preview operation is running\n' >&2
-        exit 6
+    if [ "$boot_restore" = 1 ]; then
+        # Boot already staged Still. Serialize the final selection read and
+        # preview publication with disable, in engine -> preview lock order.
+        exec 8</var/run/nx300m-lut-engine.lock
+        flock -s -n 8 || exit 6
+    else
+        engine=$HERE/bin/lut_engine.arm
+        [ -f "$engine" ] && [ ! -L "$engine" ] && [ -x "$engine" ] || fail 'LUT selection backend unavailable'
+        activate_rc=0
+        NX300M_LUT_SKIP_PREVIEW_SYNC=1 "$engine" activate || activate_rc=$?
+        case $activate_rc in
+            0) ;;
+            6|75) exit "$activate_rc" ;;
+            *) fail 'selected photo LUT could not be activated' ;;
+        esac
     fi
-    fail 'another preview operation is running'
 fi
-fd9_open=1
+if [ "${NX300M_SF_PANEL_LOCK_HELD:-0}" = 1 ]; then
+    # Reclaim child inherits the caller's locked preview descriptor.
+    fd9_open=0
+else
+    [ ! -L /tmp/nx300m-smartfilter-preview.lock ] || fail 'preview lock is a symbolic link'
+    exec 9>/tmp/nx300m-smartfilter-preview.lock
+    if [ "$command" = lut-off ]; then
+        # A prewarm or panel update can still own the preview lock. Give it a
+        # bounded chance to drain after the engine has committed Off.
+        attempts=0
+        while ! flock -n 9; do
+            [ "$attempts" -lt 20 ] || fail 'another preview operation is running'
+            attempts=$((attempts+1))
+            sleep 0.1
+        done
+    elif ! flock -n 9; then
+        # The boot owner retries a busy preview lock only before admission.
+        if [ "$command" = enable-s2 ] && [ -z "$panel_scope" ] &&
+           [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+            printf 'SmartFilter preview: another preview operation is running\n' >&2
+            exit 6
+        fi
+        fail 'another preview operation is running'
+    fi
+    fd9_open=1
+fi
+if [ "$boot_restore" = 1 ]; then
+    pref=$source_root/.state/lut-preview
+    [ -f "$pref" ] && [ ! -L "$pref" ] &&
+        IFS= read -r preview < "$pref" && [ "$preview" = 1 ] || exit 0
+fi
 if [ -e "$guard" ] || [ -L "$guard" ]; then
     case $open_diagnostic:$command in 1:restore|1:stop|1:pause) ;; *) fail 'previous operation is unresolved' ;; esac
 fi
 backend_value
+selection=/var/run/nx300m-lut-selection
+if [ "$command" = lut-off ]; then
+    case $value in ''|smartfilter) ;; *) fail 'another preview backend is selected' ;; esac
+    # The still-only profile has a resident state file but no preview marker.
+    # Only skip the loader when neither exists, under the preview lock.
+    resident=/var/run/nx300m-smartfilter-$camera_pid.state
+    if [ -z "$value" ] && [ ! -e "$resident" ] && [ ! -L "$resident" ]; then
+        printf 'LUT_PREVIEW_PAUSED already=1\n'
+        exit 0
+    fi
+fi
+if [ "$command" = enable-s2 ] || [ "$command" = texture-sync ]; then
+    [ ! -L "$selection" ] || fail 'selection is a symbolic link'
+    if [ ! -e "$selection" ]; then
+        case $boot_restore:$command in
+            1:enable-s2|0:texture-sync) exit 0 ;;
+            *) fail '请先应用 LUT' ;;
+        esac
+    fi
+fi
 case $panel_scope in
     start)
+        panel_reclaim_stale || fail '旧面板预览恢复失败'
+        backend_value
         [ -z "$value" ] && [ ! -e "$panel_owner" ] && [ ! -L "$panel_owner" ] ||
             fail '已有取景预览'
         # Own partial startup too, so this session can restore on failure.
@@ -323,6 +405,8 @@ case $panel_scope in
     *)
         case $command in
             enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|stock)
+                panel_reclaim_stale || fail '旧面板预览恢复失败'
+                backend_value
                 [ ! -e "$panel_owner" ] && [ ! -L "$panel_owner" ] || fail '面板预览正在使用' ;;
         esac ;;
 esac
@@ -373,17 +457,10 @@ case $command in
             # frame boundary. Anything else falls back to the full transaction
             # inside the loader, so first install and recovery stay guarded.
             [ "$command" != sync ] || operation=hot-apply
-        elif [ "$command" = enable-s2 ]; then
-            # No Look saved yet: arm S2 directly with an identity passthrough
-            # table (strength=100) so liveview preview works independently
-            # without requiring the user to apply a LUT first.
-            [ -x "$HERE/bin/lut_engine.arm" ] || fail 'lut engine unavailable for identity preview'
-            "$HERE/bin/lut_engine.arm" write-identity "$job/table.d4lut" || fail 'cannot generate identity LUT table'
-            chmod 400 "$job/table.d4lut" || fail 'cannot secure identity LUT table'
-            table=$job/table.d4lut
-            look=identity
-            strength=100
-            operation=apply
+        else
+            # Off can remove the selection before it gets the preview lock.
+            [ "$boot_restore" = 1 ] && exit 0
+            fail '请先应用 LUT'
         fi ;;
     texture-sync)
         # Still-texture sync has no table argument: the loader keeps the
@@ -391,7 +468,6 @@ case $command in
         # .state/texture-<look> for the current selection itself.
         selection=/var/run/nx300m-lut-selection
         [ ! -L "$selection" ] || fail 'selection is a symbolic link'
-        look=identity
         if [ -e "$selection" ]; then
             [ -f "$selection" ] && [ "$(stat -c '%u' "$selection")" = "$uid" ] || fail 'invalid current selection'
             read -r generation selected strength extra < "$selection" || fail 'invalid current selection'
@@ -404,6 +480,7 @@ case $command in
             case $strength in ''|*[!0-9]*) fail 'strength must be 0..100' ;; esac
             [ "${#strength}" -le 3 ] && [ "$strength" -le 100 ] || fail 'strength must be 0..100'
             [ ! -L "$source_root/looks" ] && [ ! -L "$source_root/looks/$look" ] || fail 'look directory is a symbolic link'
+        else exit 0
         fi
         ;;
     sync-ram)
@@ -480,6 +557,7 @@ case $command in
     texture-sync) set -- "$@" --s2 ;;
     restore) set -- "$@" --keep-timing ;;
 esac
+[ "$command" != sync-ram ] || set -- "$@" --mailbox-only
 if [ "$open_diagnostic" = 1 ]; then
     case $command in
         test-monochrome-timing) set -- "$@" --session 0 --calltrace 1 ;;
@@ -512,6 +590,9 @@ sf_stage launcher
     case $line in 'Control admission:'*|'Target stop window:'*|'Pause attempt:'*|'Control attempts:'*|'Hot transaction:'*) printf '%s\n' "$line" >&2 ;; esac
 done < "$job/control.stderr"
 [ ! -f "$job/control.json" ] || while IFS= read -r line; do printf '%s\n' "$line"; done < "$job/control.json"
+if [ "$command" = sync-ram ]; then
+    case $rc in 75|76) exit "$rc" ;; esac
+fi
 if [ "$rc" -eq 76 ]; then
     # The latest full request is published and armed; consumption defers while
     # a capture or topology operation holds the frame boundary. This is an
@@ -583,6 +664,7 @@ case $command in
         printf '连续 S2 LUT 请求已提交；请返回取景确认画面，不代表已处理帧。\n' ;;
     restore)
         [ "$value" != smartfilter ] || rm -f "$backend"
+        clear_stale_panel_owner
         printf 'LUT 预览已软停。\n'
         if grep -q '"command":"restore-timing".*"persisted":true' "$job/control.json"; then
             printf '本次采样已保存到相机卡 logs/fn-key.log。\n'
@@ -595,8 +677,9 @@ case $command in
         fi ;;
     stop)
         [ "$value" != smartfilter ] || rm -f "$backend"
+        clear_stale_panel_owner
         printf '取景预览已关闭；照片 LUT 保留。\n' ;;
-    pause)
+    pause|lut-off)
         # Runtime suspension requested by the LUT engine (LUT Off), not a
         # user preview change: stop the hardware path but keep the saved
         # preference untouched so re-applying a LUT restores it.
@@ -610,7 +693,7 @@ case $command in
     stop|restore) preference=0 ;;
     *) preference= ;;
 esac
-if [ -n "$preference" ] && [ -z "$panel_scope" ]; then
+if [ -n "$preference" ] && [ -z "$panel_scope" ] && [ "$boot_restore" = 0 ]; then
     "$HERE/bin/lut_engine.arm" save-preview "$preference" ||
         printf 'PERSIST-WARNING 预览已切换，但开机偏好未保存。\n' >&2
 fi

@@ -321,7 +321,7 @@ static void custom_key_child(int fd,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=250) {
+        if(now-beat>=450) {
             message.context_stage=context.failure;message.context_errno=context.error;
             message.context_address=context.failed_address;
             message.type='H';if(!custom_key_send(fd,&message))break;beat=now;
@@ -329,7 +329,7 @@ static void custom_key_child(int fd,pid_t parent) {
         struct pollfd descriptors[2]={{fd,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0); /* poll has its own finite timeout; do not time idle input. */
-            int result=poll(descriptors,2,200);
+            int result=poll(descriptors,2,450);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -422,7 +422,7 @@ static void custom_key_child(int fd,pid_t parent) {
          * stock hierarchy (MOD panel or elsewhere) so panel keys reach
          * the panel directly; re-register when stock focus returns.
          * Only between transactions: a live grab is never touched. */
-        if(!active && !waiting && now-focus_check>=200) {
+        if(!active && !waiting && now-focus_check>=400) {
             focus_check=now;
             int stocked=custom_key_focus(display,window);
             if(registered && !stocked) {

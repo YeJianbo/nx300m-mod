@@ -103,13 +103,78 @@ static int cacheflush(struct stopped *thread,uint32_t svc,uint32_t address,unsig
     uint32_t args[6]={address,address+size,0,0,0,0},rc;
     return remote_syscall(thread,svc,0xf0002,args,&rc)&&!kernel_error(rc);
 }
+/* Stock 1.15 PopupView::draw: 0x5a = MSG_LENS_DETACHED (including
+ * live-view re-entry), 0x5b = MSG_LENS_ATTACHED. Skip only the display
+ * calls. The 0x5c check-lens warning and all lens state updates stay live. */
+enum { LENS_QUIET=3, LENS_RESTORE=4 };
+static const struct {uint32_t call, args[4], bl;} lens_notices[]={
+    {0x172b1c,{0xe3a0000a,0xe3a0105a,0xe3a02000,0xe3a03000},0xebfffbdd},
+    {0x214980,{0xe3a0000a,0xe3a0105a,0xe3a02000,0xe3a03000},0xebfd7444},
+    {0x2116e4,{0xe3a0000a,0xe3a0105b,0xe3a02003,0xe3a03000},0xebfd80eb}
+};
+/* 1 = all three calls quiet (NOP), 2 = all stock (BL), 0 = mixed/invalid. */
+static int lens_notices_kind(const struct admitted *t) {
+    enum { count=sizeof lens_notices/sizeof lens_notices[0] };
+    const uint32_t nop=0xe1a00000;
+    int quiet=1,stock=1;
+    for(unsigned i=0;i<count;i++){
+        uint32_t at=lens_notices[i].call,word=0;
+        if(!app_bytes(t,at-16,20)||!match(t->mem,at-16,lens_notices[i].args,16)||
+           !read_exact(t->mem,&word,4,at))return 0;
+        if(word!=nop)quiet=0;
+        if(word!=lens_notices[i].bl)stock=0;
+    }
+    return quiet?1:stock?2:0;
+}
+static int lens_notices_match(const struct admitted *t,unsigned mode) {
+    int kind=lens_notices_kind(t);
+    return mode==LENS_QUIET?kind==1:kind==2;
+}
+static int lens_notices_set(unsigned pid,const struct admitted *t,struct stopped *thread,unsigned mode) {
+    enum { count=sizeof lens_notices/sizeof lens_notices[0] };
+    const uint32_t nop=0xe1a00000,svc=t->libc.bias+STOCK_SVC;
+    uint32_t old[count];
+    for(unsigned i=0;i<count;i++){
+        uint32_t at=lens_notices[i].call;
+        if(!app_bytes(t,at-16,20)||!match(t->mem,at-16,lens_notices[i].args,16)||
+           !read_exact(t->mem,&old[i],4,at)||(old[i]!=lens_notices[i].bl&&old[i]!=nop))return 3;
+        for(unsigned j=0;j<nstops;j++)if(stops[j].regs.r[15]==at)return 4;
+    }
+    unsigned touched=0;
+    for(unsigned i=0;i<count;i++){
+        uint32_t at=lens_notices[i].call,word=mode==LENS_QUIET?nop:lens_notices[i].bl;
+        if(old[i]==word)continue;
+        touched|=1u<<i;
+        if(poke(pid,at,&word,4)&&match(t->mem,at,&word,4)&&cacheflush(thread,svc,at,4))continue;
+        for(unsigned j=0;j<=i;j++)if(touched&(1u<<j)){
+            uint32_t back=lens_notices[j].call;
+            if(!poke(pid,back,&old[j],4)||!match(t->mem,back,&old[j],4)||
+               !cacheflush(thread,svc,back,4))transaction_poisoned=1;
+        }
+        return 3;
+    }
+    return 0;
+}
 static int mutate(unsigned pid,unsigned mode) {
     struct admitted t;memset(&t,0,sizeof t);t.mem=t.libc.fd=-1;
     int rc=3,patch_attempted=0;uint32_t region=0;struct stopped *main_thread=NULL;
     const char *stage="running-file-admission";
     if(!inspect(pid,&t,1))goto done;
+    /* Read-only precheck before pausing any thread: repeated service entry or
+     * wake must not attach when the live camera already has the target state. */
+    if(mode>=LENS_QUIET){
+        if(lens_notices_match(&t,mode)){
+            close_target(&t);
+            printf("pid=%u lens-notices=%s\n",pid,mode==LENS_QUIET?"quiet":"stock");
+            return 0;
+        }
+    }else if(t.region?t.config.mode==mode:mode==0){
+        close_target(&t);
+        printf("%u %u %u\n",pid,mode,t.region?1u:0u);
+        return 0;
+    }
     /* Large immutable files are checked while the camera is running. */
-    stage="all-thread-attach";if(!attach_all(pid))goto done;
+    stage="all-thread-attach";if(!attach_all(pid)){if(mode>=LENS_QUIET)rc=4;goto done;}
     struct thread id;struct stat64 st;
     if(!task_identity(pid,pid,&id)||id.start!=t.start||!executable(pid,&st,0)||!same_file(&st,&t.executable)||!load_maps(pid))goto done;
     for(unsigned i=0;i<nstops;i++){
@@ -124,6 +189,9 @@ static int mutate(unsigned pid,unsigned mode) {
     if(!inspect(pid,&stopped,0)){close_target(&stopped);goto done;}
     if(stopped.start!=t.start||!same_file(&stopped.executable,&t.executable)){close_target(&stopped);goto done;}
     t.region=stopped.region;t.config=stopped.config;close_target(&stopped);
+    if(mode>=LENS_QUIET){
+        stage="lens-notices";rc=lens_notices_set(pid,&t,main_thread,mode);goto done;
+    }
     if(t.region){
         stage="existing-mode-update";uint32_t actual;
         if(!poke(pid,t.region+BLOB_NX_ANIMATION_CONFIG+8,&mode,4)||
@@ -164,6 +232,7 @@ done:
     if(transaction_poisoned){fprintf(stderr,"FATAL: recovery incomplete; no success claimed.\n");return 5;}
     if(!detach_all())return 5;
     if(rc)fprintf(stderr,"Animation refused at %s (errno=%d), exit=%d.\n",stage,errno,rc);
+    else if(mode>=LENS_QUIET)printf("pid=%u lens-notices=%s\n",pid,mode==LENS_QUIET?"quiet":"stock");
     else printf("%u %u %u\n",pid,mode,t.region?1:0);
     return rc;
 }
@@ -199,6 +268,16 @@ int main(int argc,char **argv) {
         if(ok)printf("%u %u %u\n",pid,t.region?t.config.mode:0,t.region?1:0);
         close_target(&t);return ok?0:69;
     }
+    if(!strcmp(argv[1],"state")){
+        struct admitted t;int ok=inspect(pid,&t,0);
+        if(!ok){close_target(&t);return 69;}
+        int kind=lens_notices_kind(&t);
+        printf("%u %llu %u %u %s\n",pid,t.start,t.region?t.config.mode:0u,
+               t.region?1u:0u,kind==1?"quiet":kind==2?"stock":"unknown");
+        close_target(&t);return 0;
+    }
+    if(!strcmp(argv[1],"lens-quiet"))return supervised(pid,LENS_QUIET);
+    if(!strcmp(argv[1],"lens-restore"))return supervised(pid,LENS_RESTORE);
     if(strlen(argv[1])!=1||argv[1][0]<'0'||argv[1][0]>'2')return 64;
     mode=(unsigned)(argv[1][0]-'0');return supervised(pid,mode);
 }

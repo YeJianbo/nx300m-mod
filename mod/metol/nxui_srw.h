@@ -2029,6 +2029,7 @@ static int srwui_hud_field_supported(void *ctx, int field) {
     (void)ctx;
     if (field < 7) return 1;
     if (field == 7) return srwui_lut_index > 0;
+    if (field >= 10 && !nx_tex_enabled(srwui_data_root())) return 0;
     if (field == 10+TEX_SIZE) return tex_value(srwui_fx,TEX_GRAIN) != 0;
     return 1;
 }
@@ -2699,87 +2700,145 @@ static int srwui_row_hit(struct nk_command_buffer *canvas, float x, float y,
     lut_place(x, y, w, h);
     struct nk_rect bounds = nk_widget_bounds(ctx);
     int hit = nk_button_label(ctx, "");
-    nk_fill_rect(canvas, bounds, 3,
-                 focused ? nk_rgba(66, 50, 22, 255) : nk_rgba(24, 22, 18, 255));
-    if (focused)
-        nk_fill_rect(canvas, nk_rect(bounds.x, bounds.y + 6, 3, bounds.h - 12),
-                     1, nk_rgb(216, 164, 66));
-    struct nk_rect title = nk_rect(bounds.x + 12,
-        bounds.y + (bounds.h - font->height) / 2, bounds.w - 24 - (value ? 150 : 0),
+    nk_fill_rect(canvas, bounds, 7,
+                 focused ? nk_rgba(52, 42, 26, 255) : nk_rgba(22, 24, 28, 255));
+    if (focused) {
+        nk_stroke_rect(canvas, bounds, 7, 1, nk_rgba(225, 181, 100, 140));
+        nk_fill_rect(canvas, nk_rect(bounds.x + 2, bounds.y + 8, 4, bounds.h - 16),
+                     2, nk_rgb(225, 181, 100));
+    } else {
+        nk_stroke_rect(canvas, bounds, 7, 1, nk_rgba(255, 255, 255, 14));
+    }
+    float badge_w = 0;
+    if (value && *value) {
+        badge_w = lut_text_width(small, value, (int)strlen(value)) + 20.0f;
+        if (badge_w > 140.0f) badge_w = 140.0f;
+        struct nk_rect badge = nk_rect(bounds.x + bounds.w - badge_w - 14.0f,
+                                       bounds.y + (bounds.h - 24.0f) * 0.5f,
+                                       badge_w, 24.0f);
+        nk_fill_rect(canvas, badge, 5,
+                     focused ? nk_rgba(225, 181, 100, 36) : nk_rgba(255, 255, 255, 14));
+        feature_draw_text(canvas,
+                          nk_rect(badge.x + 6, badge.y + (badge.h - small->height) * 0.5f,
+                                  badge.w - 12, small->height),
+                          value, small,
+                          focused ? nk_rgb(245, 212, 140) : nk_rgb(168, 166, 158), 1);
+    }
+    struct nk_rect title = nk_rect(bounds.x + 16,
+        bounds.y + (bounds.h - font->height) * 0.5f,
+        bounds.w - 36 - (badge_w > 0 ? badge_w + 14.0f : 0),
         font->height);
     feature_draw_text(canvas, title, label, font,
-                      focused ? nk_rgb(248, 243, 233) : nk_rgb(228, 222, 208), 0);
-    if (value) {
-        struct nk_rect val = nk_rect(bounds.x + bounds.w - 162,
-            bounds.y + (bounds.h - small->height) / 2, 150, small->height);
-        feature_draw_text(canvas, val, value, small,
-                          focused ? nk_rgb(240, 200, 120) : nk_rgb(176, 168, 150), 1);
-    }
+                      focused ? nk_rgb(250, 246, 238) : nk_rgb(224, 222, 216), 0);
     return hit;
+}
+
+static void srwui_chip(struct nk_command_buffer *canvas, float x, float y,
+                       float h, const char *text,
+                       const struct nk_user_font *font,
+                       struct nk_color fill, struct nk_color stroke,
+                       struct nk_color ink, float max_w, float *out_w) {
+    char buf[192];
+    float tw = srwui_text_fitted(buf, sizeof buf, text, (int)(max_w - 24.0f), font);
+    float cw = tw + 24.0f;
+    if (cw > max_w) cw = max_w;
+    srwui_card(canvas, x, y, cw, h, h * 0.28f, fill, stroke);
+    srwui_text_centered(canvas, x, y, cw, h, buf, font, ink);
+    if (out_w) *out_w = cw;
 }
 
 static void srwui_draw_pick(const struct nk_user_font *font,
                             const struct nk_user_font *small) {
     struct nk_command_buffer *canvas = nk_window_get_canvas(ctx);
-    for (int tab=0;tab<2;tab++) {
-        int active=srwui_jpeg==tab;
-        if (srwui_pill_button(canvas,16+tab*163,6,154,43,
-                tab?"JPEG 叠色":"RAW 换色",small,
-                active?nk_rgb(225,181,100):nk_rgb(32,32,32),
-                active?nk_rgb(225,181,100):nk_rgb(60,60,60),
-                active?nk_rgb(19,17,14):nk_rgb(210,208,203)) && !active) {
+    nk_fill_rect(canvas, srwui_screen_rect(0, 0, 800, 480), 0, nk_rgb(11, 12, 14));
+    /* Top bar: unified segmented source toggle + compact position chip. */
+    srwui_card(canvas, 16, 8, 286, 42, 10, nk_rgb(22, 24, 28),
+               nk_rgba(255, 255, 255, 22));
+    for (int tab = 0; tab < 2; tab++) {
+        int active = srwui_jpeg == tab;
+        if (srwui_pill_button(canvas, 19 + tab * 141, 11, 139, 36,
+                tab ? "JPEG 叠色" : "RAW 显影", small,
+                active ? nk_rgb(225, 181, 100) : nk_rgba(0, 0, 0, 0),
+                nk_rgba(0, 0, 0, 0),
+                active ? nk_rgb(18, 16, 12) : nk_rgb(196, 194, 188)) && !active) {
             srwui_choose_source(tab);
             return;
         }
     }
-    srwui_text_centered(canvas,348,6,436,43,
-        srwui_notice[0]?srwui_notice:(srwui_jpeg?"保留已有颜色  ·  Fn 切换":"从原片调色  ·  Fn 切换"),
-        small,nk_rgb(196,191,180));
+    if (srwui_notice[0]) {
+        srwui_text_centered(canvas, 314, 8, 356, 42, srwui_notice, small,
+                            nk_rgb(245, 200, 130));
+    }
+    if (srwui_file_count) {
+        char pos[32];
+        snprintf(pos, sizeof pos, "%d / %d", srwui_file_sel + 1, srwui_file_count);
+        srwui_card(canvas, 682, 11, 102, 36, 9, nk_rgb(22, 24, 28),
+                   nk_rgba(255, 255, 255, 22));
+        srwui_text_centered(canvas, 682, 11, 102, 36, pos, small,
+                            nk_rgb(230, 226, 218));
+    }
     const int visible = 7;
     int first = srwui_file_sel - visible / 2;
     if (first < 0) first = 0;
     if (first > srwui_file_count - visible)
         first = srwui_file_count > visible ? srwui_file_count - visible : 0;
     if (!srwui_file_count) {
-        srwui_text_centered(canvas, 80, 190, 640, 34, srwui_jpeg?"没有 JPEG 照片":"没有 RAW 原片",
-                            small, nk_rgb(176, 168, 150));
+        srwui_card(canvas, 180, 178, 440, 104, 12, nk_rgb(20, 22, 26),
+                   nk_rgba(255, 255, 255, 20));
+        srwui_text_centered(canvas, 196, 206, 408, 48,
+                            srwui_jpeg ? "没有 JPEG 照片" : "没有 RAW 原片",
+                            font, nk_rgb(176, 174, 166));
     }
     for (int row = 0; row < visible && first + row < srwui_file_count; row++) {
         int index = first + row;
-        char value[48],label[128];
-        const char *relative=srwui_display_name(srwui_collect[index].path);
-        const char *leaf=strrchr(relative,'/');
-        const char *file=leaf?leaf+1:relative;
-        srwui_text_fitted(label,sizeof label,file,540,font);
-        if (leaf) snprintf(value,sizeof value,"%.*s",(int)(leaf-relative)>16?16:(int)(leaf-relative),relative);
-        else snprintf(value,sizeof value,"DCIM");
-        if (srwui_row_hit(canvas, 16, 56 + row * 51, (float)width - 32, 47,
-                          index == srwui_file_sel,
-                          label, value,
-                          font, small)) {
+        char value[48], label[128];
+        const char *relative = srwui_display_name(srwui_collect[index].path);
+        const char *leaf = strrchr(relative, '/');
+        const char *file = leaf ? leaf + 1 : relative;
+        srwui_text_fitted(label, sizeof label, file, 540, font);
+        if (leaf)
+            snprintf(value, sizeof value, "%.*s",
+                     (int)(leaf - relative) > 16 ? 16 : (int)(leaf - relative),
+                     relative);
+        else
+            snprintf(value, sizeof value, "DCIM");
+        if (srwui_row_hit(canvas, 16, 58 + row * 50, (float)width - 32, 46,
+                          index == srwui_file_sel, label, value, font, small)) {
             srwui_file_sel = index;
             srw_activate();
             return;
         }
     }
-    if (srwui_pill_button(canvas, 16, 424, 90, 46, "返回", small,
-                          nk_rgba(255, 255, 255, 14),
-                          nk_rgba(255, 255, 255, 36),
-                          nk_rgb(234, 228, 215)))
+    /* Bottom action dock: clear hierarchy, every hit target >= 44 px. */
+    nk_fill_rect(canvas, srwui_screen_rect(0, 414, 800, 1), 0,
+                 nk_rgba(255, 255, 255, 18));
+    if (srwui_pill_button(canvas, 16, 422, 134, 48, "MENU 返回", small,
+                          nk_rgb(26, 28, 33), nk_rgba(255, 255, 255, 30),
+                          nk_rgb(228, 226, 218)))
         srwui_pending_action = -1;
-    if (srwui_file_count) {
-        char pos[64];
-        snprintf(pos, sizeof pos, "%d / %d     OK 打开", srwui_file_sel+1, srwui_file_count);
-        srwui_text_centered(canvas, 128, 424, 356, 46, pos, small, nk_rgb(222,218,206));
-        if (srwui_file_count > visible) {
-            for (int page=0; page<2; page++) {
-                int enabled=page ? srwui_file_sel+1 < srwui_file_count : srwui_file_sel > 0;
-                if (srwui_pill_button(canvas, 520+page*136, 424, 128, 46,
-                        page ? "下一页" : "上一页", small, nk_rgba(255,255,255,14),
-                        nk_rgba(255,255,255,36), enabled ? nk_rgb(234,228,215) : nk_rgb(115,115,115)) && enabled)
-                    srw_step(page ? visible : -visible, 0);
-            }
+    if (srwui_pill_button(canvas, 160, 422, 128, 48, "Fn 切换", small,
+                          nk_rgb(26, 28, 33), nk_rgba(255, 255, 255, 30),
+                          nk_rgb(228, 226, 218))) {
+        srwui_choose_source(!srwui_jpeg);
+        return;
+    }
+    if (srwui_file_count > visible) {
+        for (int page = 0; page < 2; page++) {
+            int enabled = page ? srwui_file_sel + 1 < srwui_file_count
+                               : srwui_file_sel > 0;
+            if (srwui_pill_button(canvas, 458 + page * 80, 422, 72, 48,
+                    page ? "下一页" : "上一页", small,
+                    nk_rgb(26, 28, 33), nk_rgba(255, 255, 255, 26),
+                    enabled ? nk_rgb(232, 228, 218) : nk_rgb(96, 98, 102)) &&
+                enabled)
+                srw_step(page ? visible : -visible, 0);
         }
+    }
+    if (srwui_file_count) {
+        if (srwui_pill_button(canvas, 622, 422, 162, 48, "OK 打开", small,
+                              nk_rgb(225, 181, 100), nk_rgb(225, 181, 100),
+                              nk_rgb(18, 16, 12)))
+            srw_activate();
     }
 }
 
@@ -2854,7 +2913,7 @@ static void srwui_draw_develop(const struct nk_user_font *font,
         nk_fill_rect(canvas, srwui_screen_rect(disp_x, disp_y, disp_w, disp_h),
                      0, nk_rgb(10, 10, 10));
     }
-    /* Crop frame: same centred display-space rect the export uses. */
+    /* Crop frame: fine gold border + crisp L-shaped corner ticks. */
     {
         uint32_t cpx, cpy, cpw, cph;
         if (!srwui_decode_stage && srwui_cache.linear_rgb16 &&
@@ -2864,48 +2923,65 @@ static void srwui_draw_develop(const struct nk_user_font *font,
             struct nk_rect rect = srwui_screen_rect(
                 buf_x + (float)cpx * scale, buf_y + (float)cpy * scale,
                 (float)cpw * scale, (float)cph * scale);
-            nk_stroke_rect(canvas, rect, 0, 2, nk_rgb(216, 164, 66));
+            struct nk_color gold = nk_rgb(225, 181, 100);
+            nk_stroke_rect(canvas, rect, 0, 1, nk_rgba(225, 181, 100, 175));
+            float tick = 14.0f;
+            if (tick > rect.w * 0.25f) tick = rect.w * 0.25f;
+            if (tick > rect.h * 0.25f) tick = rect.h * 0.25f;
+            nk_fill_rect(canvas, nk_rect(rect.x, rect.y, tick, 3), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x, rect.y, 3, tick), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x + rect.w - tick, rect.y, tick, 3), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x + rect.w - 3, rect.y, 3, tick), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x, rect.y + rect.h - 3, tick, 3), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x, rect.y + rect.h - tick, 3, tick), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x + rect.w - tick, rect.y + rect.h - 3, tick, 3), 0, gold);
+            nk_fill_rect(canvas, nk_rect(rect.x + rect.w - 3, rect.y + rect.h - tick, 3, tick), 0, gold);
         }
     }
     if (srwui_decode_stage) {
         unsigned pct = srwui_decode_stage == 3 ? srwui_percent(srwui_decode_calls, srwui_eff_h) : 0;
         int cancelling = srwui_decode_stage == 3 && srwui_decode_cancel_at;
         char progress[64];
-        if (srwui_jpeg) snprintf(progress,sizeof progress,"读取 JPEG…");
-        else snprintf(progress, sizeof progress, "RAW 显影  %u%%", pct);
-        srwui_text_centered(canvas, 64, 142, 672, 42, srwui_display_name(srwui_src_path),
-                            font, nk_rgb(248,243,233));
-        srwui_card(canvas, 200, 207, 400, 10, 5, nk_rgb(60,60,60), nk_rgba(0,0,0,0));
-        if (pct) srwui_card(canvas, 200, 207, pct*4, 10, 4, nk_rgb(216,164,66), nk_rgba(0,0,0,0));
-        srwui_text_centered(canvas, 160, 228, 480, 34, cancelling ? "正在取消…" : progress,
-                            small, nk_rgb(205,198,182));
-        if (!cancelling && srwui_pill_button(canvas, 285, 290, 230, 54, "MENU 取消", font,
-                     nk_rgba(255,255,255,16), nk_rgba(255,255,255,44), nk_rgb(234,228,215)))
+        if (srwui_jpeg) snprintf(progress, sizeof progress, "读取 JPEG");
+        else snprintf(progress, sizeof progress, "解码 RAW  %u%%", pct);
+        srwui_card(canvas, 152, 128, 496, 224, 14, nk_rgba(18, 20, 24, 246),
+                   nk_rgba(255, 255, 255, 26));
+        srwui_text_centered(canvas, 176, 148, 448, 38,
+                            srwui_display_name(srwui_src_path),
+                            font, nk_rgb(248, 244, 236));
+        srwui_card(canvas, 200, 204, 400, 8, 4, nk_rgb(48, 52, 58), nk_rgba(0, 0, 0, 0));
+        if (pct) srwui_card(canvas, 200, 204, pct * 4, 8, 4, nk_rgb(225, 181, 100), nk_rgba(0, 0, 0, 0));
+        srwui_text_centered(canvas, 176, 222, 448, 30,
+                            cancelling ? "正在取消" : progress,
+                            small, nk_rgb(192, 188, 178));
+        if (!cancelling && srwui_pill_button(canvas, 285, 276, 230, 52, "MENU 取消", font,
+                     nk_rgb(30, 33, 38), nk_rgba(255, 255, 255, 36), nk_rgb(234, 230, 220)))
             srwui_pending_action = -1;
     } else if (!lut_hud_immersive && !srwui_want_confirm && srwui_notice[0] && srwui_notice_at && now_ms() - srwui_notice_at <= 4000) {
         srwui_draw_notice_chip(canvas, small, srwui_notice);
     }
     if (!srwui_decode_stage && !lut_hud_immersive && !srwui_want_confirm &&
         !srwui_compare && !lut_hud_drawer && !lut_hud_group_menu) {
-        const char *leaf=strrchr(srwui_src_path,'/');
+        const char *leaf = strrchr(srwui_src_path, '/');
         char label[96];
-        snprintf(label,sizeof label,"%s   %.32s",srwui_jpeg?"JPEG 叠色":"RAW",leaf?leaf+1:srwui_src_path);
-        int w=lut_text_width(small,label,(int)strlen(label))+24;
-        if (w>330) w=330;
-        srwui_card(canvas,16,12,w,32,6,nk_rgba(12,12,12,194),nk_rgba(0,0,0,0));
-        srwui_text_centered(canvas,22,12,w-12,32,label,small,nk_rgb(248,243,233));
+        snprintf(label, sizeof label, "%s  %.32s", srwui_jpeg ? "JPEG" : "RAW",
+                 leaf ? leaf + 1 : srwui_src_path);
+        float chip_w = 0;
+        srwui_chip(canvas, 16, 12, 32, label, small,
+                   nk_rgba(16, 18, 22, 204), nk_rgba(255, 255, 255, 26),
+                   nk_rgb(244, 240, 232), 340.0f, &chip_w);
     }
     if (!srwui_decode_stage && !lut_hud_immersive && !srwui_want_confirm && srwui_unsaved()) {
-        srwui_card(canvas, 665, 12, 84, 30, 6, nk_rgba(15,14,12,195), nk_rgba(0,0,0,0));
-        srwui_text_centered(canvas,665,12,84,30,"未保存",small,nk_rgb(248,224,172));
+        srwui_chip(canvas, 694, 12, 30, "未保存", small,
+                   nk_rgba(44, 34, 18, 214), nk_rgba(225, 181, 100, 140),
+                   nk_rgb(248, 218, 152), 90.0f, NULL);
     }
     if (srwui_want_confirm)
-        srwui_draw_notice_chip(canvas,small,"正在更新预览  ·  MENU 取消");
+        srwui_draw_notice_chip(canvas, small, "正在更新预览");
     if (srwui_compare && !srwui_decode_stage && srwui_cache.linear_rgb16 && !lut_hud_immersive) {
-        srwui_card(canvas, disp_x + 12, disp_y + 12, 72, 26, 8,
-                   nk_rgba(15, 14, 12, 205), nk_rgba(216, 164, 66, 110));
-        srwui_text_centered(canvas, disp_x + 12, disp_y + 12, 72, 26,
-                            "原图", small, nk_rgb(240, 200, 120));
+        srwui_chip(canvas, disp_x + 12, disp_y + 12, 28, "原图", small,
+                   nk_rgba(20, 18, 14, 216), nk_rgba(225, 181, 100, 150),
+                   nk_rgb(245, 208, 128), 80.0f, NULL);
     }
     /* The shared HUD strip/drawer is drawn by draw_lut_hud_carousel in
      * its own window right after this photo window (draw_srw_page). */
@@ -2944,75 +3020,87 @@ static void srwui_draw_confirm(struct nk_command_buffer *canvas,
                                const struct nk_user_font *small) {
     float x, y;
     srwui_draw_photo_bg(canvas);
-    if (srwui_phase==SRWUI_DISCARD) {
-        srwui_dialog_card(canvas,560,212,&x,&y);
-        srwui_text_centered(canvas,x+24,y+24,512,42,"放弃未保存的调整？",font,nk_rgb(248,243,233));
-        srwui_text_centered(canvas,x+24,y+70,512,30,srw_direct?"将返回相册":"将返回选片",small,nk_rgb(205,198,182));
-        if (srwui_pill_button(canvas,x+42,y+124,228,56,"MENU 继续编辑",font,
-             nk_rgba(216,164,66,52),nk_rgb(216,164,66),nk_rgb(248,220,160))) srwui_pending_action=-1;
-        if (srwui_pill_button(canvas,x+290,y+124,228,56,"OK 放弃",font,
-             nk_rgba(255,255,255,16),nk_rgba(255,255,255,44),nk_rgb(255,192,178))) srwui_pending_action=1;
+    if (srwui_phase == SRWUI_DISCARD) {
+        srwui_dialog_card(canvas, 540, 198, &x, &y);
+        srwui_text_centered(canvas, x + 24, y + 28, 492, 42,
+                            "放弃未保存的调整", font, nk_rgb(248, 244, 236));
+        if (srwui_pill_button(canvas, x + 32, y + 108, 228, 56, "MENU 继续编辑", font,
+             nk_rgba(225, 181, 100, 48), nk_rgb(225, 181, 100), nk_rgb(248, 222, 160)))
+            srwui_pending_action = -1;
+        if (srwui_pill_button(canvas, x + 280, y + 108, 228, 56, "OK 放弃", font,
+             nk_rgb(32, 34, 38), nk_rgba(255, 255, 255, 36), nk_rgb(255, 186, 172)))
+            srwui_pending_action = 1;
         return;
     }
-    /* Leave the centre of the photograph visible above the save sheet. */
-    x=24; y=260;
-    srwui_card(canvas,x,y,752,204,14,nk_rgba(18,18,18,248),nk_rgb(66,62,54));
+    /* Bottom save sheet keeping the centre of the photo visible. */
+    x = 24; y = 264;
+    srwui_card(canvas, x, y, 752, 200, 14, nk_rgba(18, 20, 24, 248),
+               nk_rgba(255, 255, 255, 28));
     const char *base = strrchr(srwui_dst_path, '/');
     base = base ? base + 1 : srwui_dst_path;
     char title[96];
-    snprintf(title,sizeof title,"另存  %.32s",base);
-    feature_draw_text(canvas,srwui_screen_rect(x+24,y+16,440,font->height),
-                      title,font,nk_rgb(248,243,233),0);
+    snprintf(title, sizeof title, "另存  %.32s", base);
+    feature_draw_text(canvas, srwui_screen_rect(x + 24, y + 18, 456, font->height),
+                      title, font, nk_rgb(248, 244, 236), 0);
     uint32_t cx, cy, cw, ch;
     srw_develop_crop_rect(srwui_eff_w, srwui_eff_h, srwui_orientation,
                           srwui_crop, &cx, &cy, &cw, &ch);
     char line[256];
-    if (srwui_orientation>=5 && srwui_orientation<=8) { uint32_t t=cw; cw=ch; ch=t; }
-    snprintf(line,sizeof line,"%s   %u × %u",srwui_crop_names[srwui_crop],cw,ch);
-    feature_draw_text(canvas,srwui_screen_rect(x+458,y+21,268,small->height),
-                      line,small,nk_rgb(205,198,182),1);
+    if (srwui_orientation >= 5 && srwui_orientation <= 8) { uint32_t t = cw; cw = ch; ch = t; }
+    snprintf(line, sizeof line, "%u × %u", cw, ch);
+    feature_draw_text(canvas, srwui_screen_rect(x + 492, y + 22, 236, small->height),
+                      line, small, nk_rgb(186, 184, 176), 1);
+
+    /* Metadata chip row: crop, look/strength, and active texture (only when enabled). */
+    float chip_x = x + 24, chip_y = y + 66, chip_w = 0;
+    srwui_chip(canvas, chip_x, chip_y, 32, srwui_crop_names[srwui_crop], small,
+               nk_rgb(30, 33, 39), nk_rgba(255, 255, 255, 24),
+               nk_rgb(228, 224, 214), 120.0f, &chip_w);
+    chip_x += chip_w + 10.0f;
     if (srwui_lut_index > 0) {
         char name[192];
-        srwui_text_fitted(name, sizeof name, srwui_hud_card_full(NULL, srwui_lut_index), 340, small);
-        snprintf(line, sizeof line, "%s   ·   %s   %d%%",srwui_jpeg?"JPEG 叠色":"RAW 换色",name,srwui_strength);
-    }
-    else
-        snprintf(line,sizeof line,"%s   ·   无 LUT",srwui_jpeg?"JPEG":"RAW 显影");
-    feature_draw_text(canvas,srwui_screen_rect(x+24,y+61,704,small->height),
-                      line,small,nk_rgb(240,203,142),0);
-    if (srwui_notice[0])
-        srwui_text_centered(canvas, x + 24, y + 92, 704, 26, srwui_notice, small,
-                            nk_rgb(255, 176, 150));
-    else if (nx_tex_active(srwui_fx)) {
-        line[0]=0;
-        for (int f=0;f<TEX_FIELDS;f++) {
-            int val=tex_value(srwui_fx,f);
-            if (f==TEX_AMOUNT || f==TEX_SIZE || (f==TEX_CLARITY ? val==5 : !val)) continue;
-            char text[24],suffix[24]="";
-            tex_format(text,sizeof text,f,val);
-            if (f==TEX_GRAIN) tex_format(suffix,sizeof suffix,TEX_SIZE,tex_value(srwui_fx,TEX_SIZE));
-            if (f==TEX_MIST) {
-                const char *grade=tex_mist_grade(tex_value(srwui_fx,TEX_AMOUNT));
-                if(*grade) snprintf(suffix,sizeof suffix," %s",grade);
-            }
-            size_t used=strlen(line);
-            snprintf(line+used,sizeof line-used,"%s%s%s%s%s",used?" · ":"",
-                f==TEX_MIST?"":f==TEX_GRAIN?"颗粒":tex_labels[f],text,f==TEX_GRAIN?" / ":"",suffix);
-        }
-        lut_label_fit(line,sizeof line,704,small);
-        feature_draw_text(canvas,srwui_screen_rect(x+24,y+92,704,small->height),
-                          line,small,nk_rgb(205,198,182),0);
+        srwui_text_fitted(name, sizeof name, srwui_hud_card_full(NULL, srwui_lut_index), 260, small);
+        snprintf(line, sizeof line, "%s  %d%%", name, srwui_strength);
     } else {
-        feature_draw_text(canvas,srwui_screen_rect(x+24,y+92,704,small->height),
-                          "保留原片",small,nk_rgb(180,180,180),0);
+        snprintf(line, sizeof line, "无 LUT");
     }
-    if (srwui_pill_button(canvas, x + 22, y + 130, 340, 56, "MENU 返回", font,
-                          nk_rgba(255, 255, 255, 16), nk_rgba(255, 255, 255, 44),
-                          nk_rgb(234, 228, 215)))
+    srwui_chip(canvas, chip_x, chip_y, 32, line, small,
+               nk_rgba(225, 181, 100, 30), nk_rgba(225, 181, 100, 100),
+               nk_rgb(245, 212, 144), 320.0f, &chip_w);
+    chip_x += chip_w + 10.0f;
+    if (srwui_notice[0]) {
+        srwui_chip(canvas, chip_x, chip_y, 32, srwui_notice, small,
+                   nk_rgba(80, 32, 28, 210), nk_rgba(255, 140, 120, 100),
+                   nk_rgb(255, 196, 180), x + 728 - chip_x, NULL);
+    } else if (nx_tex_enabled(srwui_data_root()) && nx_tex_active(srwui_fx)) {
+        line[0] = 0;
+        for (int f = 0; f < TEX_FIELDS; f++) {
+            int val = tex_value(srwui_fx, f);
+            if (f == TEX_AMOUNT || f == TEX_SIZE || (f == TEX_CLARITY ? val == 5 : !val)) continue;
+            char text[24], suffix[24] = "";
+            tex_format(text, sizeof text, f, val);
+            if (f == TEX_GRAIN) tex_format(suffix, sizeof suffix, TEX_SIZE, tex_value(srwui_fx, TEX_SIZE));
+            if (f == TEX_MIST) {
+                const char *grade = tex_mist_grade(tex_value(srwui_fx, TEX_AMOUNT));
+                if (*grade) snprintf(suffix, sizeof suffix, " %s", grade);
+            }
+            size_t used = strlen(line);
+            snprintf(line + used, sizeof line - used, "%s%s%s%s%s", used ? "  " : "",
+                f == TEX_MIST ? "" : f == TEX_GRAIN ? "颗粒" : tex_labels[f], text,
+                f == TEX_GRAIN ? "/" : "", suffix);
+        }
+        if (line[0] && x + 728 - chip_x > 80)
+            srwui_chip(canvas, chip_x, chip_y, 32, line, small,
+                       nk_rgb(30, 33, 39), nk_rgba(255, 255, 255, 24),
+                       nk_rgb(212, 208, 198), x + 728 - chip_x, NULL);
+    }
+    if (srwui_pill_button(canvas, x + 24, y + 124, 340, 56, "MENU 返回", font,
+                          nk_rgb(30, 33, 38), nk_rgba(255, 255, 255, 36),
+                          nk_rgb(234, 230, 220)))
         srwui_pending_action = -1;
-    if (srwui_pill_button(canvas, x + 378, y + 130, 352, 56, "OK 保存副本", font,
-                          nk_rgb(225,181,100),nk_rgb(225,181,100),
-                          nk_rgb(20,17,12)))
+    if (srwui_pill_button(canvas, x + 380, y + 124, 348, 56, "OK 保存副本", font,
+                          nk_rgb(225, 181, 100), nk_rgb(225, 181, 100),
+                          nk_rgb(18, 16, 12)))
         srwui_pending_action = 1;
 }
 
@@ -3021,24 +3109,24 @@ static void srwui_draw_exporting(struct nk_command_buffer *canvas,
                                  const struct nk_user_font *small) {
     float x, y;
     srwui_draw_photo_bg(canvas);
-    srwui_dialog_card(canvas, 480, 210, &x, &y);
+    srwui_dialog_card(canvas, 480, 206, &x, &y);
     const char *base = strrchr(srwui_dst_path, '/');
     base = base ? base + 1 : srwui_dst_path;
     srwui_text_centered(canvas, x + 24, y + 22, 432, 34, base, font,
-                        nk_rgb(248, 243, 233));
+                        nk_rgb(248, 244, 236));
     unsigned pct = srwui_percent(srwui_export_calls, srwui_export_total_calls);
-    struct nk_rect bar = srwui_screen_rect(x + 40, y + 76, 400, 10);
-    nk_fill_rect(canvas, bar, 5, nk_rgba(255, 255, 255, 30));
+    struct nk_rect bar = srwui_screen_rect(x + 40, y + 74, 400, 8);
+    nk_fill_rect(canvas, bar, 4, nk_rgb(48, 52, 58));
     bar.w = bar.w * (float)pct / 100.0f;
-    if (bar.w > 6) nk_fill_rect(canvas, bar, 5, nk_rgb(216, 164, 66));
+    if (bar.w > 6) nk_fill_rect(canvas, bar, 4, nk_rgb(225, 181, 100));
     char line[64];
-    if (srwui_export_cancel_sent) snprintf(line, sizeof line, "正在取消…");
-    else snprintf(line, sizeof line, "另存 JPEG  %u%%", pct);
-    srwui_text_centered(canvas, x + 24, y + 94, 432, 24, line, small,
-                        nk_rgb(205, 198, 182));
-    if (!srwui_export_cancel_sent && srwui_pill_button(canvas, x + 125, y + 136, 230, 52, "MENU 取消", font,
-                          nk_rgba(255, 255, 255, 16), nk_rgba(255, 255, 255, 44),
-                          nk_rgb(234, 228, 215)))
+    if (srwui_export_cancel_sent) snprintf(line, sizeof line, "正在取消");
+    else snprintf(line, sizeof line, "保存副本  %u%%", pct);
+    srwui_text_centered(canvas, x + 24, y + 92, 432, 26, line, small,
+                        nk_rgb(192, 188, 178));
+    if (!srwui_export_cancel_sent && srwui_pill_button(canvas, x + 125, y + 134, 230, 52, "MENU 取消", font,
+                          nk_rgb(30, 33, 38), nk_rgba(255, 255, 255, 36),
+                          nk_rgb(234, 230, 220)))
         srwui_pending_action = -1;
 }
 
@@ -3047,18 +3135,23 @@ static void srwui_draw_done(struct nk_command_buffer *canvas,
                             const struct nk_user_font *small) {
     float x, y;
     srwui_draw_photo_bg(canvas);
-    x=24; y=306;
-    srwui_card(canvas,x,y,752,158,14,nk_rgba(18,18,18,248),nk_rgb(66,62,54));
-    char line[NXUI_PATH+24];
-    snprintf(line,sizeof line,"已保存   %s",srwui_display_name(srwui_dst_path));
-    srwui_text_centered(canvas,x+20,y+5,712,38,line,font,nk_rgb(248,243,233));
-    srwui_text_centered(canvas,x+20,y+43,712,28,"回到取景再进相册，未更新时重启相机",small,nk_rgb(205,198,182));
-    if (srwui_pill_button(canvas,x+18,y+79,210,58,srw_direct?"MENU 回相册":"MENU 选片",small,
-            nk_rgb(42,42,42),nk_rgb(60,60,60),nk_rgb(245,241,233))) srwui_pending_action=-1;
-    if (srwui_pill_button(canvas,x+239,y+79,232,58,"OK 继续调色",small,
-            nk_rgb(42,42,42),nk_rgb(60,60,60),nk_rgb(245,241,233))) srwui_pending_action=1;
-    if (srwui_pill_button(canvas,x+482,y+79,252,58,"Fn 查看成片",small,
-            nk_rgb(225,181,100),nk_rgb(225,181,100),nk_rgb(20,17,12))) srwui_pending_action=3;
+    x = 24; y = 326;
+    srwui_card(canvas, x, y, 752, 138, 14, nk_rgba(18, 20, 24, 248),
+               nk_rgba(255, 255, 255, 28));
+    char line[NXUI_PATH + 24];
+    snprintf(line, sizeof line, "已保存  %s", srwui_display_name(srwui_dst_path));
+    srwui_text_centered(canvas, x + 20, y + 12, 712, 38, line, font,
+                        nk_rgb(248, 244, 236));
+    if (srwui_pill_button(canvas, x + 20, y + 64, 226, 56,
+            srw_direct ? "MENU 回相册" : "MENU 选片", small,
+            nk_rgb(30, 33, 38), nk_rgba(255, 255, 255, 30),
+            nk_rgb(236, 232, 224))) srwui_pending_action = -1;
+    if (srwui_pill_button(canvas, x + 263, y + 64, 226, 56, "OK 继续调色", small,
+            nk_rgb(30, 33, 38), nk_rgba(255, 255, 255, 30),
+            nk_rgb(236, 232, 224))) srwui_pending_action = 1;
+    if (srwui_pill_button(canvas, x + 506, y + 64, 226, 56, "Fn 查看成片", small,
+            nk_rgb(225, 181, 100), nk_rgb(225, 181, 100),
+            nk_rgb(18, 16, 12))) srwui_pending_action = 3;
 }
 
 static void draw_srw_page(void) {

@@ -85,12 +85,70 @@ def prepare_first(card, identity):
     return files
 
 
+def withdraw_first_published(card, name, files, identity):
+    def ensure_card():
+        if volume(str(card)) != identity:
+            raise OSError('撤回期间存储卡已变化，已停止。')
+
+    target = safe_path(card, name)
+    if name == 'autoexec.sh':
+        rec = files.get(name)
+        if rec and target.is_file() and not target.is_symlink():
+            try:
+                current = checksum(target.read_bytes())
+            except OSError:
+                current = None
+            if current == rec['sha256']:
+                ensure_card()
+                target.unlink(missing_ok=True)
+        return
+    prefix = name + '/'
+    for rel in sorted((n for n in files if n.startswith(prefix)), reverse=True):
+        try:
+            path = safe_path(card, rel)
+        except ValueError:
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            current = checksum(path.read_bytes())
+        except OSError:
+            continue
+        if current == files[rel]['sha256']:
+            ensure_card()
+            path.unlink(missing_ok=True)
+    if target.is_dir() and not target.is_symlink():
+        for folder, dirs, _ in os.walk(target, topdown=False, followlinks=False):
+            current_dir = Path(folder)
+            for dirname in dirs:
+                sub = current_dir / dirname
+                if sub.is_symlink():
+                    continue
+                ensure_card()
+                try:
+                    sub.rmdir()
+                except OSError:
+                    pass
+            if current_dir != target:
+                ensure_card()
+                try:
+                    current_dir.rmdir()
+                except OSError:
+                    pass
+        ensure_card()
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+
+
 def install_first(card, identity):
     files = prepare_first(card, identity)
     if volume(str(card)) != identity:
         raise ValueError('存储卡信息已变化，请重新检查。')
     stage = card / ('.nx300m-install-' + uuid.uuid4().hex)
     stage.mkdir()
+    published = []
     try:
         for name, rec in files.items():
             if volume(str(card)) != identity:
@@ -107,14 +165,25 @@ def install_first(card, identity):
         verify_first_payload(info, lambda name: safe_path(stage, name).read_bytes())
         # Both runtime directories must exist before publishing the boot entry.
         for name in ('nx300m-lens-debug', 'nx300m-mod', 'autoexec.sh'):
+            if volume(str(card)) != identity:
+                raise OSError('写入期间存储卡已变化。')
             target = safe_path(card, name)
             if target.exists() or target.is_symlink():
                 raise OSError('目标已出现，已停止安装：' + name)
             os.rename(stage / name, target)
+            published.append(name)
         stage.rmdir()
     except (OSError, ValueError) as exc:
+        rollback_error = None
+        try:
+            for name in reversed(published):
+                withdraw_first_published(card, name, files, identity)
+        except Exception as rollback_exc:
+            rollback_error = rollback_exc
         shutil.rmtree(stage, ignore_errors=True)
-        raise OSError(f'{exc}\n安装中断；临时目录已清理。如已出现 nx300m-mod，请先检查后再重试。') from exc
+        if rollback_error is None:
+            raise OSError(f'{exc}\n安装中断；已撤回本次发布的内容，临时目录已清理，可重试。') from exc
+        raise OSError(f'{exc}\n安装中断；自动撤回未完成：{rollback_error}；临时目录已清理，请检查存储卡。') from exc
 
 
 def uninstall_mod(card, identity):
@@ -539,14 +608,20 @@ def apply(card, identity):
     except (OSError, ValueError) as exc:
         rollback_error = None
         try:
-            if volume(str(card))['serial'] == identity['serial']:
-                for name in reversed(written):
-                    target = safe_path(card, name)
-                    record = records[name]
-                    if record['before_sha256'] is None:
-                        target.unlink(missing_ok=True)
-                    else:
-                        write_checked(target, safe_path(backup, 'before/' + name).read_bytes())
+            for name in reversed(written):
+                if volume(str(card))['serial'] != identity['serial']:
+                    raise OSError('补偿期间磁盘已更换，已停止回滚')
+                target = safe_path(card, name)
+                record = records[name]
+                if record['before_sha256'] is None:
+                    if volume(str(card))['serial'] != identity['serial']:
+                        raise OSError('补偿期间磁盘已更换，已停止回滚')
+                    target.unlink(missing_ok=True)
+                else:
+                    data = safe_path(backup, 'before/' + name).read_bytes()
+                    if volume(str(card))['serial'] != identity['serial']:
+                        raise OSError('补偿期间磁盘已更换，已停止回滚')
+                    write_checked(target, data)
         except Exception as rollback_exc:
             rollback_error = rollback_exc
         message = f'{exc}\n请保留存储卡，备份位于：{backup}'
@@ -604,6 +679,8 @@ def restore_backup(card, identity, backup):
     for name in writes:
         target = safe_path(card, name)
         previous[name] = target.read_bytes() if target.is_file() else None
+    restart_before = safe_path(card, RESTART)
+    previous[RESTART] = restart_before.read_bytes() if restart_before.is_file() else None
     written = []
     try:
         for name in names:
@@ -616,19 +693,31 @@ def restore_backup(card, identity, backup):
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 write_checked(target, writes[name])
+        if volume(str(card))['serial'] != identity['serial']:
+            raise OSError('回滚期间磁盘已更换')
         restart = safe_path(card, RESTART)
         written.append(RESTART)
         write_checked(restart, ('rollback-' + uuid.uuid4().hex + '\n').encode('ascii'))
     except Exception as exc:
+        rollback_error = None
         try:
             for name in reversed(written):
+                if volume(str(card))['serial'] != identity['serial']:
+                    raise OSError('补偿期间磁盘已更换，已停止还原')
                 target = safe_path(card, name)
-                if previous.get(name, writes.get(name)) is None:
+                value = previous.get(name, writes.get(name))
+                if value is None:
+                    if volume(str(card))['serial'] != identity['serial']:
+                        raise OSError('补偿期间磁盘已更换，已停止还原')
                     target.unlink(missing_ok=True)
                 else:
-                    write_checked(target, previous.get(name, writes.get(name)))
+                    if volume(str(card))['serial'] != identity['serial']:
+                        raise OSError('补偿期间磁盘已更换，已停止还原')
+                    write_checked(target, value)
         except Exception as rollback_exc:
-            raise OSError(f'{exc}\n回滚失败，备份仍位于：{backup}；{rollback_exc}') from exc
+            rollback_error = rollback_exc
+        if rollback_error is not None:
+            raise OSError(f'{exc}\n回滚失败，备份仍位于：{backup}；{rollback_error}') from exc
         raise OSError(f'{exc}\n恢复中断，已还原到恢复前状态；备份：{backup}') from exc
     return backup
 

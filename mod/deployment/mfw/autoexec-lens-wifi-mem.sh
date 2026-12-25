@@ -56,34 +56,75 @@ for command in nice timeout cp cmp chmod stat awk mkdir rm sed; do
 done
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 worker='
-    root=$1; ram=$2; base=$3; source_id=$4; run_id=$5; camera_pid=$6; camera_start=$7
+    root=$1; base=$2; source_id=$3; run_id=$4; camera_pid=$5; camera_start=$6
     for path in /proc/self/fd/*; do
         fd=${path##*/}
         case $fd in ""|*[!0-9]*|0|1|2) continue ;; esac
         eval "exec $fd>&-"
     done
     cd / || exit 1
-    [ ! -L "$ram" ] || exit 1
-    mkdir "$ram" 2>/dev/null || exit 0
+    [ ! -L "$base" ] || exit 1
+    # Serialize workers by fixed run id on a lock file; this invocation gets
+    # its own working directory so a previous attempt (including a failed one
+    # whose directory still exists) can never block a new restore.
+    _lock_owned=0
+    _lockdir=
+    if command -v flock >/dev/null 2>&1; then
+        eval "exec 9>\"$base/$run_id.lock\"" 2>/dev/null || exit 1
+        flock 9 2>/dev/null || exit 1
+    else
+        _lockdir=$base/$run_id.lock.d
+        mkdir "$_lockdir" 2>/dev/null || exit 0
+        _lock_owned=1
+    fi
+    ram=
+    _attempt=0
+    while [ "$_attempt" -lt 20 ]; do
+        if [ "$_attempt" = 0 ]; then _cand=$base/$run_id.$$; else _cand=$base/$run_id.$$.$_attempt; fi
+        [ ! -L "$_cand" ] || exit 1
+        if mkdir "$_cand" 2>/dev/null; then ram=$_cand; break; fi
+        _attempt=$((_attempt + 1))
+    done
+    [ -n "$ram" ] || exit 1
+    # Invalidate any complete marker from an earlier attempt with this fixed
+    # run id before this attempt can overwrite the shared log directory.
+    if [ "$(stat -c "%d:%i" "$root" 2>/dev/null)" = "$source_id" ] &&
+       [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ]; then
+        rm -f "$root/logs/$run_id/complete.txt" 2>/dev/null || :
+    fi
     keep_log=0
     finish() {
         result=$?
         trap - 0
         printf "worker_exit=%s\n" "$result" >> "$ram/session.txt"
         if [ "$keep_log" -eq 1 ] || [ "$result" -ne 0 ]; then
-            [ "$(stat -c "%d:%i" "$root" 2>/dev/null)" = "$source_id" ] || exit "$result"
-            destination=$root/logs/$run_id
-            [ ! -L "$root/logs" ] && [ ! -L "$destination" ] || exit 1
-            mkdir -p "$destination" || exit 1
-            for path in "$ram"/*.txt "$ram"/*.json "$ram"/*.log; do
-                [ -f "$path" ] || continue
-                target=$destination/${path##*/}
-                [ ! -L "$target" ] || exit 1
-                cp "$path" "$target" && cmp -s "$path" "$target" || exit 1
-            done
-            printf "worker_exit=%s\n" "$result" > "$destination/complete.txt"
-            printf "entry_version=wifi-mem-3\nstage=logged result=%s\n" "$result" > "$root/wifi-mem-entry.log" 2>/dev/null || :
+            if [ "$(stat -c "%d:%i" "$root" 2>/dev/null)" = "$source_id" ] &&
+               [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ] &&
+               mkdir -p "$root/logs/$run_id"; then
+                _log_rc=0
+                destination=$root/logs/$run_id
+                rm -f "$destination/complete.txt" 2>/dev/null || :
+                for path in "$ram"/*.txt "$ram"/*.json "$ram"/*.log; do
+                    [ -f "$path" ] || continue
+                    target=$destination/${path##*/}
+                    if [ -L "$target" ]; then _log_rc=1; break; fi
+                    if ! { cp "$path" "$target" && cmp -s "$path" "$target"; }; then
+                        _log_rc=1; break
+                    fi
+                done
+                if [ "$_log_rc" = 0 ] && [ ! -L "$destination/complete.txt" ]; then
+                    printf "worker_exit=%s\n" "$result" > "$destination/complete.txt"
+                    printf "entry_version=wifi-mem-3\nstage=logged result=%s\n" "$result" > "$root/wifi-mem-entry.log" 2>/dev/null || :
+                else
+                    [ "$result" = 0 ] && result=1
+                fi
+            elif [ "$result" = 0 ]; then
+                result=1
+            fi
         fi
+        rm -f "$ram"/* 2>/dev/null || :
+        rmdir "$ram" 2>/dev/null || :
+        if [ "$_lock_owned" = 1 ]; then rmdir "$_lockdir" 2>/dev/null || :; fi
         exit "$result"
     }
     trap finish 0
@@ -174,5 +215,12 @@ run_id=
 IFS= read -r run_id < "$root/WIFI_MEM_RUN_ID" || :
 case $run_id in ''|*[!0-9A-Za-z-]*) exit 0 ;; esac
 [ "${#run_id}" -le 64 ] || exit 0
-nice -n 19 /bin/sh -c "$worker" sh "$root" "$base/$run_id" "$base" "$source_id" "$run_id" "$camera_pid" "$camera_start" </dev/null >/dev/null 2>&1 &
+# Invalidate the previous attempt's completion marker before handing off to
+# the asynchronous worker, so an observer of this fixed run id never reads a
+# stale result as the new attempt's outcome.
+if [ "$(stat -c '%d:%i' "$root" 2>/dev/null)" = "$source_id" ] &&
+   [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ]; then
+    rm -f "$root/logs/$run_id/complete.txt" 2>/dev/null || :
+fi
+nice -n 19 /bin/sh -c "$worker" sh "$root" "$base" "$source_id" "$run_id" "$camera_pid" "$camera_start" </dev/null >/dev/null 2>&1 &
 exit 0

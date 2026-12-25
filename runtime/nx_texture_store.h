@@ -29,8 +29,23 @@ static inline int nx_tex_look(const char *root,const char *id,char key[64]) {
            nx_tune_key_valid(key) && strncmp(key,"nx-tune-",8);
 }
 
-/* One decimal word per look. A missing file is a look with no texture. */
-static inline int nx_tex_read(const char *root,const char *look,unsigned *fx) {
+/* Experimental texture master switch: .state/texture-enabled.
+ * Missing, unreadable or malformed files default to 0 (off) so the normal
+ * LUT preview and capture path pays zero texture cost until opted in. */
+static inline int nx_tex_enabled(const char *root) {
+    char path[1024],buf[8];
+    if (!root || !*root) return 0;
+    int n=snprintf(path,sizeof path,"%s/.state/texture-enabled",root);
+    if (n<0 || n>=(int)sizeof path) return 0;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return 0;
+    int got=(int)read(fd,buf,sizeof buf);
+    close(fd);
+    return got==2 && buf[0]=='1' && buf[1]=='\n';
+}
+
+/* Raw per-look decimal word ignoring the master switch. Missing = 0. */
+static inline int nx_tex_read_raw(const char *root,const char *look,unsigned *fx) {
     char path[1024],buf[8];
     *fx=0;
     if (!root || !*root || !look || !*look) return -1;
@@ -50,5 +65,14 @@ static inline int nx_tex_read(const char *root,const char *look,unsigned *fx) {
     if (!nx_tex_valid(v)) return -1;
     *fx=v;
     return 1;
+}
+
+/* Effective texture word: forced to 0 when the experimental switch is off,
+ * leaving any previously saved per-look file untouched on the card. */
+static inline int nx_tex_read(const char *root,const char *look,unsigned *fx) {
+    if (!fx) return -1;
+    *fx=0;
+    if (!nx_tex_enabled(root)) return 0;
+    return nx_tex_read_raw(root,look,fx);
 }
 #endif

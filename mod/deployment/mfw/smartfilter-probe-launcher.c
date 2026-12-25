@@ -615,6 +615,10 @@ static int sync_result(int rc,const char *job,pid_t camera,unsigned long long st
         snprintf(error,sizeof error,"%s/control.stderr",job)>=(int)sizeof error) {
         errno=ENAMETOOLONG;die("sync output path");
     }
+    if ((rc==75||rc==76)&&!strcmp(command,"sync-ram")) {
+        sync_echo(error,0);sync_echo(json,1);
+        return rc;
+    }
     if (rc==76) {
         sync_echo(error,0);sync_echo(json,1);
         char generation[32]="0",line[2048];FILE *file=fopen(json,"r");
@@ -989,7 +993,7 @@ static int sync_ram_mode(int argc,char **argv) {
      * call's failure summary so a fresh success cannot leave a stale reason. */
     if (unlink(failure_path)&&errno!=ENOENT) die("sync failure unlink");
     snprintf(pid_text,sizeof pid_text,"%ld",(long)camera);
-    args[n++]=loader;args[n++]="hot-apply";args[n++]="--pid";args[n++]=pid_text;
+    args[n++]=loader;args[n++]="hot-apply";args[n++]="--mailbox-only";args[n++]="--pid";args[n++]=pid_text;
     args[n++]="--blob";args[n++]=blob;args[n++]="--table";args[n++]=(char *)NX_SYNC_RAM_TABLE;
     args[n++]="--look";args[n++]=look;args[n++]="--strength";args[n++]=strength_text;
     args[n++]="--s2";args[n++]="--fps-limit";args[n++]=fps_text;

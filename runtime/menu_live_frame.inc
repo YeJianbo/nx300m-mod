@@ -13,7 +13,9 @@ static void menu_frame_publish_requested(void *image) {
     const struct nx_sf_ipcs_api *a=&nx_sfr_config.api;
     if(get(&s->captures)||get(&s->control_pause))return;
     if(!menu_frame) {
-        menu_frame_retry=15;
+        /* The loader normally creates the mailbox before installing S2.
+         * Limit retries for the fallback path to one attempt per 60 frames. */
+        menu_frame_retry=59;
         /* ARM EABI open/lseek/mmap2. NONBLOCK also rejects accidental FIFOs
          * without blocking the camera; NOFOLLOW preserves the RAM boundary. */
         int fd=syscall6(5,(unsigned)NX_MENU_FRAME_PATH,2U|04000U|0400000U,0,0,0,0);

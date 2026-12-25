@@ -34,6 +34,7 @@ struct nx300m_jpeg_memory_ops {
 };
 struct nx300m_jpeg_cpu_result {
     int error;
+    int output_full; /* nonzero when libjpeg stopped on output capacity */
     uint32_t bytes,capacity,sampling,quant_table_index;
     const char *quality_policy;
     const char *failure_stage;
@@ -41,10 +42,20 @@ struct nx300m_jpeg_cpu_result {
 
 /* Actual YCC task execution. software_quality=0 uses extracted stock tables;
  * 1..100 explicitly selects IJG software quality. Only success updates size;
- * failures clear size and leave the entire output allocation unchanged. */
+ * failures clear size and leave the entire output allocation unchanged.
+ * A capacity rejection returns -5 with output_full=1 and
+ * failure_stage="output-capacity"; other libjpeg failures return -5 with
+ * output_full=0 so callers only grow and retry on insufficient capacity. */
 int nx300m_jpeg_cpu_encode(struct nx300m_jpeg_task *task,uint32_t capacity,
     const struct nx300m_jpeg_memory_ops *ops,unsigned int software_quality,
     struct nx300m_jpeg_cpu_result *result);
+
+/* Private JPEG output, grown during encoding up to 64 MiB. The provider
+ * maps only the input planes. On success the caller owns *allocated and
+ * must free it. Errors return no partial allocation. */
+int nx300m_jpeg_cpu_encode_alloc(struct nx300m_jpeg_task *task,uint32_t capacity,
+    const struct nx300m_jpeg_memory_ops *ops,unsigned int software_quality,
+    struct nx300m_jpeg_cpu_result *result,unsigned char **allocated);
 
 /* Integration exports resolved by the optional JpegEncode interposer.
  * The device/producer owns allocation and one-shot readiness accounting. */

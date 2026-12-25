@@ -17,6 +17,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/syscall.h>
 #include <jpeglib.h>
 #include "jpeg_cpu_adapter.h"
 #include "nx_texture.h"
@@ -274,17 +276,16 @@ cleanup:
 /* Token-only routing for nx300m_jpeg_cpu_encode. The ops API carries no
  * user pointer, so the active context is thread-local for the duration of
  * this one call; addresses are never derived from host pointers. */
-struct nx_tex_enc_entry { uint32_t token;unsigned char *data;uint32_t bytes;int writable; };
-struct nx_tex_enc_ctx { struct nx_tex_enc_entry entries[3]; };
+struct nx_tex_enc_entry { uint32_t token;unsigned char *data;uint32_t bytes; };
+struct nx_tex_enc_ctx { struct nx_tex_enc_entry entries[2]; };
 static __thread struct nx_tex_enc_ctx *nx_tex_enc_local;
 static void *nx_tex_enc_map(uint32_t address,uint32_t length,int writable) {
     struct nx_tex_enc_ctx *ctx=nx_tex_enc_local;
-    if(!ctx || !length) return NULL;
-    for(unsigned i=0;i<3;i++) {
+    if(!ctx || !length || writable) return NULL;
+    for(unsigned i=0;i<2;i++) {
         struct nx_tex_enc_entry *e=ctx->entries+i;
         if(address>=e->token && address-e->token<=e->bytes &&
-                length<=e->bytes-(address-e->token) &&
-                (!writable || e->writable))
+                length<=e->bytes-(address-e->token))
             return e->data+(address-e->token);
     }
     return NULL;
@@ -301,27 +302,13 @@ static int nx_tex_enc_ready(const struct nx300m_jpeg_task *task) {
 }
 static int nx_tex_encode_planes(struct nx_tex_planes *planes,unsigned quality,
                                 unsigned char **out_jpeg,uint32_t *out_len) {
-    /* Start near typical stock-JPEG sizes instead of preallocating
-     * 2 bytes/pixel: the adapter also malloc()s a second capacity-sized
-     * buffer internally, so the start capacity is half the peak of the
-     * encode stage. A -5 (libjpeg rejected, including output-full)
-     * retries with twice the capacity; the planes are already textured
-     * and are only re-encoded, never re-textured, so a retry cannot
-     * apply the effect twice. */
-    uint64_t capacity64=(uint64_t)planes->w*planes->h/2u+1024u*1024u;
-    uint32_t capacity=capacity64>NX_TEX_JPEG_MAX_OUTPUT?
-        NX_TEX_JPEG_MAX_OUTPUT:(uint32_t)capacity64;
-    if(capacity<65536u) capacity=65536u;
-    unsigned char *output=NULL;
-    for(;;) {
-    output=malloc(capacity);
-    if(!output) return -12;
+    /* The adapter grows its private destination without restarting DCT. */
+    uint32_t capacity=planes->w*planes->h/2u+1024u*1024u;
     struct nx_tex_enc_ctx ctx;
     uint32_t uv_bytes=planes->stride*(planes->h/planes->subsample_y);
     uint32_t y_bytes=planes->stride*planes->h;
-    ctx.entries[0]=(struct nx_tex_enc_entry){NX_TEX_TOK_Y,planes->y,y_bytes,0};
-    ctx.entries[1]=(struct nx_tex_enc_entry){NX_TEX_TOK_UV,planes->uv,uv_bytes,0};
-    ctx.entries[2]=(struct nx_tex_enc_entry){NX_TEX_TOK_OUT,output,capacity,1};
+    ctx.entries[0]=(struct nx_tex_enc_entry){NX_TEX_TOK_Y,planes->y,y_bytes};
+    ctx.entries[1]=(struct nx_tex_enc_entry){NX_TEX_TOK_UV,planes->uv,uv_bytes};
     struct nx300m_jpeg_task task;
     memset(&task,0,sizeof(task));
     task.width=planes->w;task.height=planes->h;
@@ -337,15 +324,11 @@ static int nx_tex_encode_planes(struct nx_tex_planes *planes,unsigned quality,
     ops.input_ready=nx_tex_enc_ready;
     struct nx300m_jpeg_cpu_result result;
     nx_tex_enc_local=&ctx;
-    int failure=nx300m_jpeg_cpu_encode(&task,capacity,&ops,
-                                       quality<=2u?0u:quality,&result);
+    int failure=nx300m_jpeg_cpu_encode_alloc(&task,capacity,&ops,
+                                             quality<=2u?0u:quality,&result,out_jpeg);
     nx_tex_enc_local=NULL;
-    if(!failure) { *out_jpeg=output;*out_len=task.size; return 0; }
-    free(output);output=NULL;
-    if(failure!=-5 || capacity>=NX_TEX_JPEG_MAX_OUTPUT) return failure;
-    capacity=capacity>NX_TEX_JPEG_MAX_OUTPUT/2u?
-        NX_TEX_JPEG_MAX_OUTPUT:capacity*2u;
-    }
+    if(!failure)*out_len=task.size;
+    return failure;
 }
 
 /* Collect APPn (except APP0) and COM segment byte ranges before SOS. */
@@ -383,6 +366,92 @@ static int nx_tex_collect_segments(const unsigned char *jpeg,uint32_t jpeg_len,
     *segments=list;
     return 0;
 }
+/* Read a TIFF field without requiring alignment. */
+static uint16_t nx_tex_tiff16(const unsigned char *p,int le) {
+    return le?(uint16_t)(p[0]|p[1]<<8):(uint16_t)(p[0]<<8|p[1]);
+}
+static uint32_t nx_tex_tiff32(const unsigned char *p,int le) {
+    return le?((uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24):
+        ((uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|(uint32_t)p[3]);
+}
+
+/* APP1 EXIF copied from the source may carry an IFD1 thumbnail that still
+ * shows the untextured image in album grids. Keep all metadata, but detach
+ * the IFD1 chain and neutralize any embedded JPEG/strip preview references
+ * reachable from IFD0/ExifIFD/SubIFDs, so preview extractors fall back to
+ * the re-encoded main JPEG. Malformed EXIF is left byte-identical. */
+static void nx_tex_strip_exif_thumbnail(unsigned char *segment,uint32_t total) {
+    if(total<10 || segment[0]!=0xff || segment[1]!=0xe1) return;
+    uint32_t length=((uint32_t)segment[2]<<8)|segment[3];
+    if(length<8 || (uint64_t)length+2>total) return;
+    if(memcmp(segment+4,"Exif\0\0",6)) return;
+    uint32_t tiff_len=total-10;
+    if(tiff_len<8) return;
+    unsigned char *tiff=segment+10;
+    int le;
+    if(tiff[0]=='I' && tiff[1]=='I') le=1;
+    else if(tiff[0]=='M' && tiff[1]=='M') le=0;
+    else return;
+    if(nx_tex_tiff16(tiff+2,le)!=42) return;
+    uint32_t root=nx_tex_tiff32(tiff+4,le);
+    if(root<8 || root>tiff_len-2) return;
+    uint32_t queue[64],seen[64];
+    unsigned head=0,tail=0,used=0;
+    queue[tail++]=root;
+    while(head<tail && used<64) {
+        uint32_t offset=queue[head++];
+        int known=0;
+        for(unsigned i=0;i<used;i++) if(seen[i]==offset) {known=1;break;}
+        if(known || offset>tiff_len-2) continue;
+        seen[used++]=offset;
+        uint32_t count=nx_tex_tiff16(tiff+offset,le);
+        if(count>1024) continue;
+        uint64_t table=2+(uint64_t)count*12+4;
+        if(table>tiff_len-offset) continue;
+        unsigned char *entries=tiff+offset+2;
+        uint32_t compression=0;
+        for(uint32_t i=0;i<count;i++) {
+            unsigned char *entry=entries+i*12;
+            if(nx_tex_tiff16(entry,le)!=0x0103) continue;
+            unsigned type=nx_tex_tiff16(entry+2,le);
+            uint32_t number=nx_tex_tiff32(entry+4,le);
+            if(number!=1) continue;
+            if(type==3) compression=nx_tex_tiff16(entry+8,le);
+            else if(type==4) compression=nx_tex_tiff32(entry+8,le);
+        }
+        int jpeg_strips=compression==6 || compression==7;
+        for(uint32_t i=0;i<count;i++) {
+            unsigned char *entry=entries+i*12;
+            unsigned tag=nx_tex_tiff16(entry,le);
+            int drop=(tag==0x0201 || tag==0x0202) ||
+                (jpeg_strips && (tag==0x0111 || tag==0x0117));
+            if(drop) {
+                memset(entry,0,4);
+                continue;
+            }
+            if(tag!=0x014a && tag!=0x8769) continue;
+            unsigned type=nx_tex_tiff16(entry+2,le);
+            uint32_t number=nx_tex_tiff32(entry+4,le);
+            unsigned unit=type==3?2:(type==4 || type==13)?4:0;
+            if(!unit || !number || number>16) continue;
+            uint32_t bytes=number*unit;
+            const unsigned char *values=entry+8;
+            if(bytes>4) {
+                uint32_t pointer=nx_tex_tiff32(entry+8,le);
+                if(pointer>tiff_len || bytes>tiff_len-pointer) continue;
+                values=tiff+pointer;
+            }
+            for(uint32_t j=0;j<number && tail<64;j++) {
+                uint32_t child=unit==2?nx_tex_tiff16(values+j*unit,le):
+                    nx_tex_tiff32(values+j*unit,le);
+                if(child>=8 && child<=tiff_len-2) queue[tail++]=child;
+            }
+        }
+        uint32_t next=nx_tex_tiff32(entries+count*12,le);
+        if(offset==root && next) memset(entries+count*12,0,4);
+        else if(next>=8 && next<=tiff_len-2 && tail<64) queue[tail++]=next;
+    }
+}
 static int nx_tex_insert_segments(const unsigned char *jpeg,uint32_t jpeg_len,
                                   unsigned char *encoded,uint32_t encoded_len,
                                   unsigned char **out_jpeg,size_t *out_len) {
@@ -391,34 +460,30 @@ static int nx_tex_insert_segments(const unsigned char *jpeg,uint32_t jpeg_len,
     if(failure) { free(encoded); return failure; }
     uint64_t extra=0;
     for(uint32_t i=0;i<count;i++) extra+=segments[i].length;
-    uint64_t total=(uint64_t)encoded_len+extra;
-    /* Grow the encoded buffer in place when possible so peak stays at
-     * one output buffer rather than output + a second combined copy. */
-    unsigned char *grown=realloc(encoded,(size_t)total);
-    if(grown) {
-        memmove(grown+2+extra,grown+2,encoded_len-2);
-        size_t used=2;
-        for(uint32_t i=0;i<count;i++) {
-            memcpy(grown+used,jpeg+segments[i].offset,segments[i].length);
-            used+=segments[i].length;
-        }
+    if(extra==0) {
         free(segments);
-        *out_jpeg=grown;
-        *out_len=(size_t)total;
+        *out_jpeg=encoded;
+        *out_len=(size_t)encoded_len;
         return 0;
     }
-    unsigned char *combined=malloc((size_t)total);
-    if(!combined) { free(segments); free(encoded); return -12; }
-    memcpy(combined,encoded,2);
+    if(encoded_len<2 || extra>NX_TEX_JPEG_MAX_OUTPUT ||
+            encoded_len>NX_TEX_JPEG_MAX_OUTPUT-extra) {
+        free(segments);free(encoded);return -22;
+    }
+    uint64_t total=(uint64_t)encoded_len+extra;
+    /* Grow the same output buffer with realloc only. If realloc fails, do
+     * not allocate a second full combined copy while encoded is alive. */
+    unsigned char *grown=realloc(encoded,(size_t)total);
+    if(!grown) { free(segments); free(encoded); return -12; }
+    memmove(grown+2+extra,grown+2,encoded_len-2);
     size_t used=2;
     for(uint32_t i=0;i<count;i++) {
-        memcpy(combined+used,jpeg+segments[i].offset,segments[i].length);
+        memcpy(grown+used,jpeg+segments[i].offset,segments[i].length);
+        nx_tex_strip_exif_thumbnail(grown+used,segments[i].length);
         used+=segments[i].length;
     }
-    memcpy(combined+used,encoded+2,encoded_len-2);
     free(segments);
-    free(encoded);
-    *out_jpeg=combined;
+    *out_jpeg=grown;
     *out_len=(size_t)total;
     return 0;
 }
@@ -479,14 +544,161 @@ static void nx_tex_remove_owned(const char *path,const struct stat64 *created) {
         unlink(path);
 }
 
+static void nx_tex_sync_parent(const char *path) {
+    const char *slash=strrchr(path,'/');
+    char *directory;
+    if(!slash) {
+        directory=malloc(2);
+        if(!directory) return;
+        memcpy(directory,".",2);
+    } else {
+        size_t length=(size_t)(slash-path);
+        if(!length) length=1;
+        directory=malloc(length+1);
+        if(!directory) return;
+        if(slash==path) { directory[0]='/'; directory[1]=0; }
+        else { memcpy(directory,path,length); directory[length]=0; }
+    }
+    int fd=__open(directory,O_RDONLY,0);
+    if(fd>=0) { fsync(fd); close(fd); }
+    free(directory);
+}
+
+/* Same .nxd-publish.lock protocol as mod/metol/raw/srw_develop.c: flock()
+ * when available (the named lock file stays for reuse), otherwise an
+ * O_EXCL-owned lock file removed on release only while it still names our
+ * inode. All publishers in one directory share this lock. */
+struct nx_tex_publish_lock { int fd,excl;char *path; };
+static int nx_tex_same_inode(const char *path,const struct stat64 *created) {
+    struct stat64 now;
+    return __lxstat64(3,path,&now)==0 && now.st_dev==created->st_dev &&
+        now.st_ino==created->st_ino;
+}
+static int nx_tex_lock_named(int fd,const char *path) {
+    struct stat64 held,named;
+    return __fxstat64(3,fd,&held)==0 && __lxstat64(3,path,&named)==0 &&
+        held.st_dev==named.st_dev && held.st_ino==named.st_ino;
+}
+static char *nx_tex_lock_path(const char *final_path) {
+    const char *slash=strrchr(final_path,'/');
+    if(!slash) {
+        char *path=malloc(18);
+        if(path) memcpy(path,".nxd-publish.lock",18);
+        return path;
+    }
+    size_t length=(size_t)(slash-final_path);
+    char *path=malloc(length+19);
+    if(!path) return NULL;
+    memcpy(path,final_path,length);
+    memcpy(path+length,"/.nxd-publish.lock",19);
+    return path;
+}
+static int nx_tex_lock_acquire(const char *final_path,
+                               struct nx_tex_publish_lock *lock) {
+    memset(lock,0,sizeof(*lock));lock->fd=-1;
+    lock->path=nx_tex_lock_path(final_path);
+    if(!lock->path) return -1;
+    for(int attempt=0;attempt<100;attempt++) {
+        int fd=__open(lock->path,O_RDWR|O_CREAT|O_EXCL,0644);
+        if(fd>=0) {
+            if(flock(fd,LOCK_EX|LOCK_NB)==0) {
+                if(nx_tex_lock_named(fd,lock->path)) {
+                    lock->fd=fd;lock->excl=0;return 0;
+                }
+                close(fd);continue;
+            }
+            int error=errno;
+            if(error==EWOULDBLOCK || error==EAGAIN) {
+                close(fd);usleep(50*1000);continue;
+            }
+            if(error!=ENOLCK && error!=EOPNOTSUPP && error!=EINVAL && error!=ENOSYS) {
+                close(fd);return -1;
+            }
+            if(!nx_tex_lock_named(fd,lock->path)) { close(fd);continue; }
+            lock->fd=fd;lock->excl=1;return 0;
+        }
+        if(errno!=EEXIST) return -1;
+        int held=__open(lock->path,O_RDWR,0);
+        if(held<0) {
+            if(errno==ENOENT) continue;
+            return -1;
+        }
+        if(flock(held,LOCK_EX|LOCK_NB)==0) {
+            if(nx_tex_lock_named(held,lock->path)) {
+                lock->fd=held;lock->excl=0;return 0;
+            }
+            close(held);continue;
+        }
+        int error=errno;close(held);
+        if(error!=EWOULDBLOCK && error!=EAGAIN && error!=ENOLCK &&
+                error!=EOPNOTSUPP && error!=EINVAL && error!=ENOSYS) return -1;
+        usleep(50*1000);
+    }
+    return -1;
+}
+static void nx_tex_lock_release(struct nx_tex_publish_lock *lock) {
+    if(lock->fd>=0) {
+        if(lock->excl) {
+            if(nx_tex_lock_named(lock->fd,lock->path)) unlink(lock->path);
+            close(lock->fd);
+        } else {
+            flock(lock->fd,LOCK_UN);
+            close(lock->fd);
+        }
+        lock->fd=-1;
+    }
+    free(lock->path);lock->path=NULL;
+}
+
+/* Publish our complete same-directory temp under the final name without
+ * replacing any existing entry. serialized with other same-directory
+ * app publishers via .nxd-publish.lock; renameat2/link are tried first and
+ * the plain rename fallback rechecks final absence and temp ownership under
+ * the lock where the camera stack lacks both. A failure leaves final_path
+ * untouched and the caller removes the temp. */
+static int nx_tex_publish_file(const char *temp_path,const char *final_path,
+                               const struct stat64 *created) {
+    struct nx_tex_publish_lock lock;
+    if(nx_tex_lock_acquire(final_path,&lock)) return -22;
+    int result=-22;
+    struct stat64 status;
+    if(!nx_tex_same_inode(temp_path,created)) goto done;
+    if(__lxstat64(3,final_path,&status)==0) {result=-17;goto done;}
+    if(errno!=ENOENT) goto done;
+#if defined(SYS_renameat2)
+    if(syscall(SYS_renameat2,AT_FDCWD,temp_path,AT_FDCWD,final_path,1u)==0) {
+        result=0;goto done;
+    }
+    if(errno==EEXIST) {result=-17;goto done;}
+    if(errno!=ENOSYS && errno!=EINVAL && errno!=EOPNOTSUPP) goto done;
+#endif
+    if(!nx_tex_same_inode(temp_path,created)) goto done;
+    if(link(temp_path,final_path)==0) {
+        nx_tex_remove_owned(temp_path,created);
+        result=0;goto done;
+    }
+    if(errno==EEXIST) {result=-17;goto done;}
+    if(errno!=EPERM && errno!=EXDEV && errno!=EOPNOTSUPP && errno!=ENOTSUP &&
+            errno!=EMLINK && errno!=ENOSYS) goto done;
+    /* Fallback: recheck both paths in the lock before renaming. */
+    if(!nx_tex_same_inode(temp_path,created)) goto done;
+    if(__lxstat64(3,final_path,&status)==0) {result=-17;goto done;}
+    if(errno!=ENOENT) goto done;
+    if(rename(temp_path,final_path)==0) result=0;
+    else if(errno==EEXIST) result=-17;
+done:
+    nx_tex_lock_release(&lock);
+    return result;
+}
+
 int nx_texture_jpeg_recode_file(const char *input_path,
                                 const char *output_path,
                                 unsigned fx, unsigned seed,
                                 unsigned quality, unsigned flags) {
     if(!input_path || !output_path) return -22;
     if(!strcmp(input_path,output_path)) return -22;
-    /* Fast pre-check only: the authoritative no-overwrite guarantee is
-     * the O_CREAT|O_EXCL creation below, after the (expensive) recode.
+    /* Fast pre-check only: no-overwrite is enforced later under the
+     * shared publish lock when the complete temp is published.
      * The input file itself is only read, never modified. */
     if(access(output_path,0)==0) return -17;
     /* The file form always retains source APPn/COM segments (EXIF). */
@@ -510,21 +722,30 @@ int nx_texture_jpeg_recode_file(const char *input_path,
                                        quality,flags,&output,&output_len);
     free(input);
     if(failure) return failure;
-    /* Exclusive-create the final name directly. No temporary sibling
-     * (which fopen wb could truncate for another caller) and no rename
-     * (which would replace an existing target), and no hard link or
-     * renameat2, neither of which the camera exFAT/Linux 3.5 stack can
-     * be relied on for. O_NOFOLLOW also refuses a symlink final name. */
-    int fd=__open(output_path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0666);
-    if(fd<0) {
-        int saved_errno=errno;
-        free(output);
-        return saved_errno==EEXIST?-17:-22;
+    /* Write a hidden same-directory temporary sibling first, fsync it,
+     * then publish under the final name without overwriting. A kill or
+     * ENOSPC mid-write can only leave the non-photo temp suffix, never a
+     * partial official JPEG. */
+    size_t path_len=strlen(output_path);
+    char *temp_path=malloc(path_len+48);
+    if(!temp_path) { free(output); return -12; }
+    int fd=-1;
+    for(unsigned attempt=0;attempt<128;attempt++) {
+        int count=attempt?snprintf(temp_path,path_len+48,"%s.tmp%ld.%u",
+                output_path,(long)getpid(),attempt):
+            snprintf(temp_path,path_len+48,"%s.tmp%ld",output_path,(long)getpid());
+        if(count<0 || (size_t)count>=path_len+48) { free(temp_path);free(output);return -22; }
+        fd=__open(temp_path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0666);
+        if(fd>=0) break;
+        if(errno!=EEXIST) {
+            free(temp_path);free(output);return -22;
+        }
     }
+    if(fd<0) { free(temp_path);free(output);return -22; }
     struct stat64 created;
     if(__fxstat64(3,fd,&created)!=0) {
         /* Cannot prove ownership afterwards; do not unlink by name. */
-        close(fd);free(output);return -22;
+        close(fd);free(temp_path);free(output);return -22;
     }
     size_t written=0;
     int ok=1;
@@ -538,10 +759,16 @@ int nx_texture_jpeg_recode_file(const char *input_path,
         written+=(size_t)count;
     }
     free(output);
+    if(ok && fsync(fd)!=0) ok=0;
     if(close(fd)!=0) ok=0;
     if(!ok) {
-        nx_tex_remove_owned(output_path,&created);
+        nx_tex_remove_owned(temp_path,&created);
+        free(temp_path);
         return -22;
     }
-    return 0;
+    int published=nx_tex_publish_file(temp_path,output_path,&created);
+    if(published) nx_tex_remove_owned(temp_path,&created);
+    else nx_tex_sync_parent(output_path);
+    free(temp_path);
+    return published;
 }

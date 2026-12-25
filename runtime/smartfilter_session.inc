@@ -193,6 +193,7 @@ static void cancel_refresh(void) {
     put(&nx_sfr_runtime.refresh_pending,0);
     put(&nx_sfr_runtime.refresh_queued,0);
     put(&nx_sfr_runtime.refresh_attempt,0);
+    refresh_retry_reset();
     put(&nx_sfr_runtime.capture_hold_ms,0);
 }
 /* stream_stopped is an admission phase: 1 stopped, 2 accepted Start awaiting

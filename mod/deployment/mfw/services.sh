@@ -1,6 +1,8 @@
 #!/bin/sh
 # Independent services only: no camera injection, restart, or Wi-Fi setup.
 . "${NX300M_MOD_ROOT:-/mnt/mmc/nx300m-mod}/common.sh"
+restart_pending=${NX300M_RESTART_PENDING:-0}
+unset NX300M_RESTART_PENDING
 [ -e "$ROOT/DISABLED" ] && exit 0
 # A separate preference controls only the boot-time service start. DISABLED
 # remains the full-stop marker (no menu hook, no service, no watcher).
@@ -74,24 +76,63 @@ if [ -f "$pref" ] && [ ! -L "$pref" ] && [ -f "$ROOT/lut-boot.sh" ] &&
 elif [ "$menu_candidate" = 1 ]; then
     start_menu_loader
 fi
-diag_base=$STATE/diagnostics-$BOOT_ID-$$
-DIAG=$diag_base
-diag_suffix=0
-# Snapshot restore can reuse both boot ID and PID while SD logs survive.
-while [ -e "$DIAG" ]; do
-    diag_suffix=$((diag_suffix+1))
-    DIAG=$diag_base-$diag_suffix
-done
-mkdir "$DIAG" || { fn_note 'services exit: diagnostic dir mkdir failed'; exit 1; }
+full_diagnostics=0
+if [ -e "$ROOT/TRACE_HTTP" ] || [ "${NX_MFW_FULL_DIAGNOSTICS:-0}" = 1 ]; then
+    full_diagnostics=1
+fi
+# Ordinary wakes reuse one diagnostic directory per boot; full or failed runs
+# get their own directory and only the newest two abnormal copies are kept.
+DIAG_NORMAL=$STATE/diagnostics-$BOOT_ID
+prune_diagnostics() {
+    keep=2
+    count=0
+    for existing in $(ls -1dt "$STATE"/diagnostics-* 2>/dev/null); do
+        [ -d "$existing" ] && [ ! -L "$existing" ] || continue
+        [ "$existing" != "$DIAG_NORMAL" ] || continue
+        count=$((count+1))
+        [ "$count" -le "$keep" ] && continue
+        rm -rf "$existing" || :
+    done
+}
+retain_abnormal_diag() {
+    [ "$DIAG" = "$DIAG_NORMAL" ] || return 0
+    retain_base=$DIAG_NORMAL-$$
+    retain_path=$retain_base
+    retain_suffix=0
+    while [ -e "$retain_path" ]; do
+        retain_suffix=$((retain_suffix+1))
+        retain_path=$retain_base-$retain_suffix
+    done
+    if mv "$DIAG" "$retain_path"; then
+        DIAG=$retain_path
+        printf '%s\n' "$DIAG" > "$STATE/latest-diagnostic"
+        prune_diagnostics
+    else
+        fn_note 'services: cannot retain abnormal diagnostics'
+    fi
+}
+if [ "$full_diagnostics" = 1 ]; then
+    diag_base=$DIAG_NORMAL-$$
+    DIAG=$diag_base
+    diag_suffix=0
+    while [ -e "$DIAG" ]; do
+        diag_suffix=$((diag_suffix+1))
+        DIAG=$diag_base-$diag_suffix
+    done
+    mkdir "$DIAG" || { fn_note 'services exit: diagnostic dir mkdir failed'; exit 1; }
+    prune_diagnostics
+else
+    DIAG=$DIAG_NORMAL
+    [ ! -L "$DIAG" ] || { fn_note 'services exit: diagnostic dir is a symbolic link'; exit 1; }
+    mkdir -p "$DIAG" || { fn_note 'services exit: diagnostic dir mkdir failed'; exit 1; }
+fi
 printf '%s\n' "$DIAG" > "$STATE/latest-diagnostic"
 printf '\nNX300M MFW independent services v1\n'
 date
 id
 printf 'DISPLAY=%s listen=%s\n' "${DISPLAY:-:0}" "${NX_REMOTE_LISTEN:-127.0.0.1:8781}"
 fn_note 'services begin'
-full_diagnostics=0
-if [ -e "$ROOT/TRACE_HTTP" ] || [ "${NX_MFW_FULL_DIAGNOSTICS:-0}" = 1 ]; then
-    full_diagnostics=1
+if [ "$full_diagnostics" = 1 ]; then
     printf 'requested\n' > "$DIAG/full-diagnostics.state"
 else
     printf 'skipped\n' > "$DIAG/full-diagnostics.state"
@@ -116,9 +157,7 @@ network_report() {
 restart_service=0
 if [ -e "$ROOT/RESTART_SERVICE" ]; then
     fn_note 'services: RESTART_SERVICE requested, stopping owned daemon'
-    /bin/sh "$ROOT/stop.sh" 7>&- || { fn_note 'services: stop for restart failed'; exit 1; }
-    rm -f "$ROOT/RESTART_SERVICE" || { fn_note 'services: restart marker removal failed'; exit 1; }
-    fn_note 'services: restart marker cleared'
+    NX300M_REPLACE_SERVICE=1 /bin/sh "$ROOT/stop.sh" 7>&- || { fn_note 'services: stop for restart failed'; exit 1; }
     restart_service=1
 fi
 unset NX_REMOTE_TRACE_HTTP http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
@@ -139,9 +178,6 @@ if [ -f "$ROOT/lut-boot.sh" ] && [ ! -L "$ROOT/lut-boot.sh" ]; then
     /bin/sh "$ROOT/lut-boot.sh" </dev/null >> "$STATE/lut-boot.log" 2>&1 7>&- &
     lut_pid=$!
 fi
-if [ -f "$ROOT/animation-restore.sh" ] && [ ! -L "$ROOT/animation-restore.sh" ]; then
-    /bin/sh "$ROOT/animation-restore.sh" </dev/null >> "$STATE/animation-restore.log" 2>&1 7>&- &
-fi
 wait_lut_admission() {
     waited=0
     while [ -n "${lut_pid:-}" ] && [ "$waited" -lt "$1" ] &&
@@ -150,24 +186,46 @@ wait_lut_admission() {
         waited=$((waited+1))
     done
 }
-if [ -f "$data_root/.state/fw-shutter-safe" ] && [ -f "$ROOT/shutter-safe-restore.sh" ] && [ ! -L "$ROOT/shutter-safe-restore.sh" ]; then
-    /bin/sh "$ROOT/shutter-safe-restore.sh" </dev/null >> "$STATE/shutter-safe-restore.log" 2>&1 7>&- &
-fi
-if [ -f "$data_root/.state/fw-highiso-nr" ] && [ -f "$ROOT/high-iso-nr-restore.sh" ] && [ ! -L "$ROOT/high-iso-nr-restore.sh" ]; then
-    /bin/sh "$ROOT/high-iso-nr-restore.sh" </dev/null >> "$STATE/high-iso-nr-restore.log" 2>&1 7>&- &
-fi
-if [ -f "$ROOT/view-assist.sh" ] && [ ! -L "$ROOT/view-assist.sh" ]; then
-    # Start the view-assist daemon only from saved preferences. Judge
-    # the saved prefs once: with every aid off and no daemon pidfile
-    # there is nothing to do (fresh boot), so skip sync and the retry
-    # loop entirely instead of re-reading the SD prefs every second.
-    # A stale pidfile (service restart) still gets one sync to stop
-    # the daemon. With any aid on, retry briefly because the daemon
-    # exits at once without an X display; survived means the pidfile
-    # pid still execs view_assist.arm on two checks 1 s apart. Sync
-    # never writes preferences, so a manual toggle still wins.
-    (
-        wait_lut_admission 5
+# Run non-core restore workers sequentially in one low-priority queue so
+# boot does not pile 5-7 scripts onto the single core and SD card at once.
+# Keep mode-dial, lut-boot, and auto-iso outside this queue.
+run_low_prio() {
+    if command -v nice >/dev/null 2>&1; then
+        nice -n 10 "$@"
+    else
+        "$@"
+    fi
+}
+(
+    wait_lut_admission 5
+    if [ -f "$ROOT/animation-restore.sh" ] && [ ! -L "$ROOT/animation-restore.sh" ]; then
+        run_low_prio /bin/sh "$ROOT/animation-restore.sh" >> "$STATE/animation-restore.log" 2>&1 || :
+    fi
+    if [ -f "$data_root/.state/fw-shutter-safe" ] && [ -f "$ROOT/shutter-safe-restore.sh" ] && [ ! -L "$ROOT/shutter-safe-restore.sh" ]; then
+        run_low_prio /bin/sh "$ROOT/shutter-safe-restore.sh" >> "$STATE/shutter-safe-restore.log" 2>&1 || :
+    fi
+    if [ -f "$data_root/.state/fw-highiso-nr" ] && [ -f "$ROOT/high-iso-nr-restore.sh" ] && [ ! -L "$ROOT/high-iso-nr-restore.sh" ]; then
+        run_low_prio /bin/sh "$ROOT/high-iso-nr-restore.sh" >> "$STATE/high-iso-nr-restore.log" 2>&1 || :
+    fi
+    if [ -f "$ROOT/firmware-mod-restore.sh" ] && [ ! -L "$ROOT/firmware-mod-restore.sh" ] &&
+       { [ -r /usr/lib/nx300m-mod/preload.sh ] || [ -f /var/run/nx300m-firmware-mod-ready ] ||
+         [ -f /var/run/nx300m-exposure-ready ]; }; then
+        run_low_prio /bin/sh "$ROOT/firmware-mod-restore.sh" >> "$STATE/fw-restore-worker.log" 2>&1 || :
+    fi
+    if [ -f "$ROOT/VIEW_ASSIST_DISABLED" ]; then
+        if [ -e "$STATE/view-assist.pid" ]; then
+            run_low_prio /bin/sh "$ROOT/view-assist.sh" stop >/dev/null 2>&1 || :
+        fi
+    elif [ -f "$ROOT/view-assist.sh" ] && [ ! -L "$ROOT/view-assist.sh" ]; then
+        # Start the view-assist daemon only from saved preferences. Judge
+        # the saved prefs once: with every aid off and no daemon pidfile
+        # there is nothing to do (fresh boot), so skip sync and the retry
+        # loop entirely instead of re-reading the SD prefs every second.
+        # A stale pidfile (service restart) still gets one sync to stop
+        # the daemon. With any aid on, retry briefly because the daemon
+        # exits at once without an X display; survived means the pidfile
+        # pid still execs view_assist.arm on two checks 1 s apart. Sync
+        # never writes preferences, so a manual toggle still wins.
         va_data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
         va_any=0
         for va_name in view-grid view-mask view-zebra view-hist view-center view-pip view-ghost; do
@@ -178,7 +236,7 @@ if [ -f "$ROOT/view-assist.sh" ] && [ ! -L "$ROOT/view-assist.sh" ]; then
             fi
         done
         if [ "$va_any" = 1 ] || [ -e "$STATE/view-assist.pid" ]; then
-            /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
+            run_low_prio /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
             if [ "$va_any" = 1 ]; then
                 va_seen=0; va_i=0
                 while [ "$va_i" -lt 30 ]; do
@@ -192,19 +250,14 @@ if [ -f "$ROOT/view-assist.sh" ] && [ ! -L "$ROOT/view-assist.sh" ]; then
                         [ "$va_seen" -ge 2 ] && break
                     else
                         va_seen=0
-                        /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
+                        run_low_prio /bin/sh "$ROOT/view-assist.sh" sync >/dev/null 2>&1 || :
                     fi
                     va_i=$((va_i+1)); sleep 1
                 done
             fi
         fi
-    ) </dev/null >> "$STATE/view-assist-sync.log" 2>&1 7>&- &
-fi
-if [ -f "$ROOT/firmware-mod-restore.sh" ] && [ ! -L "$ROOT/firmware-mod-restore.sh" ] &&
-   { [ -r /usr/lib/nx300m-mod/preload.sh ] || [ -f /var/run/nx300m-firmware-mod-ready ] ||
-     [ -f /var/run/nx300m-exposure-ready ]; }; then
-    /bin/sh "$ROOT/firmware-mod-restore.sh" </dev/null >> "$STATE/fw-restore-worker.log" 2>&1 7>&- &
-fi
+    fi
+) </dev/null >> "$STATE/view-assist-sync.log" 2>&1 7>&- &
 restore_iso=0
 if [ -f "$data_root/.state/fw-auto-iso-max" ] && [ -f "$ROOT/auto-iso-restore.sh" ] && [ ! -L "$ROOT/auto-iso-restore.sh" ]; then
     restore_iso=1
@@ -238,11 +291,15 @@ if [ "$menu_candidate:$lut_first" = 1:1 ] || [ "$restore_iso" = 1 ]; then
     ) </dev/null >/dev/null 2>&1 7>&- &
 fi
 if [ "$restart_service" = 1 ]; then
-    NX300M_AUTO_START=0 /bin/sh "$ROOT/start.sh" 7>&-
+    NX300M_AUTO_START=0 NX300M_RESTART_PENDING="$restart_pending" /bin/sh "$ROOT/start.sh" 7>&-
 else
-    /bin/sh "$ROOT/start.sh" 7>&-
+    NX300M_RESTART_PENDING="$restart_pending" /bin/sh "$ROOT/start.sh" 7>&-
 fi
 result=$?
+if [ "$restart_service" = 1 ] && [ "$result" -eq 0 ]; then
+    rm -f "$ROOT/RESTART_SERVICE" || fn_note 'services: restart marker removal failed'
+    fn_note 'services: restart marker cleared after ready'
+fi
 fn_note "services: start exit=$result"
 printf 'start_exit=%s\n' "$result"
 # Keep the stock-menu request consumer resident even when the first boot
@@ -255,6 +312,7 @@ if [ "$menu_candidate" = 1 ] && [ -f "$ROOT/nxmod-ondemand.sh" ] &&
     fn_note 'services: nxmod watcher started'
 fi
 if [ "$result" -ne 0 ]; then
+    retain_abnormal_diag
     printf 'Startup failed; inspect remote.log and supervisor.log. No camera restart attempted.\n'
     exit "$result"
 fi
@@ -315,6 +373,7 @@ if command -v wget >/dev/null 2>&1; then
             mods/status) output=mods-status.json ;;
             network/status) output=network-status.json ;;
         esac
+        rm -f "$DIAG/$output" "$DIAG/$output.pending"
         wget -T 3 -Y off -O "$DIAG/$output.pending" "http://127.0.0.1:8781/api/v1/$probe" 7>&- 2>"$DIAG/$output.client.log"
         probe_result=$?
         printf 'http_probe=%s exit=%s\n' "$probe" "$probe_result"
@@ -325,6 +384,7 @@ if command -v wget >/dev/null 2>&1; then
         fi
     done
     if [ "$full_diagnostics" = 1 ]; then
+        rm -f "$DIAG/gallery-root.json" "$DIAG/gallery-root.json.pending"
         wget -T 3 -Y off -O "$DIAG/gallery-root.json.pending" 'http://127.0.0.1:8781/cgi-bin/dirlist' 7>&- 2>"$DIAG/gallery-root.json.client.log"
         probe_result=$?
         printf 'http_probe=gallery-root exit=%s\n' "$probe_result"
@@ -351,7 +411,9 @@ if [ -e "$ROOT/TRACE_HTTP" ]; then
     inspect_remote > "$DIAG/http-process-after.log" 2>&1
     rm -f "$ROOT/TRACE_HTTP"
 fi
-cp "$LOG" "$DIAG/remote.log"
+if [ "$full_diagnostics" = 1 ] || [ "$http_failed" -ne 0 ]; then
+    cp "$LOG" "$DIAG/remote.log"
+fi
 camera_loading_report() (
     # Capture the installed MFW identity and the actual app's mappings. These
     # small files let offline analysis use this camera's library, not an old mod.
@@ -400,5 +462,8 @@ if [ "$full_diagnostics" = 1 ]; then
     else
         printf 'camera-loading-capture-failed\n' > "$DIAG/camera-loading.state"
     fi
+fi
+if [ "$http_failed" -ne 0 ]; then
+    retain_abnormal_diag
 fi
 printf 'Independent service entry finished. This does not verify phone connectivity or imaging.\n'

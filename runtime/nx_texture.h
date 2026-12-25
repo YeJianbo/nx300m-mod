@@ -193,18 +193,21 @@ static inline unsigned nx_mist_energy(const unsigned *row,unsigned x,unsigned bi
     unsigned n=1u<<bits,u=2*x+1+n,i=u>>(bits+1),dx=u&(2*n-1);
     return (row[i]*(2*n-dx)+row[i+1]*dx+2*n*n)>>(2*bits+2);
 }
-static inline int nx_mist_strength(unsigned fx) {
-    static const unsigned char gain[2][11]={
-        {0,5,9,14,19,23,27,30,34,37,40},
-        {0,9,17,26,34,42,49,55,61,67,72}
+/* Q8 fractions of the near, middle and far lobes. Panel values 2/4/8
+ * are 1/8, 1/4 and 1/2. Keep clipped-light compensation independent. */
+struct nx_mist_weights { unsigned char near_y,mid_y,far_y,spill; };
+static inline struct nx_mist_weights nx_mist_profile(unsigned fx) {
+    static const struct nx_mist_weights profiles[2][11]={
+        {{0,0,0,0},{20,7,1,5},{38,13,1,9},{56,20,2,14},{73,26,2,19},
+         {80,30,3,23},{87,34,3,27},{93,38,4,30},{100,42,4,34},{104,46,5,37},{108,50,6,40}},
+        {{0,0,0,0},{27,12,2,9},{54,23,4,17},{73,35,7,26},{91,47,10,34},
+         {96,52,12,42},{101,57,15,49},{106,63,17,55},{110,68,19,61},{114,72,21,67},{118,76,23,72}}
     };
-    return gain[(fx&3)==2][(fx>>2)&15];
+    return profiles[(fx&3)==2][(fx>>2)&15];
 }
-/* A little more local mixing in white mist. Scatter energy keeps the
- * original strength so smoothing a face does not raise the distant veil. */
 static inline int nx_mist_gain(unsigned fx) {
-    int g=nx_mist_strength(fx);
-    return (fx&3)==2?g+((g*3+2)>>2):g;
+    struct nx_mist_weights p=nx_mist_profile(fx);
+    return p.near_y+p.mid_y+p.far_y;
 }
 /* The upper half of energy is free once the fine map has been reduced
  * to bytes. Use it for a 16-bit light field and two centred chroma maps.
@@ -215,16 +218,53 @@ static inline int nx_mist_gain(unsigned fx) {
 static inline const unsigned char *nx_mist_cb(const struct nx_tex_work *t) {
     return (const unsigned char *)t->energy+6*NX_MIST_CELLS;
 }
+/* The reducer supplies Q4 exposure with slopes 1/4/32. Retain the steep
+ * shoulder in mid for emitter detection only. Diffuse with slopes 1/4/8
+ * so a white surface cannot dominate its surroundings. */
+static inline unsigned nx_mist_decode(unsigned v) {
+    return v>7680?192+((v-7680+64)>>7):
+           v>1536?96+((v-1536+32)>>6):(v+8)>>4;
+}
+#ifndef NX_MIST_FINISH_BLUR
+#define NX_MIST_FINISH_BLUR nx_mist_blur
+#endif
 static inline void nx_mist_finish(struct nx_tex_work *t,unsigned fx) {
-    nx_mist_reduce(t->energy,NX_MIST_W,t->mw,t->mh,t->mid);
-    int gain=nx_mist_gain(fx);
-    for(unsigned y=0;y<t->mh;y++)for(unsigned x=0;x<t->mw;x++){
-        unsigned i=y*NX_MIST_W+x,v=t->energy[i];
-        unsigned a=v>480*16?192+((v-480*16+256)>>9):
-            v>96*16?96+((v-96*16+32)>>6):(v+8)>>4;
-        nx_mist_field(t)[i]=(unsigned char)((a*gain+128)>>8);
+    unsigned w=t->mw,h=t->mh,cw=(w+3)>>2,ch=(h+3)>>2;
+    unsigned fw=(cw+1)>>1,fh=(ch+1)>>1;
+    struct nx_mist_weights p=nx_mist_profile(fx);
+    nx_mist_reduce(t->energy,NX_MIST_W,w,h,t->mid);
+    for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++){
+        unsigned k=j*NX_MIST_W+i,v=t->energy[k];
+        if(v>7680)t->energy[k]=7680+((v-7680+2)>>2);
+    }
+    nx_mist_reduce(t->mid,NX_TEX_W,t->cols,t->rows,t->coarse);
+    for(unsigned j=0;j<ch;j++)for(unsigned i=0;i<cw;i++){
+        unsigned k=j*(NX_TEX_W/2)+i,v=t->coarse[k];
+        if(v>7680)t->coarse[k]=7680+((v-7680+2)>>2);
+    }
+    nx_mist_reduce(t->coarse,NX_TEX_W/2,cw,ch,t->far);
+    /* Each separable pass adds half a cell squared to the variance.
+     * Account for the cell integration and bilinear reconstruction. */
+    unsigned side=w<h?w:h;
+    unsigned near_pass=side<148?1:2,mid_pass=side<160?1:2;
+    unsigned far_pass=(side*side+5120)/10240;
+    for(unsigned i=0;i<near_pass;i++)NX_MIST_FINISH_BLUR(t->energy,NX_MIST_W,w,h);
+    for(unsigned i=0;i<mid_pass;i++)NX_MIST_FINISH_BLUR(t->coarse,NX_TEX_W/2,cw,ch);
+    for(unsigned i=0;i<far_pass;i++)NX_MIST_FINISH_BLUR(t->far,NX_TEX_W/4,fw,fh);
+    unsigned middle[NX_TEX_W/2+2],far[NX_TEX_W/4+2];
+    for(unsigned j=0;j<h;j++){
+        nx_mist_row(middle,t->coarse,NX_TEX_W/2,cw,ch,j,2);
+        nx_mist_row(far,t->far,NX_TEX_W/4,fw,fh,j,3);
+        for(unsigned i=0;i<w;i++){
+            unsigned k=j*NX_MIST_W+i;
+            unsigned a=nx_mist_decode(t->energy[k])*p.near_y
+                      +nx_mist_decode(nx_mist_energy(middle,i,2))*p.mid_y
+                      +nx_mist_decode(nx_mist_energy(far,i,3))*p.far_y;
+            nx_mist_field(t)[k]=(unsigned char)((a+128)>>8);
+        }
     }
 }
+#undef NX_MIST_FINISH_BLUR
 /* Averaging in the expanded domain keeps small lights in a busy scene. */
 static inline unsigned nx_mist_exposure(unsigned y) {
     return y+3*(y>96?y-96:0)+28*(y>192?y-192:0);
@@ -277,7 +317,7 @@ static inline void nx_tex_prepare(struct nx_tex_work *t,const unsigned char *src
 static inline void nx_mist_tint(const unsigned char *y,unsigned w,unsigned h,unsigned stride,
         const unsigned char *uv,unsigned sub,const unsigned *rgb,unsigned pitch,
         int x,int row,int step,int *b,int *r) {
-    int cb=0,cr=0;
+    int cb=0,cr=0,total=0;
     for(int ring=1;ring<=2;ring++){
         int d=ring*step/2;
         for(int k=0;k<4;k++){
@@ -295,17 +335,12 @@ static inline void nx_mist_tint(const unsigned char *y,unsigned w,unsigned h,uns
                 u=c[0]-128;a=c[1]-128;
             }
             int weight=v>=172?2:1;
-            cb+=u*weight;cr+=a*weight;
+            cb+=u*weight;cr+=a*weight;total+=weight;
         }
     }
-    *b=cb;*r=cr;
-}
-/* Piecewise approximation of sqrt for a nonnegative Q12 exposure.
- * Interpolate between powers of four, preserving zero exactly. */
-static inline unsigned nx_mist_root(unsigned v) {
-    if(!v)return 0;
-    unsigned s=(31-__builtin_clz(v))>>1;
-    return (((v>>s)+(2u<<s))*85+128)>>8;
+    static const unsigned short inv[17]={0,256,128,85,64,51,43,37,32,28,26,23,21,20,18,17,16};
+    *b=(cb*inv[total]+128)>>8;
+    *r=(cr*inv[total]+128)>>8;
 }
 static inline int nx_mist_tint_blur(struct nx_tex_work *t,unsigned char *c,int white) {
     unsigned w=t->cols,h=t->rows,cw=(w+1)>>1,ch=(h+1)>>1;
@@ -323,17 +358,15 @@ static inline int nx_mist_tint_blur(struct nx_tex_work *t,unsigned char *c,int w
     for(unsigned j=0;j<ch;j++)for(unsigned i=0;i<cw;i++){
         unsigned k=j*NX_TEX_W+i;
         int v=(int)t->mid[k]-8192;
-        int offset=(v*(white?45:52)+512)>>10;
-        if(offset>20)offset=20+(offset-20)/6;
-        if(offset< -20)offset=-20+(offset+20)/6;
+        int offset=(v+32)>>6;
+        if(offset>10)offset=10;
+        if(offset< -10)offset=-10;
         c[k]=nx_tex_clip(128+offset);
         changed|=c[k]^128;
     }
     return changed!=0;
 }
-/* The point map occupies the first quarter of mid. The next half is
- * free after the reductions. Store the white core there at light-grid
- * resolution, separate from the wider, coloured halo. */
+/* Leave the tail of mid free for the row and frame activity flags. */
 static inline unsigned char *nx_mist_core(struct nx_tex_work *t) {
     return (unsigned char *)(t->mid+NX_MIST_CELLS/4);
 }
@@ -343,249 +376,74 @@ static inline int nx_mist_scatter(struct nx_tex_work *t,unsigned fx,const unsign
     unsigned cols=t->cols,rows=t->rows,step=1u<<t->shift;
     unsigned short *light=t->energy+2*NX_MIST_CELLS;
     unsigned char *cb=(unsigned char *)(light+NX_MIST_CELLS),*cr=cb+NX_MIST_CELLS;
-    int white=(fx&3)==2,gain=nx_mist_strength(fx);
+    unsigned white=(fx&3)==2,gain=nx_mist_profile(fx).spill;
     unsigned peak=0,colour=0;
-    /* A high local density usually indicates a bright surface. Restrict
-     * the large boost to points surrounded by substantially darker tiles. */
     for(unsigned j=0;j<rows;j++)for(unsigned i=0;i<cols;i++){
         unsigned k=j*NX_TEX_W+i,v=t->mid[k];
         light[k]=0;cb[k]=cr[k]=128;
-        /* A point light can straddle multiple fine cells. Check the
-         * whole tile for a clipped source, then use its integrated energy
-         * rather than the sample count or the brightest quadrant. */
-        if(v<384)continue;
+        /* Require a near-clipped cell with a darker surround. A constant
+         * white region contributes only its ordinary three-lobe PSF. */
+        if(v<=25600)continue;
         unsigned l=i>3?i-3:0,r=i+3<cols?i+3:cols-1;
         unsigned a=(j>3?j-3:0)*NX_TEX_W,b=(j+3<rows?j+3:rows-1)*NX_TEX_W;
         unsigned bg=(t->mid[a+l]+t->mid[a+r]+t->mid[b+l]+t->mid[b+r]+2)>>2;
-        unsigned floor=bg>14592?bg:14592;
-        unsigned e;
-        if(v<=15872){
-            if(bg>=768||v<=bg+160)continue;
-            unsigned above=(j?j-1:j)*NX_TEX_W+i,below=(j+1<rows?j+1:j)*NX_TEX_W+i;
-            if(t->mid[above]>2048||t->mid[below]>2048||
-               (i&&t->mid[k-1]>2048)||(i+1<cols&&t->mid[k+1]>2048))continue;
-            unsigned x0=i*step,y0=j*step,jump=step>=16?step>>4:1;
-            int point=0;
-            for(unsigned ry=jump>>1;ry<step&&y0+ry<h&&!point;ry+=jump){
-                const unsigned char *row=y+(y0+ry)*stride+x0;
-                for(unsigned rx=jump>>1;rx<step&&x0+rx<w;rx+=jump)
-                    if(row[rx]>240){point=1;break;}
-            }
-            if(!point)continue;
-            e=((v-bg)*(768-bg)+2048)>>12;
-        }else{
-            if(v<=floor)continue;
-            e=(v-floor+2)>>2;
-        }
-        /* Turn the soft shoulder into a source mask. Large off-white
-         * surfaces must not emit the colour of their surroundings. */
-        if(v>15872 && v<32256){
-            unsigned knee=(v-15872)>>6;
-            e=(e*((knee*knee*3>>2)+16384)+32768)>>16;
-        }
-        unsigned sparse=bg<744?744-bg:0;
-        unsigned surround=(t->mid[(j?j-1:j)*NX_TEX_W+i]+t->mid[(j+1<rows?j+1:j)*NX_TEX_W+i]+
-                       t->mid[k-(i!=0)]+t->mid[k+(i+1<cols)]+2)>>2;
-        unsigned focus=surround>30208?(surround-30208)>>5:0;
-        if(focus){
-            unsigned active=0,count=0;
-            for(int dy=-6;dy<=6;dy+=2)for(int dx=-6;dx<=6;dx+=2){
-                if(i+dx>=cols||j+dy>=rows)continue;
-                if(t->mid[(j+dy)*NX_TEX_W+i+dx]>21000)active++;
-                count++;
-            }
-            unsigned limit=count>>2;
-            if(active>=limit)focus=0;
-            else if(active+4>limit)focus=focus*(limit-active)>>2;
-        }
-        unsigned fade=bg>5500?(bg-5500)>>6:0;
-        if(fade>96)fade=96;
-        unsigned power=(e*(20+sparse+focus)*(128-fade)+1024)>>11;
-        unsigned limit=47000+(sparse>145?18535:sparse*128);
-        if(power>limit)power=limit;
+        if(bg>=15000 || v<=bg+16000)continue;
+        unsigned knee=(v-25600)>>6;
+        unsigned power=(knee*knee*(15000-bg))>>14;
+        if(bg<1536)power+=((power*(1536-bg))>>11);
+        if(power>65535)power=65535;
         light[k]=(unsigned short)power;
         if(power>peak)peak=power;
-        int blue=0,red=0;
-        if(uv||rgb)nx_mist_tint(y,w,h,stride,uv,sub,rgb,pitch,
-                   i*step+step/2,j*step+step/2,step,&blue,&red);
-        int weight=(int)((e*gain+1024)>>11);
-        if(weight>94)weight=94;
-        /* Only a red-dominant shoulder carries strong amber. Pale
-         * yellow reflections otherwise tint skin and light clothing. */
-        if(blue<0&&red>0 && 2*red>=-blue){
-            blue*=2;
-            red*=2;
-        }else if(blue<0&&red>=0){
-            if(blue< -100)blue=-100;
-            if(white){red=0;blue/=4;}
-            else blue=blue*3/8;
-        }
-        if(bg>9000)weight>>=2;
-        blue=blue>192?192:blue< -192?-192:blue;
-        red=red>192?192:red< -192?-192:red;
-        cb[k]=nx_tex_clip(128+((blue*weight+64)>>7));
-        cr[k]=nx_tex_clip(128+((red*weight+64)>>7));
-        colour|=(cb[k]^128)|(cr[k]^128);
-    }
-    t->mid[NX_MIST_CELLS-1]=0;
-    if(!peak)return 0;
-    nx_mist_reduce(light,NX_TEX_W,cols,rows,t->coarse);
-    nx_mist_reduce(t->coarse,NX_TEX_W/2,(cols+1)>>1,(rows+1)>>1,t->far);
-    unsigned fw=(cols+3)>>2,fh=(rows+3)>>2;
-    for(unsigned pass=0;pass<4;pass++)nx_mist_blur(t->far,NX_TEX_W/4,fw,fh);
-    unsigned cw=(cols+1)>>1,ch=(rows+1)>>1;
-    for(unsigned n=0;n<3;n++)nx_mist_blur(t->coarse,NX_TEX_W/2,cw,ch);
-    /* Separate broad scatter from isolated clipped points. Mid is free
-     * after source extraction. Its last quarter survives both tint passes. */
-    unsigned bw=(fw+1)>>1,bh=(fh+1)>>1;
-    unsigned short *broad=t->mid+3*NX_MIST_CELLS/4;
-    unsigned short *warm=broad+NX_MIST_CELLS/64;
-    unsigned short *spot_colour=warm+NX_MIST_CELLS/16;
-    for(unsigned j=0;j<rows;j++)for(unsigned i=0;i<cols;i++){
-        unsigned k=j*NX_TEX_W+i,power=light[k];
-        t->mid[k]=power<=30000?0:power<=47000?(power-30000)*3:power<64000?(64000-power)*3:0;
-    }
-    nx_mist_reduce(t->mid,NX_TEX_W,cols,rows,t->mid);
-    nx_mist_reduce(t->mid,NX_TEX_W/2,cw,ch,t->mid);
-    nx_mist_reduce(t->mid,NX_TEX_W/4,fw,fh,broad);
-    /* Let scattered light leave the image instead of reflecting the
-     * broad blur back into the corners on every pass. */
-    for(unsigned n=0;n<(white?21u:11u);n++){
-        nx_mist_blur(broad,NX_TEX_W/8,bw,bh);
-        for(unsigned i=0;i<bw;i++){
-            unsigned k=(bh-1)*(NX_TEX_W/8)+i;
-            broad[i]-=(broad[i]+4)>>3;
-            broad[k]-=(broad[k]+4)>>3;
-        }
-        for(unsigned j=0;j<bh;j++){
-            unsigned k=j*(NX_TEX_W/8);
-            broad[k]-=(broad[k]+4)>>3;
-            broad[k+bw-1]-=(broad[k+bw-1]+4)>>3;
+        if((uv||rgb)&&power>2048){
+            int blue=0,red=0;
+            nx_mist_tint(y,w,h,stride,uv,sub,rgb,pitch,
+                         i*step+step/2,j*step+step/2,step,&blue,&red);
+            unsigned amount=(power*gain)>>15;
+            if(amount>96)amount=96;
+            cb[k]=nx_tex_clip(128+((blue*(int)amount+128)>>8));
+            cr[k]=nx_tex_clip(128+((red*(int)amount+128)>>8));
+            colour|=(cb[k]^128)|(cr[k]^128);
         }
     }
-    /* Tint is local to the emitting lights. Smooth the colour support
-     * before sampling it to avoid rectangular boundaries in the wings. */
     if(colour){
-        for(unsigned j=0;j<fh;j++)for(unsigned i=0;i<fw;i++){
-            unsigned z=j*(NX_TEX_W/4)+i;
-            warm[z]=spot_colour[z]=0;
-        }
-        for(unsigned j=0;j<rows;j++)for(unsigned i=0;i<cols;i++){
-            unsigned k=j*NX_TEX_W+i;
-            if(light[k]<=30000)continue;
-            unsigned z=(j>>2)*(NX_TEX_W/4)+(i>>2);
-            if(light[k]>48000){
-                if((cb[k]!=128||cr[k]!=128)&&cb[k]>96&&cb[k]<160&&cr[k]>96&&cr[k]<160)
-                    spot_colour[z]=white?2048:4096;
-            }else if(cb[k]<128)warm[z]=4096;
-        }
-        for(unsigned n=0;n<2;n++){
-            nx_mist_blur(warm,NX_TEX_W/4,fw,fh);
-            if(peak>48000)nx_mist_blur(spot_colour,NX_TEX_W/4,fw,fh);
-        }
         colour=nx_mist_tint_blur(t,cb,white);
         colour|=nx_mist_tint_blur(t,cr,white);
     }
-    /* Isolated light response. */
-    unsigned short *spots=t->mid;
-    if(peak>48000){
-        for(unsigned j=0;j<rows;j++)for(unsigned i=0;i<cols;i++){
-            unsigned a=light[j*NX_TEX_W+i];
-            light[j*NX_TEX_W+i]=a>48000?(a-48000)*3:0;
-        }
-        nx_mist_reduce(light,NX_TEX_W,cols,rows,spots);
-        for(unsigned n=0;n<15;n++)nx_mist_blur(spots,NX_TEX_W/2,cw,ch);
-    }
-    /* Evaluate both wide lobes just once per light cell. Blend the
-     * result back into the finer field before the full-size pass. */
-    unsigned broadrow[NX_TEX_W/8+2],warmrow[NX_TEX_W/4+2],pointrow[NX_TEX_W/4+2];
-    unsigned spotrow[NX_TEX_W/2+2],nearrow[NX_TEX_W/2+2],farrow[NX_TEX_W/4+2];
-    /* Q16 reciprocals of nx_mist_gain. Recover the local brightness
-     * before applying the long tail, without per-cell integer division. */
-    static const unsigned short reciprocal[2][11]={
-        {0,13107,7282,4681,3449,2849,2427,2185,1928,1771,1638},
-        {0,4096,2185,1425,1092,886,762,683,612,560,520}
-    };
-    unsigned inv=reciprocal[white][(fx>>2)&15];
+    t->mid[NX_MIST_CELLS-1]=0;
+    if(!peak)return 0;
+    unsigned cw=(cols+1)>>1,ch=(rows+1)>>1,fw=(cw+1)>>1,fh=(ch+1)>>1;
+    nx_mist_reduce(light,NX_TEX_W,cols,rows,t->coarse);
+    nx_mist_reduce(t->coarse,NX_TEX_W/2,cw,ch,t->far);
+    for(unsigned p=0;p<3;p++)nx_mist_blur(t->coarse,NX_TEX_W/2,cw,ch);
+    for(unsigned p=0;p<(white?6u:4u);p++)nx_mist_blur(t->far,NX_TEX_W/4,fw,fh);
+    unsigned nearrow[NX_TEX_W/2+2],farrow[NX_TEX_W/4+2];
     for(unsigned j=0;j<rows;j++){
-        if(peak>48000)t->mid[NX_MIST_CORE_ROWS+j]=0;
-        nx_mist_row(broadrow,broad,NX_TEX_W/8,bw,bh,j,3);
-        if(colour&&!(j&1)){
-            nx_mist_row(warmrow,warm,NX_TEX_W/4,fw,fh,j,2);
-            if(peak>48000)nx_mist_row(pointrow,spot_colour,NX_TEX_W/4,fw,fh,j,2);
-        }
-        if(peak>48000)nx_mist_row(spotrow,spots,NX_TEX_W/2,cw,ch,j,1);
         nx_mist_row(nearrow,t->coarse,NX_TEX_W/2,cw,ch,j,1);
         nx_mist_row(farrow,t->far,NX_TEX_W/4,fw,fh,j,2);
+        unsigned active=0;
         for(unsigned i=0;i<cols;i++){
-            unsigned near=nx_mist_energy(nearrow,i,1),wide=nx_mist_energy(farrow,i,2);
-            unsigned veil=nx_mist_energy(broadrow,i,3);
-            const unsigned char *block=nx_mist_field(t)+2*j*NX_MIST_W+2*i;
-            unsigned dx=2*i+1<t->mw,dy=2*j+1<t->mh?NX_MIST_W:0;
-            unsigned pix=(block[0]+block[dx]+block[dy]+block[dy+dx]+2)>>2;
-            unsigned lum=(pix*inv+128)>>8;
-            unsigned att=lum<56?256:lum>=140?4:424-lum*3;
-            unsigned low=nx_mist_root(wide);
-            unsigned light_q=near*(white?21:22)+wide*(white?7:5)+(((veil*att+128)>>8)*(white?505:333));
-            unsigned floor_q=low*(white?1960:1830);
-            int chroma=colour&&!((i|j)&1);
-            if(chroma&&veil){
-                unsigned z=(j>>1)*NX_TEX_W+(i>>1);
-                int tint=(int)((veil*gain+512)>>10);
-                if(tint>12)tint=12;
-                if(white)tint+=(tint+1)>>1;
-                unsigned strength=nx_mist_energy(warmrow,i,2);
-                if(strength>256)strength=256;
-                int warmth=(int)((tint*att*strength+32768)>>16);
-                cb[z]=nx_tex_clip(cb[z]-warmth);
-                if(!white)cr[z]=nx_tex_clip(cr[z]+((warmth+1)>>1));
-            }
-            unsigned core=0;
-            if(peak>48000){
-                unsigned spot=nx_mist_energy(spotrow,i,1);
-                light_q+=spot*(white?220:357);
-                if(near>1250&&spot>240&&lum>60){
-                    unsigned local=lum-60;
-                    if(local>140)local=140;
-                    unsigned density=near-1250;
-                    if(density>1024)density=1024;
-                    if(spot<368)density=(density*(spot-240)+64)>>7;
-                    core=(local*density*gain*(white?4u:5u)+32768)>>16;
-                    if(core>255)core=255;
-                }
-                if(chroma&&spot){
-                    unsigned z=(j>>1)*NX_TEX_W+(i>>1);
-                    int tint=(int)((spot*gain*(white?1:3)+1024)>>11);
-                    if(tint>12)tint=12;
-                    unsigned strength=nx_mist_energy(pointrow,i,2);
-                    if(strength<256)tint=(tint*strength+128)>>8;
-                    cb[z]=nx_tex_clip(cb[z]+(white?tint:-tint));
-                    cr[z]=nx_tex_clip(cr[z]+(white?-tint/2:tint));
-                }
-            }
-            if(floor_q>light_q)light_q+=((floor_q-light_q)*att)>>8;
-            unsigned raw=(light_q*gain+8192)>>14;
-            unsigned value=raw<168?raw:raw<240?168+((raw-168)>>1):
-                raw<400?204+((raw-240)>>2):raw<576?244+((raw-400)>>4):255;
             unsigned k=j*NX_TEX_W+i;
-            if(peak>48000)nx_mist_core(t)[k]=(unsigned char)core;
-            if(core){
-                t->mid[NX_MIST_CORE_ROWS+j]=t->mid[NX_MIST_CELLS-1]=1;
-                value+=((255-value)*core+128)>>8;
-            }
-            light[k]=value;
+            unsigned near=nx_mist_energy(nearrow,i,1),wide=nx_mist_energy(farrow,i,2);
+            unsigned flux=(near*3+wide*(white?3:1))*gain;
+            /* Bound local spill and roll it off before adding to the field. */
+            unsigned v=(flux+16384)>>15;
+            v=v<24?v:v<88?24+((v-24)>>2):40+((v-88)>>4);
+            if(v>64)v=64;
+            unsigned core=(light[k]*gain)>>16;
+            nx_mist_core(t)[k]=(unsigned char)core;
+            active|=core;
+            light[k]=(unsigned short)v;
         }
+        t->mid[NX_MIST_CORE_ROWS+j]=(unsigned short)active;
+        t->mid[NX_MIST_CELLS-1]|=(unsigned short)active;
     }
     unsigned row[NX_TEX_W+2];
     for(unsigned j=0;j<t->mh;j++){
         nx_mist_row(row,light,NX_TEX_W,cols,rows,j,1);
         unsigned char *p=nx_mist_field(t)+j*NX_MIST_W;
-        for(unsigned i=0;i<t->mw;i+=2){
-            unsigned k=i>>1;
-            unsigned a=row[k],b=row[k+1],c=row[k+2];
-            if(!(a|b|c))continue;
-            p[i]=nx_tex_clip(p[i]+((a+3*b+8)>>4));
-            if(i+1<t->mw)p[i+1]=nx_tex_clip(p[i+1]+((3*b+c+8)>>4));
+        for(unsigned i=0;i<t->mw;i++){
+            unsigned v=nx_mist_energy(row,i,1);
+            p[i]+=(unsigned char)(((255-p[i])*v+128)>>8);
         }
     }
     return colour!=0||t->mid[NX_MIST_CELLS-1];
@@ -620,15 +478,21 @@ static inline int nx_mist_color(const struct nx_tex_work *t,unsigned u,unsigned 
 }
 /* Skip neutral spans completely. Colour is much lower frequency than
  * luma. Sample once per patch and protect clipped cores at pixel scale. */
-static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y,
+struct nx_tex_dirty_rows { unsigned first,end; };
+static inline struct nx_tex_dirty_rows nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y,
         unsigned char *uv,unsigned w,unsigned h,unsigned stride,unsigned sub) {
-    if(!uv)return;
+    struct nx_tex_dirty_rows dirty={h,0};
+    if(!uv)return dirty;
     unsigned step=2u<<t->shift,half=step>>1,inc=128u>>t->shift;
     int fusion=t->mid[NX_MIST_CELLS-1];
     unsigned span=step>=64?16:step>=32?8:step>=16?4:2;
     unsigned cw=(t->cols+1)>>1,ch=(t->rows+1)>>1;
+#ifdef NX_TEXTURE_PREVIEW_TINT_BOUNDS
+    unsigned tint_row=~0u,tint_first=0,tint_end=0;
+#endif
     for(unsigned row=0;row<h;row+=span) {
         unsigned endrow=row+span<h?row+span:h;
+        int wrote_uv=0;
         unsigned cv=(row+endrow)*inc;
         unsigned cy=cv>128?(cv-128)>>8:0;
         int active=fusion&&(t->mid[NX_MIST_CORE_ROWS+cy]||
@@ -636,10 +500,47 @@ static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y
         unsigned v=((row+endrow)>>1)*inc;
         v=v>128?v-128:0;
         unsigned dy=v&255;
-        const unsigned char *a=nx_mist_cb(t)+(v>>8)*NX_TEX_W;
-        const unsigned char *b=(v>>8)+1<ch?a+NX_TEX_W:a;
+        unsigned colour_row=v>>8;
+        const unsigned char *a=nx_mist_cb(t)+colour_row*NX_TEX_W;
+        const unsigned char *b=colour_row+1<ch?a+NX_TEX_W:a;
+#ifdef NX_TEXTURE_PREVIEW_TINT_BOUNDS
+        unsigned first=0,end_col=cw+1;
+        if(!active) {
+            /* Four preview strips can use the same two map rows. Skip
+             * neutral columns before and after their tint footprint. */
+            if(tint_row!=colour_row) {
+                tint_row=colour_row;tint_first=cw;tint_end=0;
+                unsigned i=0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                for(;i+4<=cw;i+=4) {
+                    unsigned a0,a1,b0,b1;
+                    __builtin_memcpy(&a0,a+i,4);
+                    __builtin_memcpy(&b0,b+i,4);
+                    __builtin_memcpy(&a1,a+NX_MIST_CELLS+i,4);
+                    __builtin_memcpy(&b1,b+NX_MIST_CELLS+i,4);
+                    unsigned bits=(a0^0x80808080u)|(b0^0x80808080u)|
+                                  (a1^0x80808080u)|(b1^0x80808080u);
+                    if(!bits)continue;
+                    if(tint_first==cw)tint_first=i+(__builtin_ctz(bits)>>3);
+                    tint_end=i+((31-__builtin_clz(bits))>>3)+2;
+                }
+#endif
+                for(;i<cw;i++) {
+                    if(!((a[i]^128)|(b[i]^128)|(a[i+NX_MIST_CELLS]^128)|(b[i+NX_MIST_CELLS]^128)))continue;
+                    if(tint_first==cw)tint_first=i;
+                    tint_end=i+2; /* The next segment still blends this cell. */
+                }
+            }
+            if(!tint_end)continue;
+            first=tint_first;end_col=tint_end;
+        }
+#endif
         int cb=0,cr=0;
+#ifdef NX_TEXTURE_PREVIEW_TINT_BOUNDS
+        for(unsigned i=first,x=first?half+(first-1)*step:0;x<w&&i<end_col;i++){
+#else
         for(unsigned i=0,x=0;x<w;i++){
+#endif
             unsigned c=i<cw?i:cw-1;
             int nextb=a[c]*(256-dy)+b[c]*dy-32768;
             int nextr=a[c+NX_MIST_CELLS]*(256-dy)+b[c+NX_MIST_CELLS]*dy-32768;
@@ -656,6 +557,7 @@ static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y
                     int u=(cb*256+db*pos+32768)>>16,r=(cr*256+dr*pos+32768)>>16;
                     int core=active?nx_mist_core_sample(t,(x+count/2)*inc*2,cv):0;
                     if(core){
+                        wrote_uv=1;
                         for(unsigned j=row;j<endrow;j+=sub){
                             unsigned char *dst=uv+(sub==1?j:j>>1)*stride;
                             for(unsigned z=x;z<x+count;z+=2){
@@ -669,6 +571,7 @@ static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y
                     if(!(u|r))continue;
 #if defined(__ARM_NEON) && defined(__ARMEL__)
                     if(count==16){
+                        wrote_uv=1;
                         uint8x16_t add=vreinterpretq_u8_u16(vdupq_n_u16(
                             (u>0?u:0)|((r>0?r:0)<<8)));
                         uint8x16_t reduce=vreinterpretq_u8_u16(vdupq_n_u16(
@@ -690,6 +593,7 @@ static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y
                         const unsigned char *src=y+j*stride;
                         for(unsigned z=x;z<x+count;z+=2){
                             if(src[z]>=245)continue;
+                            wrote_uv=1;
                             dst[z]=nx_tex_clip(dst[z]+u);dst[z+1]=nx_tex_clip(dst[z+1]+r);
                         }
                     }
@@ -697,7 +601,12 @@ static inline void nx_mist_uv(const struct nx_tex_work *t,const unsigned char *y
             }
             cb=nextb;cr=nextr;
         }
+        if(wrote_uv) {
+            if(!dirty.end)dirty.first=row;
+            dirty.end=endrow;
+        }
     }
+    return dirty;
 }
 static inline int nx_tex_noise(unsigned x,unsigned y,unsigned seed) {
     unsigned n=(x*0x9e3779b9u)^(y*0x85ebca6bu)^seed;
