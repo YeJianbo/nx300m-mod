@@ -8,7 +8,7 @@
 
 ## 你该选哪个安装包？
 
-从 [GitHub Releases](https://github.com/YeJianbo/nx300m-mod/releases) 下载当前版本对应的安装附件。当前版具体文件名见 [preview.17 安装说明](INSTALL_PREVIEW17.md)。
+从 [GitHub Releases](https://github.com/YeJianbo/nx300m-mod/releases) 下载当前版本对应的安装附件。具体文件名见 [preview.19 发布说明](releases/v0.1.0-preview.19.md)。
 
 | 你的情况 | 推荐下载 | 特点 |
 | --- | --- | --- |

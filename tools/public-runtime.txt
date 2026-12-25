@@ -13,6 +13,7 @@ docs/REMOTE.md
 docs/RISKS_AND_RIGHTS.md
 docs/USER_GUIDE.md
 docs/WINDOWS_INSTALLER_PUBLIC.md
+docs/releases/v0.1.0-preview.19.md
 mod/deployment/README.md
 mod/deployment/animation-restore.sh
 mod/deployment/apply_look.sh
