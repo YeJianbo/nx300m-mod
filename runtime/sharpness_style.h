@@ -17,11 +17,22 @@ static __thread sharpness_path *sharpness_current;
 
 typedef struct { void *identity; unsigned int generation; int eligible; } sharpness_node;
 static sharpness_node sharpness_capture_node, sharpness_preview_node;
+static void *sharpness_cap_vtable_symbol, *sharpness_prev_vtable_symbol;
+static void *sharpness_setter_capture_symbol, *sharpness_setter_preview_symbol;
+static void *sharpness_native_capture_symbol, *sharpness_native_preview_symbol;
+static void *sharpness_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 static void sharpness_prepare_update(void *self, void (*reset)(void *)) {
     if(!color_process_current()) return;
-    void *cap=dlsym((void *)0,"_ZTV11CIpcsEdgeD4");
-    void *prev=dlsym((void *)0,"_ZTV11CIpcmEdgeD4");
+    void *cap=sharpness_symbol(&sharpness_cap_vtable_symbol,(void *)0,"_ZTV11CIpcsEdgeD4");
+    void *prev=sharpness_symbol(&sharpness_prev_vtable_symbol,(void *)0,"_ZTV11CIpcmEdgeD4");
     sharpness_node *node=self && cap && *(void **)self==(char *)cap+8 ? &sharpness_capture_node :
                          self && prev && *(void **)self==(char *)prev+8 ? &sharpness_preview_node : (void *)0;
     if (!node || !reset) return;
@@ -39,7 +50,9 @@ static void sharpness_prepare_update(void *self, void (*reset)(void *)) {
 }
 
 static int sharpness_forward_setter(void *parameters, int capture) {
-    int (*original)(void *)=dlsym((void *)-1,capture?"ipcs_edge_enhancement_param":"ipcm_edge_enhancement_param");
+    int (*original)(void *)=(int (*)(void *))sharpness_symbol(
+        capture?&sharpness_setter_capture_symbol:&sharpness_setter_preview_symbol,
+        (void *)-1,capture?"ipcs_edge_enhancement_param":"ipcm_edge_enhancement_param");
     if(!color_process_current()) return original?original(parameters):-120;
     color_io_enter(capture,COLOR_EDGE);
     int result=original?original(parameters):-120;
@@ -66,8 +79,9 @@ int ipcs_edge_enhancement_param(void *parameters) { return sharpness_forward_set
 int ipcm_edge_enhancement_param(void *parameters) { return sharpness_forward_setter(parameters,0); }
 
 static unsigned int sharpness_run(void *self, unsigned int index, int capture) {
-    nx_sharpness_native_fn original=(nx_sharpness_native_fn)dlsym((void *)-1,
-        capture?"_ZN11CIpcsEdgeD48SetParamEj":"_ZN11CIpcmEdgeD48SetParamEj");
+    nx_sharpness_native_fn original=(nx_sharpness_native_fn)sharpness_symbol(
+        capture?&sharpness_native_capture_symbol:&sharpness_native_preview_symbol,
+        (void *)-1,capture?"_ZN11CIpcsEdgeD48SetParamEj":"_ZN11CIpcmEdgeD48SetParamEj");
     if(!color_process_current()) return original?original(self,index):0;
     sharpness_path observed={0};
     lock_color();

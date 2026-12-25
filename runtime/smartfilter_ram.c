@@ -334,13 +334,12 @@ static int managed_image(void *image) {
     return nx_sfr_config.profile==NX_SFR_S2&&nx_sfr_config.work_base&&
         nx_sfr_config.api.address(image,10)==nx_sfr_config.work_base;
 }
-static int direct_passthrough(void *image) {
+static int direct_passthrough(void *image,struct nx_sft_record *r) {
     struct nx_sf_ipcs direct;
     /* This local adapter is not initialized through nx_sf_ipcs_init. Initialize
      * the callback explicitly; never read an indeterminate stack function ptr. */
     direct.trace_current=trace_callback;
     copy(&direct.api,&nx_sfr_config.api,sizeof direct.api);
-    struct nx_sft_record *r=nx_sfr_trace_current();
     unsigned path=probe_path(r);
     if(r&&path!=NX_SFT_PATH_UNKNOWN) r->path=path;
     else if(r&&(r->path==NX_SFT_PATH_UNKNOWN||r->path==NX_SFT_PATH_STOCK))
@@ -351,13 +350,14 @@ static int direct_passthrough(void *image) {
     if(rc) { put(&nx_sfr_runtime.s2_fault,1); nx_sfr_runtime.init_error=rc; }
     return rc;
 }
-static int synthetic_scope(void);
+static int synthetic_scope(unsigned owner_tid);
 static int stock_effect(unsigned effect,void *image) {
     /* A managed-work frame must never enter a native scratch-using effect,
      * including bridge context exhaustion and failed passthrough validation. */
-    struct nx_sft_record *r=nx_sfr_trace_current();
+    unsigned owner_tid=trace_active()&&get(&nx_sfr_runtime.timing.next_frame)?tid((void *)0):0;
+    struct nx_sft_record *r=owner_tid?trace_current_at(owner_tid):(void *)0;
     if(r&&r->path==NX_SFT_PATH_UNKNOWN) r->path=NX_SFT_PATH_NO_CONTEXT;
-    if(managed_image(image)||synthetic_scope()) return direct_passthrough(image);
+    if(managed_image(image)||synthetic_scope(owner_tid)) return direct_passthrough(image,r);
     if(r) r->path=NX_SFT_PATH_STOCK;
     int (*original)(unsigned,void *)=(void *)nx_sfr_config.original[NX_SFR_EFFECT];
     return original(effect,image);
@@ -369,9 +369,9 @@ static struct nx_sfr_origin *origin(unsigned id,int create) {
         if(__sync_bool_compare_and_swap(&nx_sfr_runtime.origins[i].tid,0,id)) return &nx_sfr_runtime.origins[i];
     return (void *)0;
 }
-static int synthetic_scope(void) {
+static int synthetic_scope(unsigned owner_tid) {
     if(nx_sfr_config.profile!=NX_SFR_S2) return 0;
-    struct nx_sfr_origin *o=origin(tid((void *)0),0);
+    struct nx_sfr_origin *o=origin(owner_tid?owner_tid:tid((void *)0),0);
     return o&&get(&o->active);
 }
 /* Match the bridge's integer identity grid and strength mix exactly, once per
@@ -380,20 +380,40 @@ static int synthetic_scope(void) {
  * diagnostics, but hand the bridge effective strength 0 so it copies instead
  * of uploading/rendering an identity LUT. probe_once keeps the full render
  * path for its diagnostic contract. */
-static unsigned identity_sample(unsigned channel,unsigned index) {
-    unsigned coord=channel==0?index/81U:channel==1?(index/9U)%9U:index%9U;
-    return coord*1023U/8U;
-}
-static int selection_identity(const struct nx_sfr_config *c) {
+static __attribute__((noinline)) int selection_identity(const struct nx_sfr_config *c) {
     unsigned strength=c->strength;
     if(!strength) return 1;
+    const unsigned short *sample=c->table;
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
     for(unsigned channel=0;channel<3;++channel) {
-        unsigned base_idx=channel*NX_SF_CHANNEL_WORDS;
-        for(unsigned i=0;i<729;++i) {
-            unsigned base=identity_sample(channel,i);
-            unsigned value=c->table[base_idx+i];
-            if((base*(100U-strength)+value*strength+50U)/100U!=base) return 0;
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+        for(unsigned r=0;r<9;++r) {
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+            for(unsigned g=0;g<9;++g) {
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+                for(unsigned b=0;b<9;++b) {
+                    unsigned coord=channel==0?r:channel==1?g:b;
+                    int base=(int)((coord*1023U)>>3), value=*sample++;
+                    if(strength==100) {
+                        if(value!=base) return 0;
+                    } else {
+                        /* (base * 100 + delta + 50) / 100 rounds to base
+                         * exactly when 0 <= delta + 50 < 100. */
+                        int delta=(value-base)*(int)strength;
+                        if(delta < -50 || delta > 49) return 0;
+                    }
+                }
+            }
         }
+        ++sample;
     }
     return 1;
 }
@@ -533,11 +553,11 @@ __attribute__((noinline)) int nx_sfr_effect(unsigned mode,void *image) {
      * or uninitialized fallback needs to distinguish managed work here. */
     int ready=get(&nx_sfr_runtime.initialized)==2;
     int admitted=ready&&nx_sfr_config.enabled;
-    int owned=!admitted&&(managed_image(image)||synthetic_scope());
+    int owned=!admitted&&(managed_image(image)||synthetic_scope(owner_tid));
     int rc;
     if(admitted||(ready&&owned))
-        rc=nx_sf_effect(&nx_sfr_runtime.bridge,mode,image);
-    else if(owned) rc=direct_passthrough(image);
+        rc=nx_sf_effect_on_thread(&nx_sfr_runtime.bridge,mode,image,owner_tid?owner_tid:tid((void *)0));
+    else if(owned) rc=direct_passthrough(image,r);
     else { if(r) r->path=NX_SFT_PATH_STOCK; rc=original(mode,image); }
     nx_sft_leave_stage(r,m,rc);
     commit_trace(record_owner,rc);

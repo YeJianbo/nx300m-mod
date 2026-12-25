@@ -50,14 +50,19 @@ typedef char stamp_mtime_offset_check[__builtin_offsetof(struct file_stamp,mtime
 typedef char stage_entry_size_check[sizeof(struct nx_lut_ram_stage_entry)==4712?1:-1];
 typedef char stage_hdr_size_check[sizeof(struct nx_lut_ram_stage)==16+2*4712?1:-1];
 struct table_cache {
-    u32 valid, generation, branch, reads, hit;
-    struct file_stamp stamp;
+    u32 valid, generation, branch, reads, hit, composed, staged, checked;
+    struct file_stamp stamp, stage_stamp;
     char path[272];
 };
 /* A context slot owns both its branch tables and these caches until Update
  * returns. Other threads never wait for it or reuse its tables while a writer
  * runs. Slot 0 is the direct branch, slot 1 the stock-composed branch. */
 static struct table_cache table_caches[SLOTS][2];
+struct mix_cache {
+    u32 valid, slot, strength;
+    u16 source[3][WORDS], output[3][WORDS];
+};
+static struct mix_cache mix_caches[SLOTS];
 struct selection_cache {
     u32 valid, generation, strength, reads, hit;
     struct file_stamp stamp;
@@ -68,17 +73,32 @@ static struct selection_cache selection_caches[SLOTS];
  * same status through open/write/rename each time is repeated I/O inside the
  * capture thread, so one published state is reused until it stops matching.
  * The cached key covers only the fields that define the state; the counters are
- * refreshed by PUBLISH_REFRESH_HELD. Every obligation that made the write
+ * refreshed periodically. Every obligation that made the write
  * necessary is kept: first publish, any state change, error and recovery, a
  * deleted or externally rewritten file, a failed write (no cache), and a
  * bounded counter refresh. */
-enum { PUBLISH_REFRESH_UPDATES = 32 };
+enum { PUBLISH_REFRESH_UPDATES = 32, PUBLISH_STAGED_UPDATES = 256 };
 struct publish_cache {
-    u32 valid, hash, updates, skips;
+    u32 valid, updates, skips, generation, strength, active, composed;
+    char path[256];
     struct file_stamp stamp;
 };
 /* Same ownership rule as the table and selection caches: one slot per slot. */
 static struct publish_cache publish_caches[SLOTS];
+/* Short-period control-file throttles.  These live outside struct context so
+ * the loader-visible context stride stays unchanged.  Only steady-state cache
+ * hits skip the periodic access/stat syscalls; a failed or changed check
+ * clears the affected cache immediately so an invalid entry is never served. */
+enum { THROTTLE_PERIOD_MS = 500U };
+struct throttle_state {
+    u32 now_valid, now_ms, now_sec;
+    u32 selection_checked, selection_ms;
+    u32 publish_checked, publish_ms;
+    u32 trace_checked, trace_ms, trace_enabled;
+    u32 stage_known, stage_present, stage_changed, stage_ready;
+    struct file_stamp stage_stamp;
+};
+static struct throttle_state throttles[SLOTS];
 
 static int sys3(int n, int a, int b, int c) {
     register int r0 __asm__("r0")=a;
@@ -123,6 +143,31 @@ static int write_file(const char *path,const char *data,unsigned n) {
     return sys3(6,fd,0,0);
 }
 static int tracing(void) { return sys3(33,(int)"/var/run/nx300m-lut-trace-enabled",0,0)==0; }
+static int monotonic_ms(u32 *ms,u32 *sec) {
+    u32 ts[2];
+    int rc=sys3(263,1,(int)ts,0);
+    if(rc<0 || ts[1]>=1000000000U) return 0;
+    if(ms) *ms=ts[0]*1000U+ts[1]/1000000U;
+    if(sec) *sec=ts[0];
+    return 1;
+}
+static int throttle_due(u32 have_now,u32 now,u32 checked,u32 last) {
+    return !have_now || !checked || (u32)(now-last)>=THROTTLE_PERIOD_MS;
+}
+static int staged_steady(struct context *s) {
+    struct throttle_state *t=&throttles[s-contexts];
+    return (table_caches[s-contexts][0].staged || table_caches[s-contexts][1].staged) &&
+        t->stage_known && t->stage_present;
+}
+static int trace_enabled_slot(struct context *s,u32 have_now,u32 now_ms) {
+    struct throttle_state *t=&throttles[s-contexts];
+    if(throttle_due(have_now,now_ms,t->trace_checked,t->trace_ms)) {
+        t->trace_enabled=(u32)tracing();
+        t->trace_ms=now_ms;
+        t->trace_checked=have_now;
+    }
+    return (int)t->trace_enabled;
+}
 static int file_stamp(const char *path,struct file_stamp *stamp) {
     int rc;
     do {rc=sys3(195,(int)path,(int)stamp,0);} while(rc==-4);
@@ -207,21 +252,40 @@ static int valid_path(const char *path) {
 static void selection(struct context *s) {
     char text[320]; const char *p=text; unsigned k=0;
     struct selection_cache *cache=&selection_caches[s-contexts];
+    struct throttle_state *th=&throttles[s-contexts];
     struct file_stamp before,after;
     cache->hit=0;
     s->active=0;s->generation=0;s->strength=100;s->forwarded=0;s->composed=0;s->path[0]=0;
+    /* A valid selection identity may skip the stat only on the staged steady
+     * path while the staged table file identity is unchanged.  The engine
+     * renames selection and then replaces/deletes the stage table; a stage
+     * change forces this check so a color switch never waits for the TTL. */
+    if(cache->valid && staged_steady(s) && !th->stage_changed &&
+       !throttle_due(th->now_valid,th->now_ms,th->selection_checked,th->selection_ms)) {
+        cache->hit=1;
+        s->active=1;s->generation=cache->generation;s->strength=cache->strength;
+        append(s->path,cache->path);return;
+    }
     int rc=file_stamp("/var/run/nx300m-lut-selection",&before);
-    if(rc==-2) {cache->valid=0;return;} /* Missing: no read can succeed, skip the failed open. */
+    if(rc==-2) {
+        cache->valid=0;
+        th->selection_ms=th->now_ms;th->selection_checked=th->now_valid;
+        return; /* Missing: no read can succeed, skip the failed open. */
+    }
     int stamped=!rc;
     if(stamped && cache->valid && same_stamp(&cache->stamp,&before)) {
         cache->hit=1;
+        th->selection_ms=th->now_ms;th->selection_checked=th->now_valid;
         s->active=1;s->generation=cache->generation;s->strength=cache->strength;
         append(s->path,cache->path);return;
     }
     cache->valid=0;
     ++cache->reads;
     int n=read_file("/var/run/nx300m-lut-selection",text,sizeof(text)-1);
-    if(n<=0) return;
+    if(n<=0) {
+        th->selection_ms=th->now_ms;th->selection_checked=th->now_valid;
+        return;
+    }
     /* A NUL inside the file must not hide a malformed tail. */
     for(int i=0;i<n;i++) if(!text[i]) return;
     text[n]=0;
@@ -244,9 +308,11 @@ static void selection(struct context *s) {
         save_stamp(&cache->stamp,&after);append(cache->path,s->path);
         cache->generation=s->generation;cache->strength=s->strength;cache->valid=1;
     }
+    th->selection_ms=th->now_ms;th->selection_checked=th->now_valid;
     return;
 invalid:
     s->active=0;s->path[0]=0;s->generation=0;s->strength=100;
+    th->selection_ms=th->now_ms;th->selection_checked=th->now_valid;
 }
 static int read_fd(int fd,void *dst,unsigned size) {
     unsigned off=0;
@@ -281,6 +347,8 @@ static int load_staged_table(const char *path,const struct file_stamp *before,u1
            meta.size!=(unsigned long long)before->size || meta.mtime!=before->mtime ||
            meta.mtime_ns!=before->mtime_ns || meta.ctime!=before->ctime || meta.ctime_ns!=before->ctime_ns) continue;
         if(!equal(meta.path,path)) continue;
+        /* An already validated cached table only needs the stage binding. */
+        if(!table) {sys3(6,fd,0,0);return 1;}
         unsigned table_bytes=TOTAL*(unsigned)sizeof(u16);
         u32 pad_tail=1;
         if(!read_fd(fd,table,table_bytes) || !read_fd(fd,&pad_tail,sizeof pad_tail) || pad_tail) break;
@@ -302,6 +370,35 @@ static int load_staged_table(const char *path,const struct file_stamp *before,u1
 static int load_table(struct context *s,int stock) {
     unsigned slot=stock?1:0;
     struct table_cache *cache=&table_caches[s-contexts][slot];
+    struct throttle_state *th=&throttles[s-contexts];
+    /* On the staged steady path the stage stamp was read once at Update entry
+     * for selection throttle invalidation; reuse it here.  Other paths keep
+     * their previous single load_table stage stat. */
+    if(!th->stage_ready) {
+        th->stage_present=(u32)!file_stamp(NX_LUT_RAM_STAGE_PATH,&th->stage_stamp);
+        th->stage_known=1;th->stage_ready=1;
+    }
+    int staged=(int)th->stage_present;
+    const struct file_stamp *stage=&th->stage_stamp;
+    /* Reuse the one monotonic timestamp read at Update entry on the staged
+     * steady path; the first staged load still reads the clock here. */
+    unsigned now=0;
+    if(staged) {
+        if(th->now_valid) now=th->now_sec;
+        else {
+            u32 ms;
+            if(!monotonic_ms(&ms,&now)) now=0;
+        }
+    }
+    /* The engine stages managed selections in /var/run. The selection
+     * stamp and stage stamp must both match before skipping card metadata.
+     * Recheck once per monotonic second for an in-place edit or remount
+     * outside the engine. Unstaged selections keep immediate validation. */
+    if(now && cache->valid && cache->staged && cache->checked==now &&
+       selection_caches[s-contexts].hit && cache->generation==s->generation &&
+       cache->branch==s->source_branch && same_stamp(&cache->stage_stamp,stage)) {
+        cache->hit=1;s->loaded_slot=slot;s->composed=cache->composed;return 1;
+    }
     u16 *table=s->tables[slot];
     /* sizeof on the member array, not on the local pointer: the local is a
      * u16* and sizeof(*table) would be 2. */
@@ -323,13 +420,22 @@ static int load_table(struct context *s,int stock) {
      * synchronous card read of unchanged bytes inside the capture callback. */
     if(!rc && cache->valid &&
        cache->branch==s->source_branch && equal(cache->path,path) &&
-       same_stamp(&cache->stamp,&before)) {cache->hit=1;s->loaded_slot=slot;return 1;}
-    cache->valid=0;
+       same_stamp(&cache->stamp,&before)) {
+        cache->staged=staged && ((cache->staged && same_stamp(&cache->stage_stamp,stage)) ||
+                                load_staged_table(path,&before,0));
+        cache->checked=now;
+        if(cache->staged) save_stamp(&cache->stage_stamp,stage);
+        cache->generation=s->generation;cache->composed=s->composed;
+        cache->hit=1;s->loaded_slot=slot;return 1;
+    }
+    cache->valid=0;cache->staged=0;
+    mix_caches[s-contexts].valid=0;
     /* If stat64 is unavailable, retain the uncached reader. Never serve an
      * old table after a missing, replaced, edited or unreadable file. */
     if(!rc && before.size!=(long long)table_bytes) return 0;
     ++cache->reads;++s->stat_reads;
-    int got=(!rc && load_staged_table(path,&before,table))?(int)table_bytes:read_file(path,table,table_bytes);
+    int from_stage=!rc && staged && load_staged_table(path,&before,table);
+    int got=from_stage?(int)table_bytes:read_file(path,table,table_bytes);
     if(got==-2 && s->composed) {
         s->composed=0;append(path,s->path);rc=file_stamp(path,&before);
         ++cache->reads;++s->stat_reads;
@@ -341,35 +447,45 @@ static int load_table(struct context *s,int stock) {
         if(!same_stamp(&before,&after)) return 0;
         save_stamp(&cache->stamp,&after);append(cache->path,path);
         cache->generation=s->generation;cache->branch=s->source_branch;cache->valid=1;
+        cache->composed=s->composed;
+        cache->staged=from_stage;cache->checked=now;
+        if(from_stage) save_stamp(&cache->stage_stamp,stage);
     }
     s->loaded_slot=slot;
     return 1;
 }
 /* Keep status writes out of libc; only a complete channel triplet is published.
  * The pid-specific temporary path cannot collide with the preload adapter. */
-static u32 hash_text(u32 h,const char *s) {
-    while(*s) { h^=(unsigned char)*s++; h*=16777619U; }
-    return h;
+static int publish_needed(struct context *s) {
+    struct file_stamp stamp;
+    struct publish_cache *cache=&publish_caches[s-contexts];
+    struct throttle_state *th=&throttles[s-contexts];
+    int staged=s->active&&s->strength&&table_caches[s-contexts][s->loaded_slot].staged;
+    unsigned refresh=staged ? PUBLISH_STAGED_UPDATES : PUBLISH_REFRESH_UPDATES;
+    if(cache->valid && cache->generation==s->generation && cache->strength==s->strength &&
+       cache->active==s->active && cache->composed==s->composed && equal(cache->path,s->path) &&
+       s->stat_updates-cache->updates<refresh) {
+        /* State changes and bounded refreshes bypass the throttle; only an
+         * unchanged staged steady state may skip the status identity check. */
+        if(staged &&
+           !throttle_due(th->now_valid,th->now_ms,th->publish_checked,th->publish_ms)) {
+            ++cache->skips; return 0;
+        }
+        /* Only an exact match with the file this hook last wrote may skip:
+         * removal or an independent replacement changes inode/mtime/ctime. */
+        if(!file_stamp("/var/run/nx300m-lut-status.json",&stamp)&&
+           same_stamp(&cache->stamp,&stamp)) {
+            th->publish_ms=th->now_ms;th->publish_checked=th->now_valid;
+            ++cache->skips; return 0;
+        }
+    }
+    return 1;
 }
-static u32 hash_number(u32 h,u32 v) { return (h^v)*16777619U; }
 static void publish(struct context *s) {
     char text[1040],temp[96]; char *p=text;
     struct file_stamp stamp;
     struct publish_cache *cache=&publish_caches[s-contexts];
-    /* Identity of the published state, excluding the counters that only move
-     * with time. Derived stage/composition text is a function of these. */
-    u32 hash=hash_text(2166136261U,nx_lut_ram_config.root);
-    hash=hash_text(hash,s->path);
-    hash=hash_number(hash,s->generation);
-    hash=hash_number(hash,s->strength);
-    hash=hash_number(hash,s->active);
-    hash=hash_number(hash,s->active&&s->composed==COMPOSED);
-    if(cache->valid&&cache->hash==hash&&s->stat_updates-cache->updates<PUBLISH_REFRESH_UPDATES) {
-        /* Only an exact match with the file this hook last wrote may skip:
-         * removal or an independent replacement changes inode/mtime/ctime. */
-        if(!file_stamp("/var/run/nx300m-lut-status.json",&stamp)&&
-           same_stamp(&cache->stamp,&stamp)) { ++cache->skips; return; }
-    }
+    struct throttle_state *th=&throttles[s-contexts];
     cache->valid=0;
     s->stat_publishes++;
     unsigned pid=(unsigned)sys3(20,0,0,0);
@@ -398,8 +514,37 @@ static void publish(struct context *s) {
      * as soon as that identity differs in any way. */
     if(!file_stamp("/var/run/nx300m-lut-status.json",&stamp)) {
         save_stamp(&cache->stamp,&stamp);
-        cache->hash=hash;cache->updates=s->stat_updates;cache->valid=1;
+        append(cache->path,s->path);
+        cache->generation=s->generation;cache->strength=s->strength;
+        cache->active=s->active;cache->composed=s->composed;
+        cache->updates=s->stat_updates;cache->valid=1;
+        th->publish_ms=th->now_ms;th->publish_checked=th->now_valid;
     }
+}
+
+static const u16 *mixed_table(struct context *s,unsigned channel,const u16 *source) {
+    struct mix_cache *cache=&mix_caches[s-contexts];
+    unsigned strength=s->strength,slot=s->loaded_slot,mask=1U<<channel;
+    if(cache->slot!=slot || cache->strength!=strength) {
+        cache->valid=0;cache->slot=slot;cache->strength=strength;
+    }
+    u16 *saved=cache->source[channel],*out=cache->output[channel];
+    if(cache->valid&mask) {
+        /* Stock can rewrite a plane at the same address between updates. */
+        unsigned i=0;
+        while(i<WORDS && saved[i]==source[i]) ++i;
+        if(i==WORDS) return out;
+    }
+    const u16 *table=s->tables[slot]+channel*WORDS;
+    for(unsigned i=0;i<WORDS;++i) {
+        unsigned base=source[i];
+        saved[i]=(u16)base;
+        unsigned mix=base*(100U-strength)+(unsigned)table[i]*strength+50U;
+        /* Exact unsigned division by 100 for the full halfword source range. */
+        out[i]=(u16)((mix*0x51eb851fULL)>>37);
+    }
+    cache->valid|=mask;
+    return out;
 }
 
 __attribute__((visibility("hidden")))
@@ -411,17 +556,35 @@ void nx_lut_ram_update(void *self,void *params) {
     for(unsigned i=0;i<SLOTS;i++) if(contexts[i].tid==tid) {original(self,params);return;}
     for(unsigned i=0;i<SLOTS;i++) if(__sync_bool_compare_and_swap(&contexts[i].tid,0,tid)) {s=&contexts[i];break;}
     if(!s) {original(self,params);return;}
+    struct throttle_state *th=&throttles[s-contexts];
+    int steady=staged_steady(s);
+    th->stage_ready=0;
+    th->stage_changed=0;
+    if(steady) {
+        struct file_stamp stage;
+        int stage_present=!file_stamp(NX_LUT_RAM_STAGE_PATH,&stage);
+        int stage_changed=!th->stage_known || (int)th->stage_present!=stage_present ||
+            (stage_present && !same_stamp(&th->stage_stamp,&stage));
+        th->stage_known=1;th->stage_present=(u32)stage_present;
+        th->stage_changed=(u32)stage_changed;th->stage_ready=1;
+        if(stage_present) save_stamp(&th->stage_stamp,&stage);
+    }
+    u32 now_ms=0,now_sec=0;
+    u32 have_now=steady ? (u32)monotonic_ms(&now_ms,&now_sec) : 0;
+    th->now_ms=now_ms;th->now_sec=now_sec;th->now_valid=have_now;
     selection(s);
     table_caches[s-contexts][0].hit=0;
     table_caches[s-contexts][1].hit=0;
-    s->source_branch=0;s->order_count=0;s->trace_enabled=(u32)tracing();
+    s->source_branch=0;s->order_count=0;
+    s->trace_enabled=(u32)trace_enabled_slot(s,have_now,now_ms);
     s->stat_updates++;
     for(unsigned i=0;i<3;i++) {
         s->channel_order[i]=0;s->writer_tids[i]=0;s->source_ptrs[i]=0;s->forwarded_ptrs[i]=0;
     }
     trace(s,"update-enter");
-    /* Stock Reset is exactly this cache assignment. Only our dedicated
-     * 3D-LUT virtual method enters here; no other parameter cache is touched. */
+    /* Stock Reset invalidates the original parameter index. A cached blend
+     * does not prove that IPCS still holds this table after a native reset
+     * or a preview transaction. Keep all three original writer calls. */
     ((u32 *)self)[1]=~0U;
     original(self,params);
     trace(s,"update-return");
@@ -447,10 +610,12 @@ void nx_lut_ram_ipcs(unsigned channel,const u16 *source) {
         const u16 *table=s->tables[s->loaded_slot]+channel*WORDS;
         s->forwarded_ptrs[channel]=(u32)table;original(channel,table);
     } else if(s->active && s->strength) {
-        u16 mixed[WORDS];
-        for(unsigned i=0;i<WORDS;i++) mixed[i]=(u16)(((u32)source[i]*(100-s->strength)+(u32)s->tables[s->loaded_slot][channel*WORDS+i]*s->strength+50)/100);
+        const u16 *mixed=mixed_table(s,channel,source);
         s->forwarded_ptrs[channel]=(u32)mixed;original(channel,mixed);
     } else {s->forwarded_ptrs[channel]=(u32)source;original(channel,source);}
     s->forwarded|=1U<<channel;
-    if(s->forwarded==7) { s->stat_ipcs_completes++; publish(s); }
+    if(s->forwarded==7) {
+        s->stat_ipcs_completes++;
+        if(publish_needed(s)) publish(s);
+    }
 }

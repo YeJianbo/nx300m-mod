@@ -17,16 +17,28 @@ PREVIEW15_BACKEND_FILES = {
 # from outputs/deployment/smartfilter-session/{smartfilter_ram.bin,
 # smartfilter_loader.arm,smartfilter_probe_launcher.arm} plus
 # mod/deployment/mfw/smartfilter-live-preview.sh.
-CURRENT_SESSION_BUILD = 621410374
+CURRENT_SESSION_BUILD = 3056154705
 CURRENT_SESSION_PROFILE = f'session-{CURRENT_SESSION_BUILD}'
 BACKEND_FILES = {
-    'ipcs-diagnostic/lib/smartfilter_ram.bin': '75f42262e80570d7e34007255d39e1884f44f89ea919c9f06b718a403b058117',
-    'ipcs-diagnostic/bin/smartfilter_loader.arm': '9f35a73facb778955cf18dcfe183bf7eb0db24e995c13e3706889dddcef942dd',
+    'ipcs-diagnostic/lib/smartfilter_ram.bin': 'aae455c227b969b043381ee2d9f775b031a68c890bc187e6206f4a6cc8afb801',
+    'ipcs-diagnostic/bin/smartfilter_loader.arm': '59e70d3eb451959dc0016c170b9c6fe68f47492762ba255782f294e2a4067af7',
     'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
     'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
 }
 BACKEND_PROFILES = {
     CURRENT_SESSION_PROFILE: BACKEND_FILES,
+    'session-412585188': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': 'b702bf4810111f387f2e1c5000ec050a20527c530e3b88b5afdb2b949e45c49f',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '31feef7187c8b89293e4bf6c15e1150a3c2c8b9fb8d198ffb834aa3eefed4a73',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
+        'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
+    },
+    'session-621410374': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': '75f42262e80570d7e34007255d39e1884f44f89ea919c9f06b718a403b058117',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '9f35a73facb778955cf18dcfe183bf7eb0db24e995c13e3706889dddcef942dd',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
+        'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
+    },
     'session-3009875360': {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': 'd4982f777cd5675f08ebcda55a7048d0b6be91e448377b7feef0bef65a8321a0',
         'ipcs-diagnostic/bin/smartfilter_loader.arm': 'a5b2ec4ed433e1efdc4251c085232b624f7ea46e52da0cfcff78b6607f64e68a',
@@ -216,6 +228,8 @@ BACKEND_PROFILES = {
 }
 BACKEND_BUILDS = {name: 3392396409 for name in BACKEND_PROFILES}
 BACKEND_BUILDS[CURRENT_SESSION_PROFILE] = CURRENT_SESSION_BUILD
+BACKEND_BUILDS['session-412585188'] = 412585188
+BACKEND_BUILDS['session-621410374'] = 621410374
 BACKEND_BUILDS['session-3009875360'] = 3009875360
 BACKEND_BUILDS['session-2493868425'] = 2493868425
 BACKEND_BUILDS['session-722146952'] = 722146952

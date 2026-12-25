@@ -18,9 +18,24 @@ typedef struct { unsigned int generation,calls; int available,modified,state_kno
 static contrast_hardware_state contrast_capture_hardware,contrast_preview_hardware;
 typedef struct { unsigned int generation,level,enabled; int capture,eligible,saw_curve,error; } contrast_transaction;
 static __thread contrast_transaction *contrast_current;
+static void *contrast_tone_capture_symbol, *contrast_tone_preview_symbol;
+static void *contrast_update_symbol, *contrast_reset_symbol;
+static void *contrast_cap_vtable_symbol, *contrast_prev_vtable_symbol;
+typedef struct { void *apply, *native_x, *native_y; } contrast_observe_symbols;
+static contrast_observe_symbols contrast_capture_symbols, contrast_preview_symbols;
+static void *contrast_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 static void contrast_forward_tone(void *parameters,int capture) {
-    void (*original)(void *)=dlsym((void *)-1,capture?"ipcs_tone_lut":"ipcm_tone_lut");
+    void (*original)(void *)=(void (*)(void *))contrast_symbol(
+        capture?&contrast_tone_capture_symbol:&contrast_tone_preview_symbol,
+        (void *)-1,capture?"ipcs_tone_lut":"ipcm_tone_lut");
     if(!color_process_current()) { if(original) original(parameters); return; }
     color_io_enter(capture,COLOR_TONE);
     if(original) original(parameters);
@@ -42,10 +57,12 @@ void ipcm_tone_lut(unsigned char *parameters) { contrast_forward_tone(parameters
 
 void contrast_parameter_update(void *, void *) __asm__("_ZN17CIpcParameterNode6UpdateEPv");
 void contrast_parameter_update(void *self, void *parameters) {
-    void (*original)(void *,void *)=dlsym((void *)-1,"_ZN17CIpcParameterNode6UpdateEPv");
-    void (*reset)(void *)=dlsym((void *)-1,"_ZN17CIpcParameterNode5ResetEv");
-    void *cap=dlsym((void *)0,"_ZTV12CIpcsGammaD4");
-    void *prev=dlsym((void *)0,"_ZTV12CIpcmGammaD4");
+    void (*original)(void *,void *)=(void (*)(void *,void *))
+        contrast_symbol(&contrast_update_symbol,(void *)-1,"_ZN17CIpcParameterNode6UpdateEPv");
+    void (*reset)(void *)=(void (*)(void *))
+        contrast_symbol(&contrast_reset_symbol,(void *)-1,"_ZN17CIpcParameterNode5ResetEv");
+    void *cap=contrast_symbol(&contrast_cap_vtable_symbol,(void *)0,"_ZTV12CIpcsGammaD4");
+    void *prev=contrast_symbol(&contrast_prev_vtable_symbol,(void *)0,"_ZTV12CIpcmGammaD4");
     if (!original) return;
     if(!color_process_current()) { original(self,parameters); return; }
     sharpness_prepare_update(self,reset);
@@ -77,11 +94,12 @@ static void contrast_observe(contrast_path *path, const char *function,
         const char *x_symbol, const char *y_symbol, int expected_count,
         void *self, int *output, const int *input, const int *x, const int *y,
         int count, int knots) {
-    contrast_apply_fn original = (contrast_apply_fn)dlsym((void *)-1, function);
+    contrast_observe_symbols *symbols = path==&contrast_capture ? &contrast_capture_symbols : &contrast_preview_symbols;
+    contrast_apply_fn original = (contrast_apply_fn)contrast_symbol(&symbols->apply, (void *)-1, function);
     if (!original) return;
     if(!color_process_current()) { original(self,output,input,x,y,count,knots); return; }
-    const int *native_x = dlsym((void *)0, x_symbol);
-    const int *native_y = dlsym((void *)0, y_symbol);
+    const int *native_x = (const int *)contrast_symbol(&symbols->native_x, (void *)0, x_symbol);
+    const int *native_y = (const int *)contrast_symbol(&symbols->native_y, (void *)0, y_symbol);
     /* Compare integer addresses before any array subtraction: unrelated
      * pointers may also arrive here from the EffectTone / LUT calls. */
     unsigned long offset = (unsigned long)y - (unsigned long)native_y;

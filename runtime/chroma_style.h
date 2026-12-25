@@ -79,9 +79,20 @@ static void chroma_finish_write(chroma_path *path,int result) {
 }
 
 
+static void *chroma_instance_symbol, *chroma_get_symbol;
+static void *chroma_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 static int chroma_read_modes(int values[5], int results[5]) {
-    void *(*instance)(void) = dlsym((void *)0, "_ZN15CIQDataRepeater11GetInstanceEv");
-    int (*get)(void *, int, int *) = dlsym((void *)0, "_ZN15CIQDataRepeater12GetParameterEiPi");
+    void *(*instance)(void) = (void *(*)(void))
+        chroma_symbol(&chroma_instance_symbol, (void *)0, "_ZN15CIQDataRepeater11GetInstanceEv");
+    int (*get)(void *, int, int *) = (int (*)(void *, int, int *))
+        chroma_symbol(&chroma_get_symbol, (void *)0, "_ZN15CIQDataRepeater12GetParameterEiPi");
     const int keys[5] = {0x41, 0x49, 0x4b, 0x6c, 0x2c};
     void *repeater = instance && get ? instance() : (void *)0;
     int available = repeater != (void *)0;

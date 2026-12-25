@@ -35,6 +35,9 @@ def main():
                           'hooks':len(candidate['hooks']),'installed':False},ensure_ascii=False))
         return
     stock = ROOT / 'outputs/deployment/stock/usr/bin/di-camera-app-nx300'
+    if not stock.is_file():
+        rootfs = Path(json.loads((ROOT / 'project.local.json').read_text(encoding='utf-8'))['rootfs'])
+        stock = rootfs / 'usr/bin/di-camera-app-nx300'
     elf = ELFFile(io.BytesIO(stock.read_bytes()))
     symbol = elf.get_section_by_name('.dynsym').get_symbol_by_name('_Z18UI_PB_Share_Singlev')[0]
     address, size = symbol['st_value'], symbol['st_size']

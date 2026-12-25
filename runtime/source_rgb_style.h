@@ -32,10 +32,20 @@ static void source_rgb_invalidate_native_locked(void) {
 }
 static int source_rgb_ready_written, source_rgb_preview_seen;
 static __thread source_rgb_transaction *source_rgb_current;
+static void *source_rgb_get_matrix_symbol, *source_rgb_capture_vtable_symbol, *source_rgb_preview_vtable_symbol;
+static void *source_rgb_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 int16_t *source_rgb_get_matrix(void) __asm__("_Z16GetRgb2RgbMatrixv");
 int16_t *source_rgb_get_matrix(void) {
-    int16_t *(*original)(void)=dlsym((void *)-1,"_Z16GetRgb2RgbMatrixv");
+    int16_t *(*original)(void)=(int16_t *(*)(void))
+        source_rgb_symbol(&source_rgb_get_matrix_symbol,(void *)-1,"_Z16GetRgb2RgbMatrixv");
     int16_t *base=original?original():(void *)0;
     source_rgb_transaction *transaction=source_rgb_current;
     if (!color_process_current() || !transaction) return base;
@@ -111,8 +121,8 @@ static void source_rgb_setter_result_locked(int capture,const color_matrix *matr
 static void source_rgb_run_update(void *self,void *parameters,
         void (*original)(void *,void *),void (*reset)(void *)) {
     if(!color_process_current()) { original(self,parameters); return; }
-    void *cap=dlsym((void *)0,"_ZTV12CIpcsColorD4");
-    void *prev=dlsym((void *)0,"_ZTV12CIpcmColorD4");
+    void *cap=source_rgb_symbol(&source_rgb_capture_vtable_symbol,(void *)0,"_ZTV12CIpcsColorD4");
+    void *prev=source_rgb_symbol(&source_rgb_preview_vtable_symbol,(void *)0,"_ZTV12CIpcmColorD4");
     int capture=self && cap && *(void **)self==(char *)cap+8;
     int preview=self && prev && *(void **)self==(char *)prev+8;
     source_rgb_transaction *previous=source_rgb_current;

@@ -23,32 +23,37 @@ static inline int sys1(unsigned nr, unsigned a) {
     __asm__ volatile("svc 0" : "+r"(r0) : "r"(r7) : "memory");
     return (int)r0;
 }
-static inline unsigned now_sec(void) {
-    /* Every caller measures a relative interval only: the pt watchdog
-     * (pt_deadline = now + 45, the clamped select wait and its expiry
-     * test) and the 2 s custom-key launch debounce (last_launch). None
-     * needs wall time, and CLOCK_REALTIME must not be used here: a phone
-     * time sync jumping +-1h would fire the watchdog at once or pin it
-     * for an extra hour. CLOCK_BOOTTIME (7) is monotonic and includes
-     * suspend time, so a lease also expires across suspend instead of
-     * stretching by it; fall back to CLOCK_MONOTONIC (1) where BOOTTIME
-     * is unavailable. Prefer clock_gettime64 (403) and fall back to the
-     * legacy clock_gettime (263): kernels built without
-     * CONFIG_COMPAT_32BIT_TIME reject 263 with ENOSYS, older kernels may
-     * lack 403. Never fall back to REALTIME; if every monotonic form
-     * fails, returning 0 keeps deadlines at their old disabled/past
-     * behaviour instead of jumping with the wall clock. */
-    unsigned long long ts64[2] = {0, 0};
-    if (sys3(403 /*clock_gettime64*/, 7 /*CLOCK_BOOTTIME*/, (unsigned)ts64, 0) >= 0)
-        return (unsigned)ts64[0];
-    if (sys3(403, 1 /*CLOCK_MONOTONIC*/, (unsigned)ts64, 0) >= 0)
-        return (unsigned)ts64[0];
-    unsigned ts32[2] = {0, 0};
-    if (sys3(263 /*clock_gettime*/, 7, (unsigned)ts32, 0) >= 0)
-        return ts32[0];
-    if (sys3(263, 1, (unsigned)ts32, 0) >= 0)
-        return ts32[0];
-    return 0;
+static unsigned now_sec(unsigned *request_tick) {
+    /* Both ARM little-endian timespec layouts put the low seconds word
+     * first. Prefer BOOTTIME over MONOTONIC within each syscall ABI.
+     * Neither the lease watchdog nor key debounce uses wall time. */
+    static unsigned clock_call;
+    unsigned ts[4] __attribute__((aligned(8)));
+    unsigned call = __atomic_load_n(&clock_call, __ATOMIC_RELAXED);
+    static const unsigned choices[] = {
+        (7u << 16) | 403u, (1u << 16) | 403u,
+        (7u << 16) | 263u, (1u << 16) | 263u
+    };
+    if (!call || sys3(call & 0xffffu, call >> 16, (unsigned)ts, 0) < 0) {
+        unsigned i;
+        for (i = 0; i < sizeof choices / sizeof choices[0]; ++i) {
+            unsigned next = choices[i];
+            if (next != call && sys3(next & 0xffffu, next >> 16, (unsigned)ts, 0) >= 0) {
+                call = next;
+                __atomic_store_n(&clock_call, call, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+        if (i == sizeof choices / sizeof choices[0]) return 0;
+    }
+    if (request_tick) {
+        /* The time64 layout has a second word for seconds before nsec.
+         * Quarter-second buckets keep follow-up Custom presses responsive. */
+        unsigned ns = ts[(call & 0xffffu) == 403u ? 2 : 1];
+        *request_tick = ts[0] * 4u + (ns >= 250000000u) +
+                        (ns >= 500000000u) + (ns >= 750000000u);
+    }
+    return ts[0];
 }
 
 /* ARM EABI/asm-generic fcntl values: O_WRONLY=01, O_CREAT=0100,
@@ -306,6 +311,7 @@ static unsigned pt_self_start(void) {
 }
 
 int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *timeout) {
+    static unsigned request_checked;
     struct settings_config *c = &nx_settings_config;
     if (!c->bootstrapped) {
         c->bootstrapped = 1;
@@ -314,7 +320,6 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
                          NX_O_WRONLY|NX_O_CREAT|NX_O_EXCL|NX_O_NOFOLLOW,0600);
         if (fd >= 0) { sl_write(fd, "bootstrap\n", 10); sl_close(fd); }
     }
-    unsigned now = now_sec();
     /* Bound every wait so the request file is consumed promptly even
      * when the caller blocks indefinitely (NULL or a very long timeout)
      * and no fd ever becomes ready. The bound is 5 s while pt is
@@ -324,18 +329,15 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
      * an explicit "pt 0" are read well before the 45 s deadline and a
      * stop is not delayed to the deadline. 5 s here is a hard cap on
      * this wrapper's own wait only: downstream wrappers in the chain
-     * (shutter-safe / auto-iso) may shorten it further with their
-     * existing 100 ms clamp, never lengthen it, and a shorter caller
-     * timeout passes through untouched. No unconditional fast poll is
-     * introduced - when nothing is ready the loop wakes at this;
-     * cadence when E01/E02 are co-installed is unchanged. */
+     * (shutter-safe / auto-iso) may shorten it further, and a shorter
+     * caller timeout passes through untouched. */
     void *tmo = timeout;
     struct nx_tv local;
     int clamped = 0;
     {
         int want_sec = 5;
         if (c->pt_state == 1) {
-            int rem = (int)(c->pt_deadline - now);
+            int rem = (int)(c->pt_deadline - now_sec(0));
             if (rem < 0) rem = 0;
             if (rem < want_sec) want_sec = rem;
         }
@@ -364,7 +366,13 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
      * content-change dedup below is unchanged: an unchanged stale
      * tick left behind by a dead keeper does not renew the deadline,
      * so the watchdog still fires 45 s after the last consumed tick. */
-    int fd = sl_open(c->request_path, 0, 0);
+    unsigned request_tick = 0;
+    unsigned now = now_sec(&request_tick);
+    int fd = -1;
+    if (!now || request_checked != request_tick) {
+        request_checked = request_tick;
+        fd = sl_open(c->request_path, 0, 0);
+    }
     if (fd >= 0) {
         char body[128];
         int n = sl_read(fd, body, (unsigned)sizeof body - 1);
@@ -388,18 +396,17 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
                          * bounded CLOCK_BOOTTIME deadline. A residual request
                          * from an old/dead consumer (wrong pid/starttime) or
                          * past its deadline can never arm or extend a lease. */
-                        unsigned now0 = now_sec();
                         unsigned upnow = pt_uptime_sec();
                         unsigned self_pid = (unsigned)sys1(20, 0);
                         unsigned self_start = pt_self_start();
                         unsigned expires = 0, rpid = 0, rstart = 0;
-                        if (now0 && upnow && self_pid && self_start &&
+                        if (now && upnow && self_pid && self_start &&
                             pt_parse_lease(body, n, &expires, &rpid, &rstart) &&
                             rpid == self_pid && rstart == self_start &&
                             expires > upnow && expires <= upnow + 50u) {
                             unsigned remaining = expires - upnow;
                             if (remaining > 45u) remaining = 45u;
-                            c->pt_deadline = now0 + remaining;
+                            c->pt_deadline = now + remaining;
                             if (c->pt_state != 1) {
                                 ((void (*)(int))c->pt_func)(1);
                                 c->pt_state = 1;
@@ -434,7 +441,6 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
      * changed tick just read has already rolled pt_deadline (or an
      * explicit "pt 0" already cleared pt_state), so this fires only
      * when no new tick was consumed by the deadline. */
-    now = now_sec();
     if (c->pt_state == 1 && c->pt_func && (int)(now - c->pt_deadline) >= 0) {
         ((void (*)(int))c->pt_func)(0);
         c->pt_state = 0;
@@ -446,7 +452,7 @@ int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *
 void nx_settings_custom_handler(void *event) {
     struct settings_config *c = &nx_settings_config;
     unsigned action = event ? ((unsigned *)event)[2] : 0;
-    unsigned now = now_sec();
+    unsigned now = now_sec(0);
     if (c->custom_enabled && action == (c->launch_action & 15u) &&
         (int)(now - c->last_launch) >= 2) {
         c->last_launch = now;

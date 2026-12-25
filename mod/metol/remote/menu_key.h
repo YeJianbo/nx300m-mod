@@ -24,6 +24,12 @@
 #include "shortcut_actions.h"
 #include "fn_srw_gesture.h"
 
+/* Idle helper cadence: one heartbeat and one poll wake per interval. The
+ * parent heartbeat timeout stays synchronized with it. */
+#define NX_MENU_KEY_IDLE_MS 1000
+#define NX_MENU_KEY_HEARTBEAT_TIMEOUT_MS 3000
+#define NX_MENU_KEY_WINDOW_CHECK_MS 20000
+
 struct menu_key_message { unsigned char type, reason; unsigned int code; long long triggered_at; };
 /* Physical key entry, selected by NX_REMOTE_PANEL_KEY: f=Fn, m=MENU, c=Custom.
  * Fn keeps its stock function untouched; Custom carries the mod gestures. */
@@ -130,18 +136,18 @@ static void menu_key_child(int channel, pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=400) {
+        if(now-beat>=NX_MENU_KEY_IDLE_MS) {
             message.type='H';
             if(send(channel,&message,sizeof message,MSG_DONTWAIT|MSG_NOSIGNAL)!=(ssize_t)sizeof message)break;
             beat=now;
         }
         struct pollfd descriptors[2]={{channel,POLLIN,0},{device,POLLIN,0}};
         /* Input and parent shutdown wake poll immediately. The only idle
-         * deadline is the heartbeat. Keep its previous 400 ms idle cadence
-         * and the two-second X11 deadline inside the supervisor's 2.5 s
-         * timeout, without an extra wakeup between heartbeats. A pending
-         * single tap pulls the deadline in to its double-window edge. */
-        long long wait_ms=400-(now-beat);
+         * deadline is the heartbeat. Its idle interval stays inside the
+         * two-second X11 deadline and the supervisor's heartbeat timeout,
+         * without an extra wakeup between heartbeats. A pending single tap
+         * pulls the deadline in to its double-window edge. */
+        long long wait_ms=NX_MENU_KEY_IDLE_MS-(now-beat);
         if(mode=='c' && pending_single) {
             long long due=pending_release+NX_SHORTCUT_DOUBLE_GAP_MS-now;
             if(due<0)due=0;
@@ -225,8 +231,7 @@ static void menu_key_child(int channel, pid_t parent) {
                         int allowed=playback||(opened&&custom_key_context_ready(&context,0));
                         if(opened){
                             custom_key_context_read(&context,0x4c9c64,&state,4);
-                            custom_key_context_read(&context,0x4de4d4,&ui,4);
-                            custom_key_context_read(&context,0x4de4d8,&run,4);
+                            custom_key_context_read_ui_run(&context,&ui,&run);
                         }
                         if(press_folder){
                             allowed=playback&&custom_key_context_ready_playback_photo_id(&context,&folder,&number)
@@ -432,7 +437,7 @@ static void fn_srw_child(int channel,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=450) {
+        if(now-beat>=NX_MENU_KEY_IDLE_MS) {
             message.type='H';message.code=fn_code;
             message.reason=active?3:(fn_grabbed&&menu_grabbed)?2:(fn_grabbed||menu_grabbed)?1:0;
             if(send(channel,&message,sizeof message,MSG_DONTWAIT|MSG_NOSIGNAL)!=(ssize_t)sizeof message)break;
@@ -440,7 +445,10 @@ static void fn_srw_child(int channel,pid_t parent) {
         }
         if(!active && now-arm_check>=400) {
             arm_check=now;
+            /* A binding change must not reuse the monitor identity cache:
+             * re-reading the bindings also forces a fresh process check. */
             if(!nx_idle_bindings_unchanged(&idle,menu_key_service.data,now)) {
+                custom_key_context_identity_reset(&context);
                 fn_setting=shortcut_action_read(menu_key_service.data,
                     NX_SHORTCUT_FN_LONG_STATE,NX_SHORTCUT_NONE);
                 menu_setting=shortcut_action_read(menu_key_service.data,
@@ -448,15 +456,22 @@ static void fn_srw_child(int channel,pid_t parent) {
                 optional_grabs=fn_setting!=NX_SHORTCUT_NONE||menu_setting!=NX_SHORTCUT_NONE;
             }
             arm_folder=arm_number=0;
-            uint32_t state;
-            int photo=custom_key_context_sample_playback_photo_id(&context,&arm_folder,&arm_number,&state);
-            if(context.failure==CKC_IDENTITY){message.reason=1;goto failed;}
+            unsigned int prior_failure=context.failure_count;
+            if(!custom_key_context_identity_monitored(&context,now,NX_CUSTOM_KEY_IDENTITY_TTL_MS)){
+                message.reason=1;goto failed;
+            }
+            uint32_t state=0;
+            int photo=custom_key_context_sample_playback_photo_id_identified(&context,&arm_folder,&arm_number,&state);
             int playback_photo=photo;
             /* A confirmed playback state can still need the photo-page
              * check when its DCF number is missing. Live view needs no
              * second read of the same state. */
             if(!photo && state==0x4da0f0)
-                playback_photo=custom_key_context_ready_playback_photo(&context);
+                playback_photo=custom_key_context_ready_playback_photo_identified(&context);
+            /* Quick invalidation stays fresh: a context read failure must not
+             * wait out the monitor TTL before retiring the helper. */
+            if(context.failure_count!=prior_failure &&
+               !custom_key_context_identity(&context)){message.reason=1;goto failed;}
             int focus_ok=(optional_grabs||playback_photo)&&custom_key_focus(display,window);
             int shutter_ok=focus_ok && custom_key_shutter_clear(display,s1,s2);
             photo=photo&&shutter_ok;
@@ -514,7 +529,7 @@ static void fn_srw_child(int channel,pid_t parent) {
             }
             if(custom_key_x_error){message.reason=5;break;}
         }
-        if(!active && now-window_check>=5000) {
+        if(!active && now-window_check>=NX_MENU_KEY_WINDOW_CHECK_MS) {
             Window current=None;unsigned count=0;
             custom_key_find(display,DefaultRootWindow(display),0,&current,&count);
             if(count!=1 || current!=window || !custom_key_context_identity(&context)){
@@ -525,7 +540,10 @@ static void fn_srw_child(int channel,pid_t parent) {
         struct pollfd descriptors[2]={{channel,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,2,450);
+            long long poll_now=now_ms();
+            long long wait_ms=NX_MENU_KEY_IDLE_MS-(poll_now-beat);
+            if(wait_ms<0)wait_ms=0;
+            int result=poll(descriptors,2,(int)wait_ms);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -621,11 +639,15 @@ static void fn_srw_child(int channel,pid_t parent) {
             int mod_panel=custom_key_focus_mod_panel(display,window);
             int shutter_ok=custom_key_shutter_clear(display,s1,s2);
             uint32_t rel_folder=0,rel_number=0;
-            int photo=focus_ok &&
-                custom_key_context_ready_playback_photo_id(&context,&rel_folder,&rel_number);
+            /* Gesture dispatch never uses the monitor identity cache: verify
+             * the stock process once here, then sample its context without
+             * repeating the /proc checks for the three release verdicts. */
+            int identity_ok=custom_key_context_identity(&context);
+            int photo=focus_ok && identity_ok &&
+                custom_key_context_ready_playback_photo_id_identified(&context,&rel_folder,&rel_number);
             int photo_page=focus_ok &&
-                (photo || custom_key_context_ready_playback_photo(&context));
-            int readable=custom_key_context_playback_readable(&context);
+                (photo || (identity_ok && custom_key_context_ready_playback_photo_identified(&context)));
+            int readable=identity_ok && custom_key_context_playback_readable_identified(&context);
             /* Same image as at the arming poll: a page/image switch
              * during the hold (folder/number changed) forfeits SRW.
              * photo_stable gates only the SRW branch below; the gesture
@@ -1018,7 +1040,7 @@ static void menu_key_poll(void) {
                         menu_kind?"menu x11 hold":"fn x11 hold");
             } else if(message.type=='F'){menu_key_srw_shutdown();break;}
         }
-        if(menu_key_service.srw_pid && now-menu_key_service.srw_heartbeat>2500){
+        if(menu_key_service.srw_pid && now-menu_key_service.srw_heartbeat>NX_MENU_KEY_HEARTBEAT_TIMEOUT_MS){
             fn_log("fn-srw helper heartbeat timeout");menu_key_srw_shutdown();
         }
     }
@@ -1071,7 +1093,7 @@ static void menu_key_poll(void) {
                 else fn_log("double message ignored in non-custom mode");
             } else if(message.type=='F'){menu_key_shutdown();break;}
         }
-        if(now-menu_key_service.heartbeat>2500){fn_log("helper heartbeat timeout");menu_key_shutdown();}
+        if(now-menu_key_service.heartbeat>NX_MENU_KEY_HEARTBEAT_TIMEOUT_MS){fn_log("helper heartbeat timeout");menu_key_shutdown();}
     }
     if(!menu_key_service.pid && now>=menu_key_service.retry) {
         int sockets[2];

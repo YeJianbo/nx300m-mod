@@ -86,11 +86,12 @@ def run(argv: list[str], *, check: bool = True, timeout: float | None = None,
             stream['input'] = input_data
         text = False
     if use_wsl():
-        workdir = None
         if cwd is not None:
             workdir = host_path(cwd)
             argv = _wsl_prefix() + ['sh', '-c', 'cd "$1" && shift && exec "$@"',
                                     'sh', workdir] + argv
+        else:
+            argv = _wsl_prefix() + argv
         return subprocess.run(argv, check=check, timeout=timeout,
                               capture_output=capture, text=text, **stream)
     return subprocess.run(argv, check=check, timeout=timeout, capture_output=capture,

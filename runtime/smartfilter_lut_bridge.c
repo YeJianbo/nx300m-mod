@@ -16,11 +16,6 @@ static void zero(void *p, unsigned bytes) {
     unsigned char *at = p;
     while (bytes--) *at++ = 0;
 }
-static unsigned identity(unsigned channel, unsigned index) {
-    unsigned coord = channel == 0 ? index / 81U : channel == 1 ? (index / 9U) % 9U : index % 9U;
-    return coord * 1023U / 8U;
-}
-
 int nx_sf_init(struct nx_sf_bridge *s, const struct nx_sf_backend *b, unsigned slot_mode) {
     if (!s || !b || slot_mode > 9 || !b->thread_id || !b->stock_preview ||
         !b->stock_effect || !b->begin || !b->render || !b->restore ||
@@ -55,17 +50,46 @@ int nx_sf_select_fx(struct nx_sf_bridge *s, const char *id, unsigned generation,
     if (!n || n >= NX_SF_LOOK_ID_SIZE) return NX_SF_INVALID;
     if (table) {
         for (unsigned i = 0; i < NX_SF_TABLE_WORDS; ++i)
-            if (table[i] > 1023 || ((i % NX_SF_CHANNEL_WORDS == 729) && table[i])) return NX_SF_INVALID;
+            if (table[i] > 1023) return NX_SF_INVALID;
+        if (table[729] || table[1459] || table[2189]) return NX_SF_INVALID;
     }
     if (!acquire(s, CONTROL)) return NX_SF_BUSY;
     for (unsigned i = 0; i <= n; ++i) s->profile.look_id[i] = id[i];
-    for (unsigned c = 0; c < 3; ++c) {
-        for (unsigned i = 0; i < 729; ++i) {
-            unsigned base = identity(c, i), value = table ? table[c * NX_SF_CHANNEL_WORDS + i] : base;
-            s->profile.table[c * NX_SF_CHANNEL_WORDS + i] =
-                (unsigned short)((base * (100U - strength) + value * strength + 50U) / 100U);
+    if (strength == 100) {
+        for (unsigned i = 0; i < NX_SF_TABLE_WORDS; ++i)
+            s->profile.table[i] = table[i];
+    } else {
+        unsigned short *out = s->profile.table;
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+        for (unsigned channel = 0; channel < 3; ++channel) {
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+            for (unsigned r = 0; r < 9; ++r) {
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+                for (unsigned g = 0; g < 9; ++g) {
+#ifdef __clang__
+#pragma clang loop unroll(disable)
+#endif
+                    for (unsigned b = 0; b < 9; ++b) {
+                        unsigned coord = channel == 0 ? r : channel == 1 ? g : b;
+                        unsigned base = (coord * 1023U) >> 3;
+                        if (strength) {
+                            unsigned mix = base * (100U - strength) + *table++ * strength + 50U;
+                            /* Exact unsigned division by 100, with half-up rounding above. */
+                            base = (unsigned)((mix * 0x51eb851fULL) >> 37);
+                        }
+                        *out++ = (unsigned short)base;
+                    }
+                }
+            }
+            *out++ = 0;
+            if (strength) ++table;
         }
-        s->profile.table[c * NX_SF_CHANNEL_WORDS + 729] = 0;
     }
     s->profile.generation = generation;
     s->profile.strength = strength;
@@ -132,8 +156,11 @@ static int passthrough(struct nx_sf_bridge *s, unsigned effect, void *image, int
 }
 
 int nx_sf_effect(struct nx_sf_bridge *s, unsigned effect, void *image) {
+    return nx_sf_effect_on_thread(s, effect, image, s->backend.thread_id(s->backend.opaque));
+}
+
+int nx_sf_effect_on_thread(struct nx_sf_bridge *s, unsigned effect, void *image, unsigned tid) {
     const struct nx_sf_backend *b = &s->backend;
-    unsigned tid = b->thread_id(b->opaque);
     struct nx_sf_context *c = tid ? context(s, tid) : (void *)0;
     if (!c || c->effect_seen || c->stock_depth) {
         count(&s->stats.stock_effects); return b->stock_effect(effect, image);

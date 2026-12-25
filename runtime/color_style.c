@@ -53,9 +53,18 @@ static int capture_base_valid, preview_base_valid;
 static int capture_modified, preview_modified;
 static color_matrix capture_base, preview_base;
 static int attached, ready_written;
-static color_setter stock_ipcs, stock_ipcm;
+static void *stock_ipcs_symbol, *stock_ipcm_symbol;
+static void *ecore_timer_add_symbol, *ecore_begin_symbol;
 static int color_process_pid;
 static int color_process_current(void) { return color_process_pid == getpid(); }
+static void *color_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 static int bridge_marker_pid(const char *path) {
     int pid=0;
@@ -119,20 +128,10 @@ static void color_rows_pending_locked(void) {
 }
 
 static color_setter resolve_ipcs(void) {
-    color_setter setter = __atomic_load_n(&stock_ipcs, __ATOMIC_ACQUIRE);
-    if (!setter) {
-        setter = (color_setter)dlsym((void *)-1, "ipcs_color_correction_param");
-        if (setter) __atomic_store_n(&stock_ipcs, setter, __ATOMIC_RELEASE);
-    }
-    return __atomic_load_n(&stock_ipcs, __ATOMIC_ACQUIRE);
+    return (color_setter)color_symbol(&stock_ipcs_symbol, (void *)-1, "ipcs_color_correction_param");
 }
 static color_setter resolve_ipcm(void) {
-    color_setter setter = __atomic_load_n(&stock_ipcm, __ATOMIC_ACQUIRE);
-    if (!setter) {
-        setter = (color_setter)dlsym((void *)-1, "ipcm_color_correction_param");
-        if (setter) __atomic_store_n(&stock_ipcm, setter, __ATOMIC_RELEASE);
-    }
-    return __atomic_load_n(&stock_ipcm, __ATOMIC_ACQUIRE);
+    return (color_setter)color_symbol(&stock_ipcm_symbol, (void *)-1, "ipcm_color_correction_param");
 }
 
 #include "source_rgb_style.h"
@@ -379,12 +378,13 @@ static int color_enter_ecore(void) {
 }
 
 void ecore_main_loop_begin(void) {
-    ecore_timer_add_fn timer_add =
-        (ecore_timer_add_fn)dlsym((void *)-1, "ecore_timer_add");
-    void (*begin)(void) = dlsym((void *)-1, "ecore_main_loop_begin");
+    ecore_timer_add_fn timer_add = (ecore_timer_add_fn)
+        color_symbol(&ecore_timer_add_symbol, (void *)-1, "ecore_timer_add");
+    void (*begin)(void) = (void (*)(void))
+        color_symbol(&ecore_begin_symbol, (void *)-1, "ecore_main_loop_begin");
     if(!color_enter_ecore()) { if(begin) begin(); return; }
     if (!attached && resolve_ipcs() && resolve_ipcm() && timer_add &&
-        timer_add(0.1, poll_request, (void *)(long)getpid())) {
+        timer_add(0.25, poll_request, (void *)(long)getpid())) {
         attached = 1;
         fprintf(stderr, "[NX RGB] original color setters and Ecore request timer attached\n");
     }

@@ -69,6 +69,11 @@
 #include "rec_gesture.h"
 #include "shortcut_actions.h"
 
+/* Idle helper cadence: one heartbeat and one poll wake per interval. The
+ * parent heartbeat timeout stays synchronized with it. */
+#define NX_REC_KEY_IDLE_MS 1000
+#define NX_REC_KEY_HEARTBEAT_TIMEOUT_MS 3000
+#define NX_REC_KEY_WINDOW_CHECK_MS 20000
 #define NX_REC_SHORT_STATE  "panel-key-rec-short"
 #define NX_REC_DOUBLE_STATE "panel-key-rec-double"
 #define NX_REC_LONG_STATE   "panel-key-rec-long"
@@ -197,11 +202,20 @@ static int rec_key_mapping_unchanged(Display *display,XEvent *event,
             current.modifiers[i]!=initial->modifiers[i])return 0;
     return 1;
 }
-static int rec_key_script_available(void) {
+/* Monitor/arm checks run on the idle loop, so the script access() answer is
+ * cached. Binding changes (and each press, which re-reads the bindings)
+ * refresh it; the supervisor launcher still checks the script before exec. */
+static int rec_key_script_available_cached=-1;
+static void rec_key_script_refresh(void) {
     char script[PATH_MAX];
-    if(!rec_key_service.runtime[0])return 0;
-    if(snprintf(script,sizeof script,"%s/%s",rec_key_service.runtime,NX_REC_SCRIPT_NAME)>=(int)sizeof script)return 0;
-    return access(script,R_OK)==0;
+    rec_key_script_available_cached=0;
+    if(!rec_key_service.runtime[0])return;
+    if(snprintf(script,sizeof script,"%s/%s",rec_key_service.runtime,NX_REC_SCRIPT_NAME)>=(int)sizeof script)return;
+    rec_key_script_available_cached=access(script,R_OK)==0;
+}
+static int rec_key_script_available(void) {
+    if(rec_key_script_available_cached<0)rec_key_script_refresh();
+    return rec_key_script_available_cached;
 }
 /* One synthetic S1 half-press pulse (down, hold, up) on this display for
  * the af-on action. The passive grab has already ended at release, so
@@ -483,7 +497,7 @@ static void rec_key_child(int channel,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=450) {
+        if(now-beat>=NX_REC_KEY_IDLE_MS) {
             message.type='H';message.code=rec_code;
             message.reason=active?2:grabbed?1:0;
             message.forwarded=forwarded;
@@ -556,16 +570,27 @@ static void rec_key_child(int channel,pid_t parent) {
         }
         if(!active && now-arm_check>=400) {
             arm_check=now;
-            if(!custom_key_context_identity(&context)){message.reason=1;goto failed;}
+            /* Binding changes refresh both the bindings and the cached script
+             * availability, and force a fresh process identity check. */
             if(!nx_idle_bindings_unchanged(&idle,rec_key_service.data,now)) {
+                custom_key_context_identity_reset(&context);
                 rec_actions_read(rec_key_service.data,actions);
                 any_bound=actions[0]!=NX_REC_STOCK||actions[1]!=NX_REC_STOCK||actions[2]!=NX_REC_STOCK;
+                rec_key_script_refresh();
+            }
+            unsigned int prior_failure=context.failure_count;
+            if(!custom_key_context_identity_monitored(&context,now,NX_CUSTOM_KEY_IDENTITY_TTL_MS)){
+                message.reason=1;goto failed;
             }
             int bf_now=bf_cmd_fd>=0 && rec_bf_enabled_child(&context) &&
                        rec_key_script_available();
             int focus_ok=(any_bound||bf_now) && custom_key_focus(display,window);
             int shutter_ok=focus_ok && custom_key_shutter_clear(display,s1,s2);
-            armed_idle=shutter_ok && custom_key_context_ready_capture_idle(&context);
+            armed_idle=shutter_ok && custom_key_context_ready_capture_idle_identified(&context);
+            /* Quick invalidation stays fresh: a context read failure must not
+             * wait out the monitor TTL before retiring the helper. */
+            if(context.failure_count!=prior_failure &&
+               !custom_key_context_identity(&context)){message.reason=1;goto failed;}
             bf_armed=bf_now && armed_idle;
             int want=!waiting_rec && now>=grab_retry && (any_bound || bf_now) && armed_idle;
             if(want && !grabbed) {
@@ -584,18 +609,27 @@ static void rec_key_child(int channel,pid_t parent) {
             }
             if(custom_key_x_error){message.reason=5;break;}
         }
-        if(!active && now-window_check>=5000) {
+        if(!active && now-window_check>=NX_REC_KEY_WINDOW_CHECK_MS) {
             Window current=None;unsigned count=0;
             custom_key_find(display,DefaultRootWindow(display),0,&current,&count);
-            if(count!=1 || current!=window || !custom_key_context_identity(&context)){
-                message.reason=3;goto failed;
-            }
+            /* Identity is verified by the arm poll above (monitor TTL with a
+             * fresh re-check on any read failure); this fallback only walks
+             * the window tree. */
+            if(count!=1 || current!=window){message.reason=3;goto failed;}
             window_check=now;
         }
         struct pollfd descriptors[3]={{channel,POLLIN,0},{ConnectionNumber(display),POLLIN,0},{bf_result_fd,POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,3,pending_single?50:450);
+            long long poll_now=now_ms();
+            long long wait_ms=NX_REC_KEY_IDLE_MS-(poll_now-beat);
+            if(pending_single) {
+                long long due=pending_release+NX_REC_DOUBLE_GAP_MS-poll_now;
+                if(due<0)due=0;
+                if(due<wait_ms)wait_ms=due;
+            }
+            if(wait_ms<0)wait_ms=0;
+            int result=poll(descriptors,3,(int)wait_ms);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -619,11 +653,14 @@ static void rec_key_child(int channel,pid_t parent) {
                 active=1;pressed_event=event;
                 unsigned modifiers=ShiftMask|LockMask|ControlMask|Mod1Mask|Mod2Mask|Mod3Mask|Mod4Mask|Mod5Mask;
                 txn_modifiers=!!(event.xkey.state&modifiers);
+                /* A gesture edge verifies the stock process fresh; the arm
+                 * monitor's identity cache is never enough to dispatch. */
+                if(!custom_key_context_identity(&context)){message.reason=1;goto failed;}
                 /* Back-focus press edge: validated again here (the
                  * enabled file may have been removed since the arm
                  * poll) and enqueued in this same iteration - no
                  * gesture classification, no double-window wait. */
-                int bf_press=bf_armed &&!txn_modifiers && bf_cmd_fd>=0 &&
+                int bf_press=bf_armed && !txn_modifiers && bf_cmd_fd>=0 &&
                              rec_bf_enabled_child(&context);
                 rec_gesture_init(&gesture,0);
                 rec_gesture_feed(&gesture,1,1,(long long)event.xkey.time,0,
@@ -651,6 +688,7 @@ static void rec_key_child(int channel,pid_t parent) {
                  * use the same monotonic clock as pending_release/prev_release,
                  * never the X server event timestamp. */
                 rec_actions_read(rec_key_service.data,txn_actions);
+                rec_key_script_refresh();
                 long long pressed_at=now_ms();
                 if(pending_single && prev_release &&
                    pressed_at-prev_release<=NX_REC_DOUBLE_GAP_MS &&
@@ -986,7 +1024,7 @@ static void rec_key_poll(void) {
             }
         }
         if(rec_key_service.pid && !rec_key_service.terminating &&
-           now-rec_key_service.heartbeat>2500){
+           now-rec_key_service.heartbeat>NX_REC_KEY_HEARTBEAT_TIMEOUT_MS){
             fn_log("rec-key helper heartbeat timeout");rec_key_shutdown();
         }
     }

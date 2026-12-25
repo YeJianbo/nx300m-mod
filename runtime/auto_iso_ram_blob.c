@@ -40,11 +40,21 @@ static inline int sys1(unsigned nr, unsigned a) {
     return (int)r0;
 }
 static unsigned now_sec(void) {
-    unsigned long long ts64[2] = {0, 0};
-    if (sys3(403, 0, (unsigned)ts64, 0) >= 0) return (unsigned)ts64[0];
-    unsigned ts32[2] = {0, 0};
-    sys3(263, 0, (unsigned)ts32, 0);
-    return ts32[0];
+    /* Expires on the wire is Unix time. Both little-endian ARM syscall
+     * layouts return the low seconds word at the start of this buffer. */
+    static unsigned clock_call;
+    unsigned ts[4] __attribute__((aligned(8)));
+    unsigned call = clock_call;
+    if (call && sys3(call, 0, (unsigned)ts, 0) >= 0) return ts[0];
+    if (call != 403 && sys3(403, 0, (unsigned)ts, 0) >= 0) {
+        clock_call = 403;
+        return ts[0];
+    }
+    if (call != 263 && sys3(263, 0, (unsigned)ts, 0) >= 0) {
+        clock_call = 263;
+        return ts[0];
+    }
+    return 0;
 }
 /* ARM EABI/asm-generic fcntl values: O_WRONLY=01, O_CREAT=0100,
  * O_EXCL=0200, O_NOFOLLOW=0100000. O_EXCL plus O_NOFOLLOW keeps the
@@ -314,9 +324,7 @@ static unsigned fmt_hex8(char *buf, unsigned pos, unsigned v) {
 static unsigned fmt_ch(char *buf, unsigned pos, char ch) { buf[pos++] = ch; return pos; }
 
 static void ram_poll(struct auto_iso_ram_config *c) {
-    /* At most once a second, like the shutter-safe blob: the wrapper
-     * runs far more often than the 100 ms clamp when fds stay ready,
-     * and the request client waits well beyond this cadence. */
+    /* At most once a second even when fds keep the main loop active. */
     unsigned now = now_sec();
     if (now == c->poll_counter) return;
     c->poll_counter = now;
@@ -348,7 +356,7 @@ static void ram_poll(struct auto_iso_ram_config *c) {
     __atomic_store_n(&c->last_request, id, __ATOMIC_RELAXED);
 
     int result = 0;
-    if (now_sec() > expires) result = -108;
+    if (now > expires) result = -108;
     if (operation > NX_AUTO_ISO_OP_RESTORE_STOCK) result = -101;
     if (operation == NX_AUTO_ISO_OP_SET &&
         requested != 3200u && requested != 6400u && requested != 12800u && requested != 25600u)
@@ -440,19 +448,19 @@ struct nx_tv { int sec, usec; };
 
 int nx_ecore_select_wrapper(int nfds, void *rfds, void *wfds, void *efds, void *timeout) {
     struct auto_iso_ram_config *c = &nx_auto_iso_config;
-    /* Clamp every wait to 100 ms so the poll runs at a bounded cadence
-     * even when the caller blocks forever (same contract as the
-     * shutter-safe blob; this wrapper chains below it when both are
-     * installed, so each wrapper clamps only its own wait). */
+    /* The request poll only changes once a second. A 500 ms ceiling
+     * bounds it even when Ecore has no other work. Shorter waits from
+     * the caller or a chain owner still take precedence. */
+    enum { POLL_MAX_USEC = 500000 };
     struct nx_tv local;
     void *tmo = timeout;
     int clamped = 0;
     if (!timeout) {
-        local.sec = 0; local.usec = 100000; tmo = &local; clamped = 1;
+        local.sec = 0; local.usec = POLL_MAX_USEC; tmo = &local; clamped = 1;
     } else {
         struct nx_tv *caller = (struct nx_tv *)timeout;
-        if (caller->sec != 0 || caller->usec > 100000) {
-            local.sec = 0; local.usec = 100000; tmo = &local; clamped = 1;
+        if (caller->sec != 0 || caller->usec > POLL_MAX_USEC) {
+            local.sec = 0; local.usec = POLL_MAX_USEC; tmo = &local; clamped = 1;
         }
     }
     int ret = ((int (*)(int, void *, void *, void *, void *))c->orig_select)(nfds, rfds, wfds, efds, tmo);

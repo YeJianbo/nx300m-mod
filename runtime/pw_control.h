@@ -6,6 +6,18 @@ extern int rename(const char *, const char *);
 extern int getpid(void);
 extern long time(long *);
 static unsigned int pw_last_request;
+static void *pw_service_instance_symbol, *pw_service_get_symbol, *pw_service_set_symbol;
+static void *pw_iq_instance_symbol, *pw_iq_get_symbol;
+static void *pw_decoded_symbols[4];
+static void *pw_timer_add_symbol, *pw_begin_symbol;
+static void *pw_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 static int pw_scalar_valid(unsigned int raw) {
     int value = ((int)raw) >> 20;
     return value >= -4 && value <= 4 &&
@@ -20,16 +32,21 @@ static int pw_poll(void *unused) {
     fclose(file);
     if (n != 7 || !id || id == pw_last_request) return 1;
     pw_last_request = id;
-    void *(*instance)(void) = dlsym((void *)0, "_ZN22CDataManagementService11GetInstanceEv");
-    int (*get)(void *, int, void *) = dlsym((void *)0, "_ZN22CDataManagementService7GetDataEiPv");
-    int (*set)(void *, int, const void *) = dlsym((void *)0, "_ZN22CDataManagementService7SetDataEiPKv");
-    void *(*iq_instance)(void) = dlsym((void *)0, "_ZN15CIQDataRepeater11GetInstanceEv");
-    int (*iq_get)(void *, int, int *) = dlsym((void *)0, "_ZN15CIQDataRepeater12GetParameterEiPi");
+    void *(*instance)(void) = (void *(*)(void))
+        pw_symbol(&pw_service_instance_symbol, (void *)0, "_ZN22CDataManagementService11GetInstanceEv");
+    int (*get)(void *, int, void *) = (int (*)(void *, int, void *))
+        pw_symbol(&pw_service_get_symbol, (void *)0, "_ZN22CDataManagementService7GetDataEiPv");
+    int (*set)(void *, int, const void *) = (int (*)(void *, int, const void *))
+        pw_symbol(&pw_service_set_symbol, (void *)0, "_ZN22CDataManagementService7SetDataEiPKv");
+    void *(*iq_instance)(void) = (void *(*)(void))
+        pw_symbol(&pw_iq_instance_symbol, (void *)0, "_ZN15CIQDataRepeater11GetInstanceEv");
+    int (*iq_get)(void *, int, int *) = (int (*)(void *, int, int *))
+        pw_symbol(&pw_iq_get_symbol, (void *)0, "_ZN15CIQDataRepeater12GetParameterEiPi");
     int (*decoded[4])(void *) = {
-        dlsym((void *)0, "_ZN10CIpcIfInfo12GetColorToneEv"),
-        dlsym((void *)0, "_ZN10CIpcIfInfo13GetSaturationEv"),
-        dlsym((void *)0, "_ZN10CIpcIfInfo12GetSharpnessEv"),
-        dlsym((void *)0, "_ZN10CIpcIfInfo11GetContrastEv")
+        (int (*)(void *))pw_symbol(&pw_decoded_symbols[0], (void *)0, "_ZN10CIpcIfInfo12GetColorToneEv"),
+        (int (*)(void *))pw_symbol(&pw_decoded_symbols[1], (void *)0, "_ZN10CIpcIfInfo13GetSaturationEv"),
+        (int (*)(void *))pw_symbol(&pw_decoded_symbols[2], (void *)0, "_ZN10CIpcIfInfo12GetSharpnessEv"),
+        (int (*)(void *))pw_symbol(&pw_decoded_symbols[3], (void *)0, "_ZN10CIpcIfInfo11GetContrastEv")
     };
     unsigned int before[4] = {0}, actual[4] = {0}, iq[4] = {0};
     int indices[4] = {-1, -1, -1, -1}, mode = -1;
@@ -89,10 +106,12 @@ static int pw_poll(void *unused) {
 }
 
 void ecore_main_loop_begin(void) {
-    void *(*timer_add)(double, int (*)(void *), void *) = dlsym((void *)-1, "ecore_timer_add");
-    void (*begin)(void) = dlsym((void *)-1, "ecore_main_loop_begin");
+    void *(*timer_add)(double, int (*)(void *), void *) = (void *(*)(double, int (*)(void *), void *))
+        pw_symbol(&pw_timer_add_symbol, (void *)-1, "ecore_timer_add");
+    void (*begin)(void) = (void (*)(void))
+        pw_symbol(&pw_begin_symbol, (void *)-1, "ecore_main_loop_begin");
     static int attached;
-    if (!attached && timer_add && timer_add(0.1, pw_poll, (void *)0)) {
+    if (!attached && timer_add && timer_add(0.25, pw_poll, (void *)0)) {
         attached = 1;
         void *ready = fopen("/var/run/nx300m-pw-ready.tmp", "w");
         if (ready) {

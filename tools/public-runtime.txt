@@ -115,6 +115,7 @@ runtime/ipcs_kdd_probe.h
 runtime/ipcs_session.c
 runtime/ipcs_session.h
 runtime/lcd_capture.c
+runtime/lcd_capture_readers.h
 runtime/live_loader_core.h
 runtime/lut_live_loader.c
 runtime/lut_port.c

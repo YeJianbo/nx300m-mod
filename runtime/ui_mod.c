@@ -17,6 +17,16 @@ typedef struct { const char *keyname; } KeyEvent;
 typedef struct { KeyCallback callback; void *data; void *handler; } KeySlot;
 static KeySlot slots[16];
 static int key_down, key_up;
+static void *event_add_symbol, *event_del_symbol;
+static void *event_down_symbol, *event_up_symbol;
+static void *ui_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 static int dial_locked(void) {
     int value = 0;
@@ -64,19 +74,20 @@ static int key_bridge(void *data, int type, void *event) {
     KeySlot *slot = data;
     const char *name = event ? ((KeyEvent *)event)->keyname : 0;
     rec_quality_consume();
-    int blocked = name && dial_locked() &&
-        (!strcmp(name, "XF86ScrollUp") || !strcmp(name, "XF86ScrollDown"));
-    fprintf(stderr, "[NX MOD] key type=%d name=%s blocked=%d\n", type, name ? name : "(null)", blocked);
-    if (blocked) return 0;
-    int result = slot->callback(slot->data, type, event);
-    fprintf(stderr, "[NX MOD] key handled result=%d\n", result);
-    return result;
+    int scroll = name && (!strcmp(name, "XF86ScrollUp") || !strcmp(name, "XF86ScrollDown"));
+    int blocked = scroll && dial_locked();
+    if (blocked) {
+        fprintf(stderr, "[NX MOD] key name=%s blocked=1\n", name);
+        return 0;
+    }
+    return slot->callback(slot->data, type, event);
 }
 void *ecore_event_handler_add(int type, KeyCallback callback, void *data) {
-    void *(*original)(int, KeyCallback, void *) = dlsym((void *)-1, "ecore_event_handler_add");
+    void *(*original)(int, KeyCallback, void *) = (void *(*)(int, KeyCallback, void *))
+        ui_symbol(&event_add_symbol, (void *)-1, "ecore_event_handler_add");
     if (!key_down) {
-        int *down = dlsym((void *)0, "ECORE_EVENT_KEY_DOWN");
-        int *up = dlsym((void *)0, "ECORE_EVENT_KEY_UP");
+        int *down = (int *)ui_symbol(&event_down_symbol, (void *)0, "ECORE_EVENT_KEY_DOWN");
+        int *up = (int *)ui_symbol(&event_up_symbol, (void *)0, "ECORE_EVENT_KEY_UP");
         if (down) key_down = *down;
         if (up) key_up = *up;
     }
@@ -90,7 +101,8 @@ void *ecore_event_handler_add(int type, KeyCallback callback, void *data) {
     return original(type, callback, data);
 }
 void *ecore_event_handler_del(void *handler) {
-    void *(*original)(void *) = dlsym((void *)-1, "ecore_event_handler_del");
+    void *(*original)(void *) = (void *(*)(void *))
+        ui_symbol(&event_del_symbol, (void *)-1, "ecore_event_handler_del");
     void *result = original(handler);
     for (unsigned int i = 0; i < 16; i++) if (slots[i].handler == handler) {
         result = slots[i].data; slots[i].handler = 0; break;

@@ -72,6 +72,8 @@ int nx_sf_select_fx(struct nx_sf_bridge *, const char *look_id, unsigned generat
 int nx_sf_preview(struct nx_sf_bridge *, void *, void *, void *, unsigned mode);
 int nx_sf_preview_on_thread(struct nx_sf_bridge *, void *, void *, void *, unsigned mode, unsigned tid);
 int nx_sf_effect(struct nx_sf_bridge *, unsigned effect, void *ade_image);
+__attribute__((visibility("hidden")))
+int nx_sf_effect_on_thread(struct nx_sf_bridge *, unsigned effect, void *ade_image, unsigned tid);
 
 /* One capture coordinator requests priority, retries BUSY after the in-flight
  * preview returns, and calls end only after the original capture has completed.

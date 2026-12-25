@@ -54,6 +54,14 @@ static unsigned int entry_diagnostics;
 static void (*stock_mode_event)(void *), (*stock_mode_draw)(void *), (*stock_custom)(void *);
 static void (*stock_animation_start)(void *, double);
 static int (*stock_iso_set)(void *, int, int);
+static void (*stock_animation_stop)(void *), (*stock_clear_dial)(void *);
+static void (*stock_update_icon)(void *), (*stock_draw_frame)(void *);
+static void (*stock_osd_geometry)(int, int *, int *, int *, int *);
+static void (*stock_osd_move)(int, int, int);
+static void *(*stock_data_instance)(void);
+static int (*stock_get_user_data)(void *, int), (*stock_get_ui_value)(int);
+static void *request_timer;
+static void (*set_timer_interval)(void *, double);
 
 static void flush_code(void *begin, void *end) {
     register unsigned int first __asm__("r0") = (unsigned int)begin;
@@ -102,9 +110,8 @@ static void physical_mode_event(void *event) {
 static void animation_start(void *self, double interval) {
     __atomic_add_fetch(&animation_calls, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&animation_mode, __ATOMIC_RELAXED)) {
-        void (*stop)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView14ani_timer_stopEv");
-        if (!stop) { stock_animation_start(self, interval); return; }
-        stop(self);
+        if (!stock_animation_stop) { stock_animation_start(self, interval); return; }
+        stock_animation_stop(self);
         __atomic_add_fetch(&animation_suppressed, 1, __ATOMIC_RELAXED);
         return;
     }
@@ -113,12 +120,10 @@ static void animation_start(void *self, double interval) {
 
 static void mode_draw(void *self) {
     unsigned int selected = __atomic_load_n(&animation_mode, __ATOMIC_RELAXED);
-    void (*stop)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView14ani_timer_stopEv");
     if (selected == 2) {
-        void (*clear)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView13ClearModeDialEv");
-        if (stop && clear) {
-            stop(self);
-            clear(self);
+        if (stock_animation_stop && stock_clear_dial) {
+            stock_animation_stop(self);
+            stock_clear_dial(self);
             __atomic_add_fetch(&animation_suppressed, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -131,16 +136,12 @@ static void mode_draw(void *self) {
          * Apply the stock frame-eight position and centre image, then the final
          * frame's alpha image. No intermediate rotation callbacks are needed. */
         int x = 0, y = 0;
-        void (*geometry)(int, int *, int *, int *, int *) = dlsym((void *)0, "osd_get_geometry");
-        void (*move)(int, int, int) = dlsym((void *)0, "osd_move_item_direct");
-        void (*update)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView23update_center_mode_iconEv");
-        void (*frame)(void *) = dlsym((void *)0, "_ZN15CAPPGUIModeView17draw_modedial_aniEv");
-        if (!geometry || !move || !update || !frame) return;
-        geometry(0x35c, &x, &y, (int *)0, (int *)0);
-        move(0x35c, *((unsigned char *)self + 8) ? -22 : 103, y);
-        update(self);
+        if (!stock_osd_geometry || !stock_osd_move || !stock_update_icon || !stock_draw_frame) return;
+        stock_osd_geometry(0x35c, &x, &y, (int *)0, (int *)0);
+        stock_osd_move(0x35c, *((unsigned char *)self + 8) ? -22 : 103, y);
+        stock_update_icon(self);
         *((int *)((char *)self + 0x14)) = 18;
-        frame(self);
+        stock_draw_frame(self);
     }
 }
 
@@ -211,10 +212,8 @@ static int iso_set(void *self, int data_id, int value) {
 }
 
 static int actual_auto_iso(void) {
-    void *(*instance)(void) = dlsym((void *)0, "_ZN22CDataManagementService11GetInstanceEv");
-    int (*get)(void *, int) = dlsym((void *)0, "_ZN22CDataManagementService11GetUserDataEi");
-    void *service = instance ? instance() : (void *)0;
-    return get && service ? get(service, 0x3b) : -100;
+    void *service = stock_data_instance ? stock_data_instance() : (void *)0;
+    return stock_get_user_data && service ? stock_get_user_data(service, 0x3b) : -100;
 }
 
 static int configure_iso_lock(unsigned int requested) {
@@ -225,8 +224,7 @@ static int configure_iso_lock(unsigned int requested) {
         __atomic_store_n(&iso_lock, 0, __ATOMIC_RELAXED);
         return 0;
     }
-    void *(*instance)(void) = dlsym((void *)0, "_ZN22CDataManagementService11GetInstanceEv");
-    void *service = instance ? instance() : (void *)0;
+    void *service = stock_data_instance ? stock_data_instance() : (void *)0;
     if (!service) return -100;
     __atomic_store_n(&iso_lock, requested, __ATOMIC_RELAXED);
     int code = stock_iso_set(service, 0x3b, 0x003b000f);
@@ -282,6 +280,15 @@ static int exercise_entry(unsigned int selected) {
 __attribute__((constructor)) static void install_entries(void) {
     const char *diagnostics = getenv("NX300M_FIRMWARE_ENTRY_DIAGNOSTICS");
     entry_diagnostics = diagnostics && diagnostics[0] == '1' && diagnostics[1] == '\0';
+    stock_animation_stop = dlsym((void *)0, "_ZN15CAPPGUIModeView14ani_timer_stopEv");
+    stock_clear_dial = dlsym((void *)0, "_ZN15CAPPGUIModeView13ClearModeDialEv");
+    stock_update_icon = dlsym((void *)0, "_ZN15CAPPGUIModeView23update_center_mode_iconEv");
+    stock_draw_frame = dlsym((void *)0, "_ZN15CAPPGUIModeView17draw_modedial_aniEv");
+    stock_osd_geometry = dlsym((void *)0, "osd_get_geometry");
+    stock_osd_move = dlsym((void *)0, "osd_move_item_direct");
+    stock_data_instance = dlsym((void *)0, "_ZN22CDataManagementService11GetInstanceEv");
+    stock_get_user_data = dlsym((void *)0, "_ZN22CDataManagementService11GetUserDataEi");
+    stock_get_ui_value = dlsym((void *)0, "_Z12UI_Get_Value14eUI_VALUE_ITEM");
     if (patch_entry(NX_MODE_EVENT_SYMBOL, NX_MODE_EVENT_ADDRESS, nx_mode_event_stock,
                     sizeof nx_mode_event_stock, physical_mode_event, (void **)&stock_mode_event)) patch_mask |= 1;
     if (patch_entry(NX_ANIM_START_SYMBOL, NX_ANIM_START_ADDRESS, nx_anim_start_stock,
@@ -314,9 +321,7 @@ static int valid_mode(int mode) {
 }
 
 static int current_mode(void) {
-    typedef int (*GetValue)(int);
-    GetValue get = (GetValue)dlsym((void *)0, "_Z12UI_Get_Value14eUI_VALUE_ITEM");
-    return get ? get(0x3f0) : -100;
+    return stock_get_ui_value ? stock_get_ui_value(0x3f0) : -100;
 }
 
 /* Invoke only from the Ecore poll callback. The stock entry returns void. */
@@ -365,12 +370,12 @@ static void respond(unsigned int id, int code) {
 static int firmware_mod_poll(void *unused) {
     (void)unused;
     if (getpid() != owner_pid) return 0;
-    unsigned int now = monotonic_seconds();
     if (pending_id) {
         int code = current_mode() == pending_mode ? 0 : -109;
-        if (code == 0 || (int)(now - pending_expiry) > 0) {
+        if (code == 0 || (int)(monotonic_seconds() - pending_expiry) > 0) {
             respond(pending_id, code);
             pending_id = 0;
+            if (set_timer_interval) set_timer_interval(request_timer, 0.5);
         }
         return 1;
     }
@@ -401,8 +406,9 @@ static int firmware_mod_poll(void *unused) {
             code = nx_switch_mode_dial((int)requested);
             if (!code) {
                 pending_id = id;
-                pending_expiry = now + ttl;
+                pending_expiry = monotonic_seconds() + ttl;
                 pending_mode = (int)requested;
+                if (set_timer_interval) set_timer_interval(request_timer, 0.1);
                 return 1;
             }
         }
@@ -434,7 +440,10 @@ void ecore_main_loop_begin(void) {
     typedef void *(*TimerAdd)(double, int (*)(void *), void *);
     TimerAdd add = (TimerAdd)dlsym((void *)-1, "ecore_timer_add");
     void (*begin)(void) = (void (*)(void))dlsym((void *)-1, "ecore_main_loop_begin");
-    if (owner_pid != getpid() && add && add(0.1, firmware_mod_poll, (void *)0)) {
+    if (owner_pid != getpid() && add && (request_timer = add(0.5, firmware_mod_poll, (void *)0))) {
+        /* The stock Ecore timer uses the revised interval after each callback.
+         * Only a pending asynchronous mode transition needs 100 ms checks. */
+        set_timer_interval = dlsym((void *)-1, "ecore_timer_interval_set");
         owner_pid = getpid();
         pending_id = last_request = 0;
         void *ready = fopen(READY ".tmp", "w");

@@ -28,7 +28,11 @@ extern Bool XkbSetDetectableAutoRepeat(Display *,Bool,Bool *);
 #ifndef NX_CUSTOM_KEY_INIT_MS
 #define NX_CUSTOM_KEY_INIT_MS 2000
 #endif
-#define NX_CUSTOM_KEY_HEARTBEAT_MS 1500
+/* Idle helper cadence: one heartbeat and one poll wake per interval. The
+ * parent heartbeat timeout below stays synchronized with it. */
+#define NX_CUSTOM_KEY_IDLE_MS 1000
+#define NX_CUSTOM_KEY_HEARTBEAT_MS 3000
+#define NX_CUSTOM_KEY_WINDOW_CHECK_MS 20000
 /* Boot window: the menu process can start after this helper. One helper
  * polls the (small) X tree for a bounded time instead of failing on its
  * first sample; failures before any READY state then retry quickly for a
@@ -321,7 +325,7 @@ static void custom_key_child(int fd,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=450) {
+        if(now-beat>=NX_CUSTOM_KEY_IDLE_MS) {
             message.context_stage=context.failure;message.context_errno=context.error;
             message.context_address=context.failed_address;
             message.type='H';if(!custom_key_send(fd,&message))break;beat=now;
@@ -329,7 +333,9 @@ static void custom_key_child(int fd,pid_t parent) {
         struct pollfd descriptors[2]={{fd,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0); /* poll has its own finite timeout; do not time idle input. */
-            int result=poll(descriptors,2,450);
+            long long wait_ms=NX_CUSTOM_KEY_IDLE_MS-(now-beat);
+            if(wait_ms<0)wait_ms=0;
+            int result=poll(descriptors,2,(int)wait_ms);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -435,7 +441,7 @@ static void custom_key_child(int fd,pid_t parent) {
             }
             if(custom_key_x_error){message.reason=5;break;}
         }
-        if(now-window_check>=5000 && !active) {
+        if(now-window_check>=NX_CUSTOM_KEY_WINDOW_CHECK_MS && !active) {
             Window current=None;unsigned count=0;
             custom_key_find(display,DefaultRootWindow(display),0,&current,&count);
             if(count!=1 || current!=window || !custom_key_context_identity(&context))break;

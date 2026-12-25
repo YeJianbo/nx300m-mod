@@ -40,8 +40,12 @@ extern int __fxstat64(int,int,struct stat64 *);
 
 #define NX_WIFI_KEY_STATE "wifi-key-bind"
 #define NX_WIFI_KEY_SYMBOL "XF86Mail"
+/* Idle helper cadence: one heartbeat and one poll wake per interval. The
+ * parent heartbeat timeout stays synchronized with it. */
+#define NX_WIFI_KEY_IDLE_MS 1000
 #define NX_WIFI_KEY_INIT_MS 2000
-#define NX_WIFI_KEY_HEARTBEAT_MS 1500
+#define NX_WIFI_KEY_HEARTBEAT_MS 3000
+#define NX_WIFI_KEY_WINDOW_CHECK_MS 20000
 #define NX_WIFI_KEY_WINDOW_WAIT_MS 1500
 #define NX_WIFI_KEY_WINDOW_POLL_MS 250
 #define NX_WIFI_KEY_RETRY_MS 1000
@@ -329,13 +333,15 @@ static void wifi_key_child(int fd,pid_t parent) {
     for(;;) {
         alarm(2);
         long long now=now_ms();
-        if(now-beat>=450) {
+        if(now-beat>=NX_WIFI_KEY_IDLE_MS) {
             message.type='H';if(!wifi_key_send(fd,&message))break;beat=now;
         }
         struct pollfd descriptors[2]={{fd,POLLIN,0},{ConnectionNumber(display),POLLIN,0}};
         if(!XPending(display)) {
             alarm(0);
-            int result=poll(descriptors,2,450);
+            long long wait_ms=NX_WIFI_KEY_IDLE_MS-(now-beat);
+            if(wait_ms<0)wait_ms=0;
+            int result=poll(descriptors,2,(int)wait_ms);
             alarm(2);
             if(result<0){if(errno==EINTR)continue;break;}
             if(descriptors[0].revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL))break;
@@ -437,7 +443,7 @@ static void wifi_key_child(int fd,pid_t parent) {
                 } else registered=mask;
             }
         }
-        if(now-window_check>=5000 && !active) {
+        if(now-window_check>=NX_WIFI_KEY_WINDOW_CHECK_MS && !active) {
             Window current=None;unsigned count=0;
             wifi_key_find(display,DefaultRootWindow(display),0,&current,&count);
             if(!count || current!=window)break;

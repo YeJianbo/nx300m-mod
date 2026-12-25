@@ -16,6 +16,15 @@ static const unsigned int limits_us[] = {0, 17039, 8158, 4079, 2039, 1019, 509, 
 static unsigned int selected, call_count, capped_count, last_selection;
 static int last_stock, last_result;
 static unsigned int last_request;
+static void *shutter_tv_getter_symbol, *shutter_timer_add_symbol, *shutter_begin_symbol;
+static void *shutter_symbol(void **slot, void *handle, const char *name) {
+    void *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!value) {
+        value = dlsym(handle, name);
+        if (value) __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    }
+    return value;
+}
 
 int nx_shutter_limit_configure(unsigned int selection) {
     if (selection >= sizeof(limits_tv16) / sizeof(limits_tv16[0])) return -102;
@@ -31,15 +40,11 @@ int nx_capture_tv_max(void *self)
     __asm__("_ZN9CAeInfoIF16calcTvMaxCaptureEv");
 int nx_capture_tv_max(void *self) {
     typedef int (*StockGetter)(void *);
-    static StockGetter original;
-    StockGetter getter = __atomic_load_n(&original, __ATOMIC_RELAXED);
+    StockGetter getter = (StockGetter)shutter_symbol(&shutter_tv_getter_symbol,
+        (void *)-1, "_ZN9CAeInfoIF16calcTvMaxCaptureEv");
     if (!getter) {
-        getter = (StockGetter)dlsym((void *)-1, "_ZN9CAeInfoIF16calcTvMaxCaptureEv");
-        if (!getter) {
-            fprintf(stderr, "[NX SHUTTER] original capture Tv getter is missing\n");
-            abort();
-        }
-        __atomic_store_n(&original, getter, __ATOMIC_RELAXED);
+        fprintf(stderr, "[NX SHUTTER] original capture Tv getter is missing\n");
+        abort();
     }
     int stock = getter(self);
     unsigned int choice = nx_shutter_limit_selection();
@@ -92,10 +97,12 @@ static int shutter_limit_poll(void *unused) {
 
 void ecore_main_loop_begin(void) {
     typedef void *(*TimerAdd)(double, int (*)(void *), void *);
-    TimerAdd add = (TimerAdd)dlsym((void *)-1, "ecore_timer_add");
-    void (*begin)(void) = (void (*)(void))dlsym((void *)-1, "ecore_main_loop_begin");
+    TimerAdd add = (TimerAdd)shutter_symbol(&shutter_timer_add_symbol,
+        (void *)-1, "ecore_timer_add");
+    void (*begin)(void) = (void (*)(void))
+        shutter_symbol(&shutter_begin_symbol, (void *)-1, "ecore_main_loop_begin");
     static int attached;
-    if (!attached && add && add(0.1, shutter_limit_poll, (void *)0)) {
+    if (!attached && add && add(0.25, shutter_limit_poll, (void *)0)) {
         attached = 1;
         void *ready = fopen("/var/run/nx300m-shutter-limit-ready.tmp", "w");
         if (ready) {
