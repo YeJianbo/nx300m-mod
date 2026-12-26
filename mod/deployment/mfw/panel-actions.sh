@@ -4,7 +4,7 @@ set -eu
 set -f
 [ "$#" -eq 1 ] || exit 64
 case $1 in
-    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|texture-sync|preview-stop|preview-restore|preview-status|preview-diag-export|preview-panel-configure|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable|body-status|view-assist-sync|view-assist-status|interval-start|interval-stop|interval-status|keepawake-on|keepawake-off|highiso-nr-0|highiso-nr-1|highiso-nr-2|back-focus-on|back-focus-off|back-focus-status) action=$1 ;;
+    status|network-info|remote-auth-on|remote-auth-off|remote-auth-key|disable-autostart|enable-autostart|nxmod-autostart-on|nxmod-autostart-off|nxmod-autostart-status|preview-preference|preview-toggle|preview-enable|preview-s2-enable|preview-probe-once|preview-identity|preview-monochrome|preview-monochrome-timing|preview-sync|texture-sync|preview-stop|preview-restore|preview-status|preview-diag-export|preview-panel-configure|hotspot-status|hotspot-toggle|hotspot-stop|hotspot-credentials|hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40|hotspot-probe-5g|telnet-status|telnet-toggle|telnet-password|telnet-disable|body-status|lens-cs-on|lens-cs-off|lens-cs-status|lens-cs-probe|view-assist-sync|view-assist-status|interval-start|interval-stop|interval-status|keepawake-on|keepawake-off|highiso-nr-0|highiso-nr-1|highiso-nr-2|back-focus-on|back-focus-off|back-focus-status) action=$1 ;;
     fw-*) action=$1 ;;
     *) exit 64 ;;
 esac
@@ -775,6 +775,88 @@ if [ "$action" != status ]; then
     [ ! -L "$ROOT/DISABLED" ] || fail 'runtime DISABLED is a symbolic link'
 fi
 case $action in
+    lens-cs-on|lens-cs-off|lens-cs-status)
+        cs_reply() { printf '%s\nCS_STATE=%s\n' "$2" "$1"; exit 0; }
+        loader=$ROOT/bin/cs_live_loader.arm
+        blob=$ROOT/lib/manual_lens_cs_ram.bin
+        [ -x "$loader" ] && [ ! -L "$loader" ] && [ -f "$blob" ] && [ ! -L "$blob" ] ||
+            cs_reply unknown '偏绿修复组件缺失'
+        exec 7>"$STATE/lens-cs.lock"
+        flock -n 7 || cs_reply unknown '镜头设置正在更新'
+        pid=
+        set +f
+        for proc in /proc/[0-9]*; do
+            [ "$(readlink "$proc/exe" 2>/dev/null)" = /usr/bin/di-camera-app-nx300 ] || continue
+            [ -z "$pid" ] || cs_reply unknown '相机进程不唯一'
+            pid=${proc##*/}
+        done
+        set -f
+        [ -n "$pid" ] || cs_reply unknown '未找到相机进程'
+        cs_run() { "$loader" "$1" --pid "$pid" --blob "$blob" 2>>"$STATE/lens-cs.log"; }
+        if [ "$action" = lens-cs-status ] && [ ! -e "/var/run/nx300m-cs-live-$pid.state" ]; then
+            cs_reply off '偏绿修复已关闭'
+        fi
+        if [ "$action" = lens-cs-on ]; then
+            if detail=$(cs_run session-on); then :; else
+                rc=$?
+                printf 'CS session-on rc=%s %s\n' "$rc" "$detail" >>"$STATE/lens-cs.log"
+                case "$detail" in
+                    *manual-lens-admission*) cs_reply unknown '启用失败，请确认已换手动镜头' ;;
+                    *stock-admission*) cs_reply unknown '相机运行环境校验失败' ;;
+                    *) cs_reply unknown "偏绿修复启用失败 ($rc)" ;;
+                esac
+            fi
+        elif [ "$action" = lens-cs-off ] && [ -e "/var/run/nx300m-cs-live-$pid.state" ]; then
+            tries=0
+            while :; do
+                cs_run session-off >/dev/null && break
+                rc=$?
+                tries=$((tries+1))
+                [ "$rc" = 4 ] && [ "$tries" -lt 4 ] || cs_reply unknown '关闭未确认，请重试'
+                sleep 0.1
+            done
+        fi
+        report=$(cs_run status) || cs_reply unknown '无法核实校正状态'
+        case "$report" in
+            *'"rw_slots_original":true'*) cs_reply off '已关闭，下次初始化沿用原厂校正' ;;
+            *'"ram_hooks_installed":true,"enabled":1'*'"session_switch":1'*) ;;
+            *) cs_reply unknown '校正状态未确认' ;;
+        esac
+        case "$report" in
+            *'"live_raw_lens_state":-1,'*|*'"live_raw_lens_state":-2,'*) ;;
+            *) cs_reply failed '镜头状态已变，请关闭修复' ;;
+        esac
+        case "$report" in
+            *'"phase":3,"reason":0,'*) cs_reply on '校正表已提交' ;;
+            *'"phase":1,'*|*'"phase":2,'*) cs_reply pending '等待原厂初始化，请拍一张再查看' ;;
+            *) cs_reply failed '校正未生效，请关闭后重试' ;;
+        esac ;;
+    lens-cs-probe)
+        probe=$ROOT/bin/manual-lens-probe.arm
+        [ -f "$probe" ] && [ -x "$probe" ] && [ ! -L "$probe" ] || fail '镜头采集工具不可用'
+        logs=$SOURCE_ROOT/logs
+        log=$logs/lens-cs-probe.log
+        [ ! -L "$logs" ] && mkdir -p "$logs" || fail '日志目录不可用'
+        [ ! -L "$log" ] && { [ ! -e "$log" ] || [ -f "$log" ]; } || fail '日志文件不可用'
+        rc=0
+        sample=$("$probe") || rc=$?
+        case "$sample" in
+            '{"schema":1,'*'}') printf 'TS=%s RC=%s\n%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$rc" "$sample" >> "$log" || fail '镜头日志保存失败' ;;
+            *) fail '未取得镜头状态' ;;
+        esac
+        case "$rc:$sample" in
+            0:*'"ok":true,'*) result='已采集' ;;
+            4:*'"stage":"cs"'*'"identity_rechecked":true,"singleton_pointers_rechecked":true'*)
+                result='已采集，校正表未读出' ;;
+            *) fail '采集失败，详情已记录' ;;
+        esac
+        case "$sample" in
+            *'"electronic_ready":true'*) lens='就绪' ;;
+            *'"electronic_ready":false'*) lens='未就绪' ;;
+            *) lens='未知' ;;
+        esac
+        printf '电子镜头：%s，%s\n已追加保存到 logs/lens-cs-probe.log\n' "$lens" "$result"
+        exit 0 ;;
     hotspot-band-2g|hotspot-band-5g|hotspot-band-5g-ht40)
         script=$ROOT/hotspot.sh
         [ -r "$script" ] && [ ! -L "$script" ] || fail 'wireless control script unavailable'

@@ -79,6 +79,7 @@ fi
 full_diagnostics=0
 if [ -e "$ROOT/TRACE_HTTP" ] || [ "${NX_MFW_FULL_DIAGNOSTICS:-0}" = 1 ]; then
     full_diagnostics=1
+    export NX_LUT_COMPAT_POLL=1
 fi
 # Ordinary wakes reuse one diagnostic directory per boot; full or failed runs
 # get their own directory and only the newest two abnormal copies are kept.
@@ -197,10 +198,19 @@ run_low_prio() {
     fi
 }
 (
-    wait_lut_admission 5
     if [ -f "$ROOT/animation-restore.sh" ] && [ ! -L "$ROOT/animation-restore.sh" ]; then
-        run_low_prio /bin/sh "$ROOT/animation-restore.sh" >> "$STATE/animation-restore.log" 2>&1 || :
+        ui_rc=0
+        run_low_prio /bin/sh "$ROOT/animation-restore.sh" > "$STATE/animation-restore.last" 2>&1 || ui_rc=$?
+        cat "$STATE/animation-restore.last" >> "$STATE/animation-restore.log" || :
+        note=$(grep '^LENS_NOTICE exit=' "$STATE/animation-restore.last" | tail -n 1)
+        fn_note "${note:-LENS_NOTICE unavailable} ui_exit=$ui_rc"
+        if [ "$ui_rc" != 0 ]; then
+            tail -n 3 "$STATE/animation-restore.last" | while IFS= read -r reason; do
+                fn_note "UI_RESTORE detail=$reason"
+            done
+        fi
     fi
+    wait_lut_admission 5
     if [ -f "$data_root/.state/fw-shutter-safe" ] && [ -f "$ROOT/shutter-safe-restore.sh" ] && [ ! -L "$ROOT/shutter-safe-restore.sh" ]; then
         run_low_prio /bin/sh "$ROOT/shutter-safe-restore.sh" >> "$STATE/shutter-safe-restore.log" 2>&1 || :
     fi
@@ -228,11 +238,14 @@ run_low_prio() {
         # never writes preferences, so a manual toggle still wins.
         va_data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
         va_any=0
-        for va_name in view-grid view-mask view-zebra view-hist view-center view-pip view-ghost; do
+        for va_name in view-mask view-zebra view-center view-pip view-ghost; do
             va_pref=$va_data/.state/$va_name
             if [ -f "$va_pref" ] && [ ! -L "$va_pref" ]; then
                 IFS= read -r va_value < "$va_pref" || va_value=0
-                case $va_value in 1|2) va_any=1; break ;; esac
+                case $va_name:$va_value in
+                    view-mask:[12]|view-zebra:[12]|view-center:1|view-pip:1|view-ghost:1)
+                        va_any=1; break ;;
+                esac
             fi
         done
         if [ "$va_any" = 1 ] || [ -e "$STATE/view-assist.pid" ]; then
@@ -285,8 +298,15 @@ if [ "$menu_candidate:$lut_first" = 1:1 ] || [ "$restore_iso" = 1 ]; then
                 waited=$((waited+1))
             done
             iso_rc=0
-            /bin/sh "$ROOT/auto-iso-restore.sh" >> "$STATE/auto-iso-restore.log" 2>&1 || iso_rc=$?
+            iso_attempt="$STATE/auto-iso-restore.last"
+            /bin/sh "$ROOT/auto-iso-restore.sh" > "$iso_attempt" 2>&1 || iso_rc=$?
+            cat "$iso_attempt" >> "$STATE/auto-iso-restore.log" || :
             fn_note "AUTO_ISO boot exit=$iso_rc"
+            if [ "$iso_rc" != 0 ]; then
+                tail -n 2 "$iso_attempt" | while IFS= read -r reason; do
+                    fn_note "AUTO_ISO detail=$reason"
+                done
+            fi
         fi
     ) </dev/null >/dev/null 2>&1 7>&- &
 fi

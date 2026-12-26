@@ -9,6 +9,11 @@ struct nx_lut_ram_config {
     unsigned abi, size, original_update, original_reset, original_ipcs;
     unsigned lut_vptr, factory_red, enabled;
     char root[164];
+    /* Tail extension (212-byte config): per-installation LUT cadence.  The
+     * first 196 bytes remain the V1 prefix; restore-known additionally keeps
+     * accepting the historical 200-byte config prefix.  New apply accepts
+     * only sizeof(struct nx_lut_ram_config). */
+    unsigned lut_steady_poll, lut_throttle_ms, lut_sd_check_sec, lut_status_periodic;
 };
 #define NX_LUT_RAM_MAGIC 0x4e584c42U
 #define NX_LUT_RAM_ABI 1U

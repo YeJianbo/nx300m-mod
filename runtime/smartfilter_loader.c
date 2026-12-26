@@ -23,6 +23,7 @@
 #include "smartfilter_ram.h"
 #ifdef NX_SFR_SESSION
 #include "menu_live_frame_posix.h"
+#include "perf_tuning.h"
 #endif
 #include "smartfilter_stock.h"
 extern int __fxstat64(int,int,struct stat64 *);
@@ -55,6 +56,7 @@ static int fps_limit_requested=-1;
 static int mailbox_only_requested;
 #ifdef NX_SFR_SESSION
 static int session_requested=-1,calltrace_requested=-1;
+static unsigned settle_requested=120;
 static unsigned still_neon_available(void) {
     /* Old camera libc has no getauxval. Never probe with an instruction
      * in the camera process. An unreadable vector keeps the scalar path. */
@@ -460,7 +462,7 @@ static void status(unsigned pid,const char *command,int installed,const struct n
         "\"fps_limit\":%u,\"mail_seq\":%u,\"mail_consumed\":%u,\"mail_rejected\":%u,\"texture_fx\":%u,\"tex_frames\":%u,\"tex_failures\":%u,"
         "\"still_inserted\":%u,\"still_textured\":%u,\"still_skipped\":%u,\"still_errors\":%u,"
         "\"tex_geometry\":[%u,%u,%u],\"tex_compute_us\":[%u,%u],\"tex_publish_us\":[%u,%u,%u],"
-        "\"still_neon\":%u,\"still_plane_ms\":[%u,%u,%u],\"still_cache_ms\":[%u,%u],"
+        "\"capture_settle_ms\":%u,\"still_neon\":%u,\"still_plane_ms\":[%u,%u,%u],\"still_cache_ms\":[%u,%u],"
         STILL_ROWS_JSON "\"boot_id\":\"%s\","
         "\"capture_rebuild\":%u,\"capture_lock\":%u,\"capture_wake\":%u,\"session_mode\":%u,"
         "\"capture_clock\":%u,\"capture_backend\":%u,\"capture_handoff\":%u,\"capture_handoffs\":%u,"
@@ -498,7 +500,7 @@ static void status(unsigned pid,const char *command,int installed,const struct n
         s->ipcs.tex_width,s->ipcs.tex_height,s->ipcs.tex_stride,
         s->ipcs.tex_compute_us,s->ipcs.tex_compute_max_us,
         s->ipcs.tex_publishes,s->ipcs.tex_publish_us,s->ipcs.tex_publish_max_us,
-        c->still_neon,s->still_plane_calls,s->still_plane_total_ms,s->still_plane_max_ms,
+        c->capture_settle_ms?c->capture_settle_ms:120U,c->still_neon,s->still_plane_calls,s->still_plane_total_ms,s->still_plane_max_ms,
         s->still_cache_total_ms,s->still_cache_max_ms,rows,boot,
         !(c->capture_legacy&NX_SFR_LEGACY_REBUILD),!(c->capture_legacy&NX_IPS_LEGACY_LOCK),
         !(c->capture_legacy&NX_IPS_LEGACY_WAKE),c->session_mode,
@@ -700,7 +702,7 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
     if(!live.refresh_pending&&!live.refresh_queued&&
        cfg->generation==live.synced_generation&&cfg->generation==live.bridge.stats.applied_generation&&
        !live.mail.seq&&!strcmp(cfg->look_id,look)&&cfg->strength==strength&&cfg->fx==fx&&resident_fps==(fps?fps:30U)&&
-       !memcmp(cfg->table,table_words,sizeof cfg->table)) {
+       cfg->capture_settle_ms==settle_requested&&!memcmp(cfg->table,table_words,sizeof cfg->table)) {
         fprintf(stderr,"Hot transaction: skipped elapsed_ms=%llu generation=%u stop_windows=0 "
                 "reason=latest-request-already-applied.\n",now_ms()-started,cfg->generation);
         return 0;
@@ -716,6 +718,7 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
     struct nx_sfr_mailbox mail; memset(&mail,0,sizeof mail);
     /* seq carries the target generation: the single word published last. */
     mail.seq=generation; mail.generation=generation; mail.strength=strength; mail.fps_limit=fps; mail.fx=fx;
+    mail.capture_settle_ms=settle_requested;
     snprintf(mail.look_id,sizeof mail.look_id,"%s",look);
     memcpy(mail.table,table_words,sizeof mail.table);
     const unsigned char *hashed=(const unsigned char *)&mail.generation;
@@ -771,6 +774,7 @@ static int hot_transaction(unsigned pid,struct target *t,const char *path,
         int fps_ready=!want_fps||(!live.refresh_queued&&!live.refresh_pending&&live.active_sensor_fps==want_fps);
         if(generation_ready&&fps_ready) {
             cfg->generation=generation; cfg->strength=strength; cfg->fps_limit=fps; cfg->fx=fx;
+            cfg->capture_settle_ms=settle_requested;
             cfg->enabled=1; cfg->insert_enabled=1;
             strcpy(cfg->look_id,look); memcpy(cfg->table,table_words,sizeof cfg->table);
             *runtime=live;
@@ -895,6 +899,9 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
 #ifdef NX_SFR_SESSION
         const char *tex_root=getenv("NX300M_MOD_SOURCE_ROOT");
         if(!tex_root||!*tex_root) tex_root=fixture?"/perf":"/mnt/mmc/nx300m-mod";
+        struct nx_perf_tuning tuning;
+        nx_perf_load(&tuning,tex_root);
+        settle_requested=tuning.capture_settle_ms;
         int tex_on=nx_tex_enabled(tex_root);
         const char *tex_env=getenv("NX300M_TEXTURE_PREVIEW");
         if(tex_env) {
@@ -1185,6 +1192,9 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     /* The hot-apply fallback commits exactly like apply: a not-eligible hot
      * request is still a real LUT request, never a stock/disable one. */
     int applying=!strcmp(command,"apply")||!strcmp(command,"hot-apply");
+#ifdef NX_SFR_SESSION
+    if(applying||texture_cmd||!has_state) cfg.capture_settle_ms=settle_requested;
+#endif
     if(texture_cmd) {
         /* Texture-only sync: preserve the resident preview profile/table/
          * strength/probe mode and change only fx + generation. */

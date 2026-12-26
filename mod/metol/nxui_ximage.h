@@ -399,7 +399,12 @@ static int nx_cpu_corner_inset(int radius,int row,int height) {
     while(dx*dx+dy_squared>=rr)--dx;
     return radius-1-dx;
 }
-static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, struct nk_color c) {
+static uint32_t nx_cpu_blend_word(uint32_t dst,struct nk_color c,int translucent);
+/* Whole clipped rect known to lie over one pure background word (freshly
+ * cleared damage rows): blend once and store the same word in every row.
+ * Other cases keep the exact per-pixel loop below. */
+struct nx_cpu_solid_bg { int top; uint32_t word; };
+static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, struct nk_color c, const struct nx_cpu_solid_bg *solid) {
     int r = NK_MIN(round, NK_MIN(w/2, h/2));
     if (!c.a) return;
     int top = NK_MAX(y, s->top), bottom = NK_MIN(y+h, s->bottom);
@@ -408,6 +413,16 @@ static void nx_cpu_rect(XSurface *s, int x, int y, int w, int h, int round, stru
     unsigned a=c.a, inv=255u-a;
     unsigned src_r=c.r*a, src_g=c.g*a, src_b=c.b*a;
     uint32_t opaque_color = 0xff000000u|((uint32_t)c.r<<16)|((uint32_t)c.g<<8)|c.b;
+    if (solid && a != 255u && top >= solid->top) {
+        uint32_t word=nx_cpu_blend_word(solid->word,c,s->translucent);
+        for (int j=top; j<bottom; j++) {
+            int inset=nx_cpu_corner_inset(r,j-y,h);
+            int first=NK_MAX(left,x+inset),last=NK_MIN(right,x+w-inset);
+            uint32_t *row = s->pixels + (size_t)j*s->w;
+            for (int i=first; i<last; i++) row[i]=word;
+        }
+        return;
+    }
     unsigned src_a=s->translucent?a:255u;
     uint32_t empty_color=(src_a<<24)|(nx_div255_round(src_r)<<16)|
         (nx_div255_round(src_g)<<8)|nx_div255_round(src_b);
@@ -474,18 +489,18 @@ static int nx_cpu_invisible(const struct nk_command *cmd) {
     default: return 0;
     }
 }
-static void nx_cpu_rounded_stroke(XSurface *s,const struct nk_command_rect *c) {
+static void nx_cpu_rounded_stroke(XSurface *s,const struct nk_command_rect *c,const struct nx_cpu_solid_bg *solid) {
     int n=c->line_thickness;
     int radius=NK_MIN(c->rounding,NK_MIN(c->w/2,c->h/2));
     for(int y=NK_MAX(c->y,s->top);y<NK_MIN(c->y+c->h,s->bottom);y++){
         int row=y-c->y;
         int outer=nx_cpu_corner_inset(radius,row,c->h);
         if(row<n||row>=c->h-n||c->w<=2*n){
-            nx_cpu_rect(s,c->x+outer,y,c->w-2*outer,1,0,c->color);
+            nx_cpu_rect(s,c->x+outer,y,c->w-2*outer,1,0,c->color,solid);
         }else{
             int inner=n+nx_cpu_corner_inset(NK_MAX(radius-n,0),row-n,c->h-2*n);
-            nx_cpu_rect(s,c->x+outer,y,inner-outer,1,0,c->color);
-            nx_cpu_rect(s,c->x+c->w-inner,y,inner-outer,1,0,c->color);
+            nx_cpu_rect(s,c->x+outer,y,inner-outer,1,0,c->color,solid);
+            nx_cpu_rect(s,c->x+c->w-inner,y,inner-outer,1,0,c->color,solid);
         }
     }
 }
@@ -493,7 +508,7 @@ static void nx_cpu_line(XSurface *s, int x, int y, int ex, int ey, int thickness
     int dx=abs(ex-x), sx=x<ex?1:-1, dy=-abs(ey-y), sy=y<ey?1:-1, err=dx+dy;
     int size=NK_MAX(thickness,1);
     for (;;) {
-        nx_cpu_rect(s,x-size/2,y-size/2,size,size,0,c);
+        nx_cpu_rect(s,x-size/2,y-size/2,size,size,0,c,NULL);
         if (x==ex && y==ey) break;
         int e=2*err;
         if (e>=dy) {err+=dy;x+=sx;} if (e<=dx) {err+=dx;y+=sy;}
@@ -976,6 +991,7 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         /* Consecutive backdrop ramps can share the row-fill path below
          * the last painted row. Overlaps still need destination blending. */
         int fresh_top=dmg.top;
+        struct nx_cpu_solid_bg solid={fresh_top,background};
         /* A multi-box diff has a complete retained list in drawing order.
          * Use the measured ink bounds to avoid decoding off-box text again. */
         size_t record_offset=0;
@@ -997,7 +1013,7 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
         case NK_COMMAND_RECT_FILLED: {
             const struct nk_command_rect_filled *c=(const void *)cmd;
             if(c->x>=s->right||c->x+c->w<=s->left||c->y>=s->bottom||c->y+c->h<=s->top) break;
-            nx_cpu_rect(s,c->x,c->y,c->w,c->h,c->rounding,c->color);
+            nx_cpu_rect(s,c->x,c->y,c->w,c->h,c->rounding,c->color,&solid);
         } break;
         case NK_COMMAND_RECT_MULTI_COLOR: {
             const struct nk_command_rect_multi_color *c=(const void *)cmd;
@@ -1010,17 +1026,18 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
             for(int j=top;j<bottom;j++){
                 tint.a=(nk_byte)(c->left.a+delta*(j-c->y)/span);
                 if(j>=fresh_top)nx_cpu_row_fill(s,j,first,last,tint,background);
-                else nx_cpu_rect(s,c->x,j,c->w,1,0,tint);
+                else nx_cpu_rect(s,c->x,j,c->w,1,0,tint,NULL);
             }
             fresh_top=NK_MAX(fresh_top,bottom);
+            solid.top=fresh_top;
         } break;
         case NK_COMMAND_RECT: {
             const struct nk_command_rect *c=(const void *)cmd;
             if(c->x>=s->right||c->x+c->w<=s->left||c->y>=s->bottom||c->y+c->h<=s->top) break;
-            if(rounded_strokes&&c->rounding){nx_cpu_rounded_stroke(s,c);break;}
+            if(rounded_strokes&&c->rounding){nx_cpu_rounded_stroke(s,c,&solid);break;}
             int n=c->line_thickness;
-            nx_cpu_rect(s,c->x,c->y,c->w,n,0,c->color);nx_cpu_rect(s,c->x,c->y+c->h-n,c->w,n,0,c->color);
-            nx_cpu_rect(s,c->x,c->y,n,c->h,0,c->color);nx_cpu_rect(s,c->x+c->w-n,c->y,n,c->h,0,c->color);
+            nx_cpu_rect(s,c->x,c->y,c->w,n,0,c->color,NULL);nx_cpu_rect(s,c->x,c->y+c->h-n,c->w,n,0,c->color,NULL);
+            nx_cpu_rect(s,c->x,c->y,n,c->h,0,c->color,NULL);nx_cpu_rect(s,c->x+c->w-n,c->y,n,c->h,0,c->color,NULL);
         } break;
         case NK_COMMAND_LINE: {
             const struct nk_command_line *c=(const void *)cmd;
@@ -1050,13 +1067,14 @@ static void nx_cpu_render(Drawable target,struct nk_color clear,int rounded_stro
              * box rounded by half its side is the same disc and reuses the
              * tested clipping/translucent blend path. */
             const struct nk_command_circle_filled *c=(const void *)cmd;
-            nx_cpu_rect(s,c->x,c->y,c->w,c->h,NK_MIN(c->w,c->h)/2,c->color);
+            nx_cpu_rect(s,c->x,c->y,c->w,c->h,NK_MIN(c->w,c->h)/2,c->color,&solid);
         } break;
         default:
             fprintf(stderr,"PANEL_PRESENT unsupported_command=%d\n",cmd->type);s->present_failed=1;break;
         }
         if(cmd->type!=NK_COMMAND_NOP&&cmd->type!=NK_COMMAND_SCISSOR&&
            cmd->type!=NK_COMMAND_RECT_MULTI_COLOR&&!nx_cpu_invisible(cmd))fresh_top=dmg.bottom;
+        solid.top=fresh_top;
         }
     }
     nk_clear(&xlib.ctx);

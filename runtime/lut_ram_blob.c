@@ -44,6 +44,8 @@ struct file_stamp {
     u32 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
     unsigned long long inode;
 };
+typedef char config_size_check[sizeof(struct nx_lut_ram_config)==212?1:-1];
+typedef char config_tail_check[__builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll)==196?1:-1];
 typedef char stamp_size_check[sizeof(struct file_stamp)==104?1:-1];
 typedef char stamp_size_offset_check[__builtin_offsetof(struct file_stamp,size)==48?1:-1];
 typedef char stamp_mtime_offset_check[__builtin_offsetof(struct file_stamp,mtime)==80?1:-1];
@@ -85,17 +87,18 @@ struct publish_cache {
 };
 /* Same ownership rule as the table and selection caches: one slot per slot. */
 static struct publish_cache publish_caches[SLOTS];
-/* Short-period control-file throttles.  These live outside struct context so
- * the loader-visible context stride stays unchanged.  Only steady-state cache
- * hits skip the periodic access/stat syscalls; a failed or changed check
- * clears the affected cache immediately so an invalid entry is never served. */
-enum { THROTTLE_PERIOD_MS = 500U };
+/* Short-period control-file state.  These live outside struct context so
+ * the loader-visible context stride stays unchanged.  Event mode (poll=0)
+ * skips selection/trace/status metadata and periodic status refresh on a
+ * stable staged hit; stage changes and errors still revalidate immediately. */
+enum { THROTTLE_FALLBACK_MS = 500U };
 struct throttle_state {
     u32 now_valid, now_ms, now_sec;
     u32 selection_checked, selection_ms;
     u32 publish_checked, publish_ms;
     u32 trace_checked, trace_ms, trace_enabled;
     u32 stage_known, stage_present, stage_changed, stage_ready;
+    u32 sd_checked, sd_ms, sd_due, time_bad;
     struct file_stamp stage_stamp;
 };
 static struct throttle_state throttles[SLOTS];
@@ -151,8 +154,28 @@ static int monotonic_ms(u32 *ms,u32 *sec) {
     if(sec) *sec=ts[0];
     return 1;
 }
-static int throttle_due(u32 have_now,u32 now,u32 checked,u32 last) {
-    return !have_now || !checked || (u32)(now-last)>=THROTTLE_PERIOD_MS;
+/* A shorter configuration means a pre-tail layout (196/200 bytes).  Do not
+ * read the tail fields then; preserve the legacy 1/500/1/1 behavior. */
+static int legacy_config(void) {
+    return nx_lut_ram_config.size!=sizeof(struct nx_lut_ram_config);
+}
+static int tuning_poll(void) {
+    return legacy_config()?1:(nx_lut_ram_config.lut_steady_poll!=0);
+}
+static u32 tuning_throttle(void) {
+    if(legacy_config()) return THROTTLE_FALLBACK_MS;
+    u32 period=nx_lut_ram_config.lut_throttle_ms;
+    return period?period:THROTTLE_FALLBACK_MS;
+}
+static u32 tuning_sd_sec(void) {
+    return legacy_config()?1U:nx_lut_ram_config.lut_sd_check_sec;
+}
+static int tuning_status_periodic(void) {
+    return legacy_config()?1:(nx_lut_ram_config.lut_status_periodic!=0);
+}
+static u32 throttle_period(void) { return tuning_throttle(); }
+static int throttle_due(u32 have_now,u32 now,u32 checked,u32 last,u32 period) {
+    return !have_now || !checked || (u32)(now-last)>=period;
 }
 static int staged_steady(struct context *s) {
     struct throttle_state *t=&throttles[s-contexts];
@@ -161,7 +184,10 @@ static int staged_steady(struct context *s) {
 }
 static int trace_enabled_slot(struct context *s,u32 have_now,u32 now_ms) {
     struct throttle_state *t=&throttles[s-contexts];
-    if(throttle_due(have_now,now_ms,t->trace_checked,t->trace_ms)) {
+    int poll=tuning_poll();
+    if(!staged_steady(s) || t->time_bad || t->stage_changed ||
+       !selection_caches[s-contexts].valid ||
+       (poll && throttle_due(have_now,now_ms,t->trace_checked,t->trace_ms,throttle_period()))) {
         t->trace_enabled=(u32)tracing();
         t->trace_ms=now_ms;
         t->trace_checked=have_now;
@@ -257,11 +283,14 @@ static void selection(struct context *s) {
     cache->hit=0;
     s->active=0;s->generation=0;s->strength=100;s->forwarded=0;s->composed=0;s->path[0]=0;
     /* A valid selection identity may skip the stat only on the staged steady
-     * path while the staged table file identity is unchanged.  The engine
-     * renames selection and then replaces/deletes the stage table; a stage
-     * change forces this check so a color switch never waits for the TTL. */
+     * path while the staged table file identity is unchanged.  Event mode
+     * skips steady polling entirely; poll=1 uses the configured period.
+     * A stage change/deletion or missing clock forces immediate revalidation. */
     if(cache->valid && staged_steady(s) && !th->stage_changed &&
-       !throttle_due(th->now_valid,th->now_ms,th->selection_checked,th->selection_ms)) {
+       (tuning_poll()
+          ? (th->now_valid && !throttle_due(th->now_valid,th->now_ms,th->selection_checked,
+                                           th->selection_ms,throttle_period()))
+          : !th->time_bad)) {
         cache->hit=1;
         s->active=1;s->generation=cache->generation;s->strength=cache->strength;
         append(s->path,cache->path);return;
@@ -380,21 +409,11 @@ static int load_table(struct context *s,int stock) {
     }
     int staged=(int)th->stage_present;
     const struct file_stamp *stage=&th->stage_stamp;
-    /* Reuse the one monotonic timestamp read at Update entry on the staged
-     * steady path; the first staged load still reads the clock here. */
-    unsigned now=0;
-    if(staged) {
-        if(th->now_valid) now=th->now_sec;
-        else {
-            u32 ms;
-            if(!monotonic_ms(&ms,&now)) now=0;
-        }
-    }
-    /* The engine stages managed selections in /var/run. The selection
-     * stamp and stage stamp must both match before skipping card metadata.
-     * Recheck once per monotonic second for an in-place edit or remount
-     * outside the engine. Unstaged selections keep immediate validation. */
-    if(now && cache->valid && cache->staged && cache->checked==now &&
+    unsigned now=th->now_valid?th->now_sec:0;
+    /* Staged steady hit: after the single Update-entry stage stat, reuse the
+     * validated table cache while no SD check is due.  Event mode still
+     * revalidates immediately when the stage stamp changed or disappeared. */
+    if(staged && !th->time_bad && !th->sd_due && cache->valid && cache->staged &&
        selection_caches[s-contexts].hit && cache->generation==s->generation &&
        cache->branch==s->source_branch && same_stamp(&cache->stage_stamp,stage)) {
         cache->hit=1;s->loaded_slot=slot;s->composed=cache->composed;return 1;
@@ -415,6 +434,7 @@ static int load_table(struct context *s,int stock) {
             rc=file_stamp(path,&before);
         } else s->composed=1;
     } else rc=file_stamp(path,&before);
+    if(!rc) { th->sd_checked=th->now_valid; th->sd_ms=th->now_ms; }
     /* Path + stamp fully identify the table contents: a selection write that
      * only bumps the generation (every engine stage does) must not force a
      * synchronous card read of unchanged bytes inside the capture callback. */
@@ -461,21 +481,33 @@ static int publish_needed(struct context *s) {
     struct publish_cache *cache=&publish_caches[s-contexts];
     struct throttle_state *th=&throttles[s-contexts];
     int staged=s->active&&s->strength&&table_caches[s-contexts][s->loaded_slot].staged;
-    unsigned refresh=staged ? PUBLISH_STAGED_UPDATES : PUBLISH_REFRESH_UPDATES;
     if(cache->valid && cache->generation==s->generation && cache->strength==s->strength &&
-       cache->active==s->active && cache->composed==s->composed && equal(cache->path,s->path) &&
-       s->stat_updates-cache->updates<refresh) {
-        /* State changes and bounded refreshes bypass the throttle; only an
-         * unchanged staged steady state may skip the status identity check. */
-        if(staged &&
-           !throttle_due(th->now_valid,th->now_ms,th->publish_checked,th->publish_ms)) {
-            ++cache->skips; return 0;
+       cache->active==s->active && cache->composed==s->composed && equal(cache->path,s->path)) {
+        if(staged) {
+            int poll=tuning_poll();
+            int refresh=tuning_status_periodic() &&
+                s->stat_updates-cache->updates>=PUBLISH_STAGED_UPDATES;
+            if(refresh) return 1;
+            if(!poll && !th->time_bad) {
+                ++cache->skips; return 0;
+            }
+            if(poll &&
+               !throttle_due(th->now_valid,th->now_ms,th->publish_checked,th->publish_ms,
+                             throttle_period())) {
+                ++cache->skips; return 0;
+            }
+            /* Only an exact match with the file this hook last wrote may skip:
+             * removal or an independent replacement changes inode/mtime/ctime. */
+            if(!file_stamp("/var/run/nx300m-lut-status.json",&stamp)&&
+               same_stamp(&cache->stamp,&stamp)) {
+                th->publish_ms=th->now_ms;th->publish_checked=th->now_valid;
+                ++cache->skips; return 0;
+            }
+            return 1;
         }
-        /* Only an exact match with the file this hook last wrote may skip:
-         * removal or an independent replacement changes inode/mtime/ctime. */
-        if(!file_stamp("/var/run/nx300m-lut-status.json",&stamp)&&
+        if((!tuning_status_periodic() || s->stat_updates-cache->updates<PUBLISH_REFRESH_UPDATES) &&
+           !file_stamp("/var/run/nx300m-lut-status.json",&stamp)&&
            same_stamp(&cache->stamp,&stamp)) {
-            th->publish_ms=th->now_ms;th->publish_checked=th->now_valid;
             ++cache->skips; return 0;
         }
     }
@@ -560,6 +592,8 @@ void nx_lut_ram_update(void *self,void *params) {
     int steady=staged_steady(s);
     th->stage_ready=0;
     th->stage_changed=0;
+    th->sd_due=0;
+    th->time_bad=0;
     if(steady) {
         struct file_stamp stage;
         int stage_present=!file_stamp(NX_LUT_RAM_STAGE_PATH,&stage);
@@ -569,9 +603,18 @@ void nx_lut_ram_update(void *self,void *params) {
         th->stage_changed=(u32)stage_changed;th->stage_ready=1;
         if(stage_present) save_stamp(&th->stage_stamp,&stage);
     }
-    u32 now_ms=0,now_sec=0;
-    u32 have_now=steady ? (u32)monotonic_ms(&now_ms,&now_sec) : 0;
+    u32 now_ms=0,now_sec=0,have_now=0;
+    /* Event mode (steady_poll=0) never reads the clock or checks SD on a
+     * stable staged hit.  Polling mode owns both cadences. */
+    int timed=steady && tuning_poll();
+    if(timed) have_now=(u32)monotonic_ms(&now_ms,&now_sec);
     th->now_ms=now_ms;th->now_sec=now_sec;th->now_valid=have_now;
+    th->time_bad=(u32)(timed && !have_now);
+    if(timed) {
+        unsigned sec=tuning_sd_sec();
+        th->sd_due=(u32)(th->time_bad || (sec && (!th->sd_checked ||
+            (u32)(now_ms-th->sd_ms)>=sec*1000U)));
+    }
     selection(s);
     table_caches[s-contexts][0].hit=0;
     table_caches[s-contexts][1].hit=0;

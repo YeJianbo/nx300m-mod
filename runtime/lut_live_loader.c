@@ -34,6 +34,7 @@
 #include "lut_ram_blob.h"
 #include "lut_live_stock.h"
 #include "lut_ram_blob_build.h"
+#include "perf_tuning.h"
 
 extern int __fxstat64(int, int, struct stat64 *);
 extern unsigned long long old_strtoull(const char *,char **,int) __asm__("strtoull");
@@ -120,7 +121,8 @@ static int read_blob(const char *path,unsigned char **bytes,struct nx_lut_ram_he
     if(ok)ok=h->magic==NX_LUT_RAM_MAGIC&&h->abi==NX_LUT_RAM_ABI&&(known||h->reserved[3]==NX_LUT_BLOB_BUILD)&&h->blob_size==(unsigned)st.st_size&&h->data_offset>=4096&&
         h->data_offset%4096==0&&h->data_offset<=h->blob_size&&h->code_size==h->data_offset&&h->data_size>0&&
         h->data_size==h->blob_size-h->data_offset&&h->config_size<=h->data_size&&
-        (h->config_size==sizeof(struct nx_lut_ram_config)||(known&&h->config_size==200))&&h->config_offset>=h->data_offset&&h->config_offset%4==0&&
+        (h->config_size==sizeof(struct nx_lut_ram_config)||
+         (known&&(h->config_size==196U||h->config_size==200U)))&&h->config_offset>=h->data_offset&&h->config_offset%4==0&&
         h->config_offset<=h->blob_size-h->config_size&&h->update_entry>=64&&h->update_entry<h->code_size&&
         h->ipcs_entry>=64&&h->ipcs_entry<h->code_size&&!(h->update_entry%4)&&!(h->ipcs_entry%4)&&
         h->reserved[0]>=h->data_offset&&h->reserved[1]>=4&&h->reserved[1]%4==0&&h->reserved[2]>0&&h->reserved[2]<=32&&
@@ -159,7 +161,36 @@ static int reusable_image(int mem,const struct live_state *s,const struct nx_lut
     if(!code||!data||code->inode||data->inode||strcmp(code->perm,"r-xp")||strcmp(data->perm,"rw-p")||
        !bytes_match(mem,s->region,blob,h->code_size)||!read_exact(mem,cfg,sizeof *cfg,s->config)||cfg->enabled>1)return 0;
     struct nx_lut_ram_config want=*expected;want.enabled=cfg->enabled;
-    return !memcmp(cfg,&want,sizeof want);
+    /* The 196-byte V1 prefix identifies the installed image; the 16-byte
+     * tuning tail may be updated independently after this validation. */
+    return !memcmp(cfg,&want,__builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll));
+}
+static int config_tail_matches(int mem,uint32_t address,const struct nx_lut_ram_config *prefix,
+                               const unsigned char *tail) {
+    struct nx_lut_ram_config got;
+    unsigned off=__builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll);
+    unsigned bytes=(unsigned)sizeof got-off;
+    return read_exact(mem,&got,sizeof got,address) &&
+        !memcmp(&got,prefix,off) && !memcmp((const unsigned char *)&got+off,tail,bytes);
+}
+/* Change only the tuning tail in an already validated resident image.  A
+ * partial write or readback mismatch restores the old tail; -1 means rollback
+ * itself failed and the transaction is poisoned. */
+static int rewrite_config_tail(unsigned pid,int mem,const struct live_state *s,
+                               const struct nx_lut_ram_config *installed,
+                               const struct nx_lut_ram_config *target,int *changed) {
+    unsigned off=__builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll);
+    unsigned bytes=(unsigned)sizeof(struct nx_lut_ram_config)-off;
+    const unsigned char *old=(const unsigned char *)installed+off;
+    const unsigned char *neu=(const unsigned char *)target+off;
+    *changed=0;
+    if(!memcmp(old,neu,bytes)) return 1;
+    if(!cover(s->config+off,bytes,1,0)) return 0;
+    int wrote=poke(pid,s->config+off,neu,bytes);
+    if(wrote && config_tail_matches(mem,s->config,installed,neu)) { *changed=1; return 1; }
+    if(!poke(pid,s->config+off,old,bytes) ||
+       !config_tail_matches(mem,s->config,installed,old)) return -1;
+    return 0;
 }
 static const char *marker_names[]={"nx300m-lut-ram-hook","nx300m-lut-hook","nx300m-lut-strength"};
 static void clear_markers(unsigned pid) {
@@ -223,6 +254,15 @@ static int refresh_admitted_image(struct image *im,const struct mapping *expecte
 static int mutate(unsigned pid,const char *command,const char *blob_path,const char *root,int fixture) {
     char path[128];if(!state_path(pid,path,sizeof path)){fprintf(stderr,"State directory must be tmpfs/ramfs; no target changed.\n");return 3;}
     struct live_state state;memset(&state,0,sizeof state);
+    struct nx_perf_tuning tuning={0};
+    if(root){
+        nx_perf_load(&tuning,root);
+        const char *compat=getenv("NX_LUT_COMPAT_POLL");
+        if(compat&&!strcmp(compat,"1")){
+            tuning.lut_steady_poll=1;tuning.lut_throttle_ms=500;
+            tuning.lut_sd_check_sec=1;tuning.lut_status_periodic=1;
+        }
+    }
     int known=!strcmp(command,"restore-known"),restoring=!strcmp(command,"restore")||known,existing=0;
     if(!known&&(restoring||access(path,F_OK)==0)){
         if(!read_state(path,pid,&state)){
@@ -234,6 +274,7 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
     const char *stage="process-identity";
     uint32_t owned_region=0,owned_size=0;
     int mapping_reused=0,already_installed=0,reuse_enabled=0,restore_not_started=0;
+    int config_tail_changed=0;unsigned char config_tail_old[16];
     uint32_t restore_prev_a=0,restore_prev_b=0,restore_cache=0;int restore_attempted=0;
     struct image iq={0},udd={0},libc={0};iq.fd=udd.fd=libc.fd=-1;
     struct stopped *main_thread=NULL;
@@ -304,11 +345,11 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
         uint32_t region=a>=header.update_entry?a-header.update_entry:0;
         struct mapping *rx=region?cover(region,header.code_size,0,1):NULL;
         struct mapping *rw=region&&region<=UINT32_MAX-header.blob_size?cover(region+header.data_offset,header.data_size,1,0):NULL;
-        struct nx_lut_ram_config resident;
+        struct nx_lut_ram_config resident;memset(&resident,0,sizeof resident);
         int match=region&&region%4096==0&&rx&&rw&&!rx->inode&&!rw->inode&&
             !strcmp(rx->perm,"r-xp")&&!strcmp(rw->perm,"rw-p")&&b==region+header.ipcs_entry&&
             bytes_match(mem,region,saved,header.code_size)&&
-            read_exact(mem,&resident,sizeof resident,region+header.config_offset)&&
+            read_exact(mem,&resident,header.config_size,region+header.config_offset)&&
             resident.abi==NX_LUT_RAM_ABI&&resident.size==header.config_size&&resident.enabled<=1&&
             resident.original_update==iq.bias+0x350dc0&&resident.original_reset==iq.bias+0x350e0c&&
             resident.original_ipcs==udd.bias+0x955c8&&resident.lut_vptr==iq.bias+0x3bfd08&&
@@ -346,19 +387,47 @@ static int mutate(unsigned pid,const char *command,const char *blob_path,const c
     struct nx_lut_ram_config cfg;memset(&cfg,0,sizeof cfg);cfg.abi=1;cfg.size=sizeof cfg;
     cfg.original_update=iq.bias+0x350dc0;cfg.original_reset=iq.bias+0x350e0c;cfg.original_ipcs=udd.bias+0x955c8;
     cfg.lut_vptr=iq.bias+0x3bfd08;cfg.factory_red=iq.bias+STOCK_FACTORY_RED;cfg.enabled=1;strcpy(cfg.root,root);
+    cfg.lut_steady_poll=tuning.lut_steady_poll;cfg.lut_throttle_ms=tuning.lut_throttle_ms;
+    cfg.lut_sd_check_sec=tuning.lut_sd_check_sec;cfg.lut_status_periodic=tuning.lut_status_periodic;
     if(existing){
         stage="existing-RAM-image-admission";struct nx_lut_ram_config installed;
         int same=reusable_image(mem,&state,&h,blob,&cfg,start,iq.bias,udd.bias,&installed);
         free(blob);blob=NULL;
         if(!same){fprintf(stderr,"Existing RAM image, identity, root or code differs; validated restore required before upgrade.\n");rc=7;goto done;}
         mapping_reused=1;
-        if(a==state.update&&b==state.ipcs&&installed.enabled==1){already_installed=1;rc=0;goto done;}
+        if(a==state.update&&b==state.ipcs&&installed.enabled==1){
+            int tail_changed=0;
+            int tail_rc=rewrite_config_tail(pid,mem,&state,&installed,&cfg,&tail_changed);
+            if(tail_rc<0){
+                fprintf(stderr,"Config tail rollback failed; restore required.\n");
+                stage="config-tail-update";transaction_poisoned=1;goto done;
+            }
+            if(!tail_rc){
+                fprintf(stderr,"Config tail update failed; previous installed tuning retained.\n");
+                stage="config-tail-update";goto done;
+            }
+            already_installed=1;rc=0;goto done;
+        }
         if(a!=iq.bias+0x350dc0||!stock_writer_slot(mem,&iq,&udd,b)||installed.enabled!=0){
             fprintf(stderr,"Existing hooks are not fully installed or fully restored/disabled; refusing reapply.\n");goto done;}
         for(unsigned i=0;i<state.count;i++){uint32_t tid;
             if(!read_exact(mem,&tid,4,state.contexts+i*state.stride))goto done;
             if(tid){fprintf(stderr,"Existing RAM contexts have not drained; retry apply after restore.\n");rc=4;goto done;}}
-        stage="existing-RAM-reenable";uint32_t enabled=1,actual;
+        stage="existing-RAM-reenable";
+        memcpy(config_tail_old,(const unsigned char *)&installed+
+               __builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll),sizeof config_tail_old);
+        int tail_changed=0;
+        int tail_rc=rewrite_config_tail(pid,mem,&state,&installed,&cfg,&tail_changed);
+        if(tail_rc<0){
+            fprintf(stderr,"Config tail rollback failed; restore required.\n");
+            transaction_poisoned=1;goto done;
+        }
+        if(!tail_rc){
+            fprintf(stderr,"Config tail update failed; previous installed tuning retained.\n");
+            goto done;
+        }
+        config_tail_changed=tail_changed;
+        uint32_t enabled=1,actual;
         if(abort_requested||!poke(pid,state.config+28,&enabled,4))goto done;
         reuse_enabled=1;
         if(!read_exact(mem,&actual,4,state.config+28)||actual!=enabled)goto done;
@@ -428,6 +497,13 @@ done:
         else patched=0;}
     if(rc&&reuse_enabled){uint32_t disabled=0,actual;
         if(!poke(pid,state.config+28,&disabled,4)||!read_exact(mem,&actual,4,state.config+28)||actual)transaction_poisoned=1;}
+    if(rc&&config_tail_changed){unsigned char tail[16];unsigned off=
+        __builtin_offsetof(struct nx_lut_ram_config,lut_steady_poll);
+        if(!cover(state.config+off,sizeof config_tail_old,1,0)||
+           !poke(pid,state.config+off,config_tail_old,sizeof config_tail_old)||
+           !read_exact(mem,tail,sizeof tail,state.config+off)||
+           memcmp(tail,config_tail_old,sizeof tail))transaction_poisoned=1;
+        else config_tail_changed=0;}
     if(rc&&owned_region&&!patched&&!transaction_poisoned){uint32_t args[6]={owned_region,owned_size,0,0,0,0},value=0;
         int unmapped=remote_syscall(main_thread,libc.bias+STOCK_SVC,91,args,&value);
         if(unmapped&&!kernel_error(value)){
@@ -514,13 +590,15 @@ static int inspect(unsigned pid) {
             struct live_state s;int fd=open(saved,O_RDONLY|O_CLOEXEC);int got=fd>=0&&read(fd,&s,sizeof s)==sizeof s;
             if(fd>=0)close(fd);
             unsigned long long start=0;for(unsigned i=0;i<nb;i++)if(before[i].tid==pid)start=before[i].start;
-            struct nx_lut_ram_header h;struct nx_lut_ram_config cfg;
+            struct nx_lut_ram_header h;struct nx_lut_ram_config cfg;memset(&cfg,0,sizeof cfg);
             if(got&&s.magic==NX_LUT_RAM_MAGIC&&s.abi==1&&s.pid==pid&&s.start==start&&s.iq==iq.bias&&s.udd==udd.bias&&
                cover(s.region,64,0,1)&&read_exact(mem,&h,sizeof h,s.region)&&h.magic==NX_LUT_RAM_MAGIC&&h.abi==1&&
                h.code_size==h.data_offset&&h.code_size%4096==0&&h.code_size<=s.length&&h.data_size<=s.length-h.data_offset&&
                cover(s.region,h.code_size,0,1)&&cover(s.region+h.data_offset,h.data_size,1,0)&&
-               s.config==s.region+h.config_offset&&h.config_size==sizeof cfg&&read_exact(mem,&cfg,sizeof cfg,s.config)&&
-               cfg.abi==1&&cfg.size==sizeof cfg&&cfg.original_update==iq.bias+0x350dc0&&cfg.original_reset==iq.bias+0x350e0c&&
+               s.config==s.region+h.config_offset&&
+               (h.config_size==sizeof cfg||h.config_size==196U||h.config_size==200U)&&
+               read_exact(mem,&cfg,h.config_size,s.config)&&
+               cfg.abi==1&&cfg.size==h.config_size&&cfg.original_update==iq.bias+0x350dc0&&cfg.original_reset==iq.bias+0x350e0c&&
                cfg.original_ipcs==udd.bias+0x955c8&&s.update==s.region+h.update_entry&&s.ipcs==s.region+h.ipcs_entry&&
                slot_update==s.update&&slot_lut==s.ipcs&&cfg.root[163]==0){
                 ram_hooks=1;FILE *f=fopen("/var/run/nx300m-lut-ram-hook","r");

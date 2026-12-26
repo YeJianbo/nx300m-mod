@@ -817,22 +817,19 @@ static int capture_settling(const struct nx_sfr_config *c,struct nx_sfr_runtime 
     unsigned hold=get(&s->capture_hold_ms);
     int enc_busy=capture_encode_busy(c);
     if(!hold&&!enc_busy) return 0;
-    /* While the encoder is busy the answer is "defer" regardless of elapsed
-     * time, so only an unstamped hold needs a clock read here. */
+    /* Encoding can outlast the B2Y lease. Start the quiet window on the
+     * first balanced sample, not at the beginning of a long encode. */
     if(enc_busy) {
-        if(!hold) {
-            unsigned t=session_ms();
-            put(&s->capture_hold_ms,t?t:1U);
-        }
+        if(hold!=~0U) put(&s->capture_hold_ms,~0U);
         __sync_fetch_and_add(&s->refresh_deferred,1);
         return 1;
     }
     unsigned now=session_ms();
     if(!now) now=1U;
-    if(!hold) { put(&s->capture_hold_ms,now); hold=now; }
+    if(hold==~0U) { put(&s->capture_hold_ms,now); hold=now; }
     unsigned elapsed=now-hold;
     if(elapsed>=2500U) { put(&s->capture_hold_ms,0); return 0; }
-    if(elapsed<120U) {
+    if(elapsed<(c->capture_settle_ms?c->capture_settle_ms:120U)) {
         __sync_fetch_and_add(&s->refresh_deferred,1);
         return 1;
     }
@@ -903,6 +900,7 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     int ok=generation&&generation>get(&c->generation)&&mail_snap.generation==generation&&
         mail_snap.checksum==hash&&mail_id_valid(mail_snap.look_id)&&mail_table_valid(mail_snap.table)&&
         mail_snap.strength<=100&&nx_tex_valid(mail_snap.fx)&&
+        mail_snap.capture_settle_ms>=20U&&mail_snap.capture_settle_ms<=1000U&&
         (mail_snap.fps_limit==0||mail_snap.fps_limit==30||mail_snap.fps_limit==45||mail_snap.fps_limit==60);
     if(!ok) { __sync_fetch_and_add(&s->mail_rejected,1); nx_sfr_mail_clear_if_same(&m->seq,generation); return; }
     /* Commit the validated snapshot, never a later live re-read: those bytes
@@ -913,6 +911,7 @@ static void mail_consume(struct nx_sfr_config *c,struct nx_sfr_runtime *s) {
     c->strength=mail_snap.strength;
     c->fps_limit=mail_snap.fps_limit;
     c->fx=mail_snap.fx;
+    c->capture_settle_ms=mail_snap.capture_settle_ms;
     c->enabled=1;
     c->insert_enabled=1;
     /* Keep the diagnostic ledger consistent with the consumed request: the

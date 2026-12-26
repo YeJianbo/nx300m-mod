@@ -653,6 +653,62 @@ static inline int dev_has_tune(const srw_develop_params *params) {
     return 0;
 }
 
+typedef struct {
+    float contrast, bright, shadows, highlights, sat;
+    float r_add, g_add, b_add;
+} dev_tune_vals;
+
+static inline void dev_tune_make(const srw_develop_params *params,
+                                 dev_tune_vals *t) {
+    t->contrast = 1.0f + 0.05f * (float)params->tune[SRW_TUNE_CONTRAST];
+    t->bright = 0.02f * (float)params->tune[SRW_TUNE_BRIGHTNESS];
+    t->shadows = 0.02f * (float)params->tune[SRW_TUNE_SHADOWS];
+    t->highlights = 0.02f * (float)params->tune[SRW_TUNE_HIGHLIGHTS];
+    t->sat = 1.0f + 0.05f * (float)params->tune[SRW_TUNE_SATURATION];
+    t->r_add = 0.01f * (float)params->tune[SRW_TUNE_TEMPERATURE] +
+               0.005f * (float)params->tune[SRW_TUNE_TINT];
+    t->g_add = -0.01f * (0.2126f - 0.0722f) / 0.7152f *
+                   (float)params->tune[SRW_TUNE_TEMPERATURE] -
+               0.005f * (0.2126f + 0.0722f) / 0.7152f *
+                   (float)params->tune[SRW_TUNE_TINT];
+    t->b_add = -0.01f * (float)params->tune[SRW_TUNE_TEMPERATURE] +
+               0.005f * (float)params->tune[SRW_TUNE_TINT];
+}
+
+/* Variant for row/batch callers that prepared the tune constants once. */
+static inline void grade_srgb_vals(const srw_develop_params *params,
+                                   const dev_node *nodes, float strength,
+                                   int any_tune, const dev_tune_vals *tv,
+                                   const float base[3], float display_rgb[3]) {
+    float rgb[3] = {base[0],base[1],base[2]};
+    int c;
+    if (params->bake && strength) {
+        uint8_t px[3];
+        for (c=0;c<3;c++) px[c]=(uint8_t)(clampf01(rgb[c])*255.f+0.5f);
+        bake_lut_apply(params->bake,px,1);
+        for (c=0;c<3;c++) rgb[c]=px[c]*(1.f/255.f);
+    } else if (params->lut_table && strength) {
+        float marked[3];
+        lut3d_sample(params->lut_table, nodes, rgb, marked);
+        for (c = 0; c < 3; c++)
+            rgb[c] = rgb[c] + (marked[c] - rgb[c]) * strength;
+    }
+    if (any_tune) {
+        float y = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        float low = (1.0f - y) * (1.0f - y), high = y * y;
+        float tone = (y - 0.5f) * tv->contrast +
+                     0.5f + tv->bright +
+                     tv->shadows * low +
+                     tv->highlights * high;
+        float sat = tv->sat;
+        for (c = 0; c < 3; c++) rgb[c] = tone + (rgb[c] - y) * sat;
+        rgb[0] += tv->r_add;
+        rgb[1] += tv->g_add;
+        rgb[2] += tv->b_add;
+    }
+    for (c = 0; c < 3; c++) display_rgb[c] = clampf01(rgb[c]);
+}
+
 static inline void grade_srgb(const srw_develop_params *params, const dev_node *nodes,
                               float strength, int any_tune,
                               const float base[3], float display_rgb[3]) {
@@ -1640,17 +1696,23 @@ typedef struct {
 
 static int dev_export_flush(dev_export_ctx *ctx);
 
-/* For bounded Y/Cb/Cr, VFP can round the original double product
- * directly using the current rounding mode, just like lrint. */
+/* Exact lrint((double)clampf01(v) * 255.0) for every float in [0,1],
+ * without double ops. For positive finite v < 1 the bits give
+ * v = M*2^(E-150); lrint(255*v) equals floor(255*v + 0.5) because the
+ * only tie (v=0.5) rounds up to the even 128. Keeping the product and
+ * rounding in 32 bits avoids the VFP double round-trip. */
 static inline uint8_t dev_byte(float v) {
-    double scaled = clampf01(v) * 255.0;
-#if defined(__arm__) && (__ARM_FP & 8) && defined(__GNUC__)
-    int rounded;
-    __asm__("vcvtr.s32.f64 %0, %P1" : "=t"(rounded) : "w"(scaled));
-    return (uint8_t)rounded;
-#else
-    return (uint8_t)lrint(scaled);
-#endif
+    uint32_t bits, e, m, t, s;
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    memcpy(&bits, &v, sizeof bits);
+    e = bits >> 23;
+    if (e < 118u) return 0;
+    m = (bits & 0x7fffffu) | 0x800000u;
+    t = 255u * m;
+    if (e == 118u) return (uint8_t)(t >> 31);
+    s = 150u - e;
+    return (uint8_t)((t >> s) + ((t >> (s - 1u)) & 1u));
 }
 
 static inline int dev_process_row(void *vctx, dev_stream *st, uint32_t ey,
@@ -1661,6 +1723,37 @@ static inline int dev_process_row(void *vctx, dev_stream *st, uint32_t ey,
     if (ey < ctx->crop_y || ey >= ctx->crop_y + ctx->crop_h) return 0;
     const float strength = (float)ctx->params->strength / 100.0f;
     const int any_tune = dev_has_tune(ctx->params);
+    dev_tune_vals tv;
+    if (any_tune) dev_tune_make(ctx->params, &tv);
+    const uint32_t tex = ctx->params->texture;
+    const int tex_on = nx_tex_active(tex);
+    const int tex_mist = (tex & 3u) && (tex & 60u);
+    const uint32_t grain_dx = ctx->grain_dx, grain_dy = ctx->grain_dy;
+    const uint32_t grain_shift = ctx->grain_shift;
+    const uint32_t tex_dx = ctx->tex_dx, tex_dy = ctx->tex_dy;
+    const uint32_t tex_seed = ctx->params->texture_seed;
+    const struct nx_tex_work *tex_map = ctx->params->texture_map;
+    int32_t odx = 0, ody = 0;
+    int osdx = 0, osdy = 0;
+    if (tex_on) {
+        switch (ctx->orientation) {
+        case 2: odx = (int32_t)ctx->eff_w - 1 - (int32_t)ctx->crop_x;
+                ody = (int32_t)ey; osdx = -1; osdy = 0; break;
+        case 3: odx = (int32_t)ctx->eff_w - 1 - (int32_t)ctx->crop_x;
+                ody = (int32_t)ctx->eff_h - 1 - (int32_t)ey; osdx = -1; osdy = 0; break;
+        case 4: odx = (int32_t)ctx->crop_x;
+                ody = (int32_t)ctx->eff_h - 1 - (int32_t)ey; osdx = 1; osdy = 0; break;
+        case 5: odx = (int32_t)ey; osdx = 0;
+                ody = (int32_t)ctx->crop_x; osdy = 1; break;
+        case 6: odx = (int32_t)ctx->eff_h - 1 - (int32_t)ey; osdx = 0;
+                ody = (int32_t)ctx->crop_x; osdy = 1; break;
+        case 7: odx = (int32_t)ctx->eff_h - 1 - (int32_t)ey; osdx = 0;
+                ody = (int32_t)ctx->eff_w - 1 - (int32_t)ctx->crop_x; osdy = -1; break;
+        case 8: odx = (int32_t)ey; osdx = 0;
+                ody = (int32_t)ctx->eff_w - 1 - (int32_t)ctx->crop_x; osdy = -1; break;
+        default: odx = (int32_t)ctx->crop_x; ody = (int32_t)ey; osdx = 1; osdy = 0; break;
+        }
+    }
     ry = ey - ctx->crop_y;
     for (lx = 0; lx < ctx->crop_w; lx++) {
         float lin[3], disp[3];
@@ -1673,29 +1766,27 @@ static inline int dev_process_row(void *vctx, dev_stream *st, uint32_t ey,
             const uint8_t *px=jpeg_rgb+(ctx->crop_x+lx)*3;
             for (int c=0;c<3;c++) rgb[c]=px[c]*(1.f/255.f);
         }
-        grade_srgb(ctx->params, ctx->nodes, strength, any_tune, rgb, disp);
+        grade_srgb_vals(ctx->params, ctx->nodes, strength, any_tune, &tv, rgb, disp);
         R = disp[0]; G = disp[1]; B = disp[2];
         Y = 0.299f * R + 0.587f * G + 0.114f * B;
         Cb = -0.168736f * R - 0.331264f * G + 0.5f * B;
         Cr = 0.5f * R - 0.418688f * G - 0.081312f * B;
         ctx->band_y[(size_t)ctx->filled * ctx->stride_y + lx] =
             dev_byte(Y);
-        if (nx_tex_active(ctx->params->texture)) {
-            uint32_t dx,dy;
-            orient_map(ctx->crop_x+lx,ey,ctx->eff_w,ctx->eff_h,ctx->orientation,&dx,&dy);
+        if (tex_on) {
+            uint32_t dx = (uint32_t)odx, dy = (uint32_t)ody;
             uint8_t *q=ctx->band_y+(size_t)ctx->filled*ctx->stride_y+lx;
             int warm;
-            uint32_t gx=ctx->grain_dx?(uint32_t)(((uint64_t)dx*ctx->grain_dx)>>16):dx;
-            uint32_t gy=ctx->grain_dy?(uint32_t)(((uint64_t)dy*ctx->grain_dy)>>16):dy;
-            if(ctx->grain_shift) { gx>>=ctx->grain_shift; gy>>=ctx->grain_shift; }
-            unsigned u=(dx*ctx->tex_dx)>>12,v=(dy*ctx->tex_dy)>>12;
-            *q=(uint8_t)nx_tex_pixel(ctx->params->texture,ctx->params->texture_map,
-                u,v,gx,gy,ctx->params->texture_seed,*q,&warm);
+            uint32_t gx=grain_dx?(uint32_t)(((uint64_t)dx*grain_dx)>>16):dx;
+            uint32_t gy=grain_dy?(uint32_t)(((uint64_t)dy*grain_dy)>>16):dy;
+            if(grain_shift) { gx>>=grain_shift; gy>>=grain_shift; }
+            unsigned u=(dx*tex_dx)>>12,v=(dy*tex_dy)>>12;
+            *q=(uint8_t)nx_tex_pixel(tex,tex_map,u,v,gx,gy,tex_seed,*q,&warm);
             Cb-=((warm+1)>>1)*(1.0f/255.0f);
             Cr+=warm*(1.0f/255.0f);
-            if((ctx->params->texture&3)&&(ctx->params->texture&60)) {
+            if(tex_mist) {
                 int mist_cb,mist_cr;
-                int core=nx_mist_color(ctx->params->texture_map,u,v,&mist_cb,&mist_cr);
+                int core=nx_mist_color(tex_map,u,v,&mist_cb,&mist_cr);
                 Cb+=mist_cb*(1.0f/255.0f);
                 Cr+=mist_cr*(1.0f/255.0f);
                 if(core){
@@ -1704,6 +1795,7 @@ static inline int dev_process_row(void *vctx, dev_stream *st, uint32_t ey,
                     Cr*=keep;
                 }
             }
+            odx += osdx; ody += osdy;
         }
         ctx->row_cb[lx] =
             dev_byte(Cb + 0.5f);
@@ -1719,8 +1811,14 @@ static inline int dev_process_row(void *vctx, dev_stream *st, uint32_t ey,
         ctx->band_y[(size_t)ctx->filled * ctx->stride_y + lx] =
             ctx->band_y[(size_t)ctx->filled * ctx->stride_y + ctx->crop_w - 1];
     if ((ry & 1) == 0) {
-        memcpy(ctx->prev_cb, ctx->row_cb, ctx->crop_w);
-        memcpy(ctx->prev_cr, ctx->row_cr, ctx->crop_w);
+        /* Swap the just-filled row into the previous-row role instead of
+           copying it; release still frees each of the four buffers once. */
+        uint8_t *tmp = ctx->prev_cb;
+        ctx->prev_cb = ctx->row_cb;
+        ctx->row_cb = tmp;
+        tmp = ctx->prev_cr;
+        ctx->prev_cr = ctx->row_cr;
+        ctx->row_cr = tmp;
     } else {
         uint32_t cx;
         uint8_t *cb = ctx->band_cb + (size_t)ctx->chroma_filled * ctx->stride_c;

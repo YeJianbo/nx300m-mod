@@ -272,3 +272,12 @@ tools/probe_body_status.py
 tools/probe_lut_blend.py
 tools/replay_ipcm.py
 tools/build_stock_menu_nxmod.sh
+docs/releases/v0.1.0-preview.20.md
+runtime/perf_tuning.h
+runtime/cs_live_loader.c
+runtime/manual_lens_cs_ram.c
+runtime/manual_lens_cs_ram.h
+runtime/manual_lens_cs_ram.ld
+tools/build_manual_lens_cs_ram.py
+tools/build_cs_live_loader.py
+tools/build_manual_lens_probe.py

@@ -15,9 +15,9 @@ def identity():
     generated = (ROOT/'runtime/lut_ram_blob_build.h').read_text(encoding='ascii')
     tag = int(re.search(r'#define NX_LUT_BLOB_BUILD (\d+)U', generated)[1])
     if (words[:2] != (0x4e584c42, 1) or words[2] != len(blob) or
-            words[9] != 196 or words[13] != tag):
+            words[9] != 212 or words[13] != tag):
         raise ValueError('Still LUT blob/header differ; build_lut_ram_blob.py must run before its consumers')
-    return dict(build=tag, config_abi_bytes=196, blob_sha256=hashlib.sha256(blob).hexdigest())
+    return dict(build=tag, config_abi_bytes=212, blob_sha256=hashlib.sha256(blob).hexdigest())
 
 
 def record(binary, path):

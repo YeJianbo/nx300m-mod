@@ -63,7 +63,7 @@ static int app_bytes(const struct admitted *t,uint32_t at,unsigned n) {
     return m&&m->inode==(unsigned long long)t->executable.st_ino&&
         m->devmajor==major(t->executable.st_dev)&&m->devminor==minor(t->executable.st_dev);
 }
-static int inspect(unsigned pid,struct admitted *t,int authenticate) {
+static int inspect(unsigned pid,struct admitted *t,int authenticate,int lens_only) {
     memset(t,0,sizeof *t);t->mem=t->libc.fd=-1;
     struct thread id;char path[64];
     if(!task_identity(pid,pid,&id))return 0;
@@ -71,25 +71,29 @@ static int inspect(unsigned pid,struct admitted *t,int authenticate) {
     if(!executable(pid,&t->executable,authenticate)||!load_maps(pid))return 0;
     t->start=id.start;
     snprintf(path,sizeof path,"/proc/%u/mem",pid);t->mem=open(path,O_RDONLY|O_CLOEXEC);if(t->mem<0)return 0;
-    uint32_t draw[2],start[2];
-    if(!app_bytes(t,NX_DRAW,sizeof stock_draw)||!app_bytes(t,NX_START,sizeof stock_start)||
-       !read_exact(t->mem,draw,8,NX_DRAW)||!read_exact(t->mem,start,8,NX_START))return 0;
-    int original=!memcmp(draw,stock_draw,8)&&!memcmp(start,stock_start,8);
-    if(!original){
-        if(draw[0]!=0xe51ff004U||start[0]!=0xe51ff004U||draw[1]<BLOB_NX_ANIMATION_DRAW)return 0;
-        t->region=draw[1]-BLOB_NX_ANIMATION_DRAW;
-        if(!t->region||t->region%4096||t->region>UINT32_MAX-sizeof animation_blob||
-           start[1]!=t->region+BLOB_NX_ANIMATION_START)return 0;
-        struct mapping *rx=cover(t->region,BLOB___DATA_START,0,1);
-        struct mapping *rw=cover(t->region+BLOB___DATA_START,sizeof animation_blob-BLOB___DATA_START,1,0);
-        if(!rx||!rw||rx->inode||rw->inode||strcmp(rx->perm,"r-xp")||strcmp(rw->perm,"rw-p")||
-           !match(t->mem,t->region,animation_blob,BLOB___DATA_START)||
-           !read_exact(t->mem,&t->config,sizeof t->config,t->region+BLOB_NX_ANIMATION_CONFIG)||
-           t->config.magic!=0x4e58414e||t->config.abi!=1||t->config.mode>2||t->config.active>1||t->config.active_mode>2)return 0;
-    }
-    for(unsigned i=0;i<sizeof animation_checks/sizeof animation_checks[0];i++){
-        const struct animation_check *c=&animation_checks[i];unsigned skip=(c->address==NX_DRAW||c->address==NX_START)?8:0;
-        if(!app_bytes(t,c->address,c->size)||!match(t->mem,c->address+skip,c->bytes+skip,c->size-skip))return 0;
+    /* Lens notices have their own exact call-site checks. A different
+     * resident dial animation must not disable those independent checks. */
+    if(!lens_only){
+        uint32_t draw[2],start[2];
+        if(!app_bytes(t,NX_DRAW,sizeof stock_draw)||!app_bytes(t,NX_START,sizeof stock_start)||
+           !read_exact(t->mem,draw,8,NX_DRAW)||!read_exact(t->mem,start,8,NX_START))return 0;
+        int original=!memcmp(draw,stock_draw,8)&&!memcmp(start,stock_start,8);
+        if(!original){
+            if(draw[0]!=0xe51ff004U||start[0]!=0xe51ff004U||draw[1]<BLOB_NX_ANIMATION_DRAW)return 0;
+            t->region=draw[1]-BLOB_NX_ANIMATION_DRAW;
+            if(!t->region||t->region%4096||t->region>UINT32_MAX-sizeof animation_blob||
+               start[1]!=t->region+BLOB_NX_ANIMATION_START)return 0;
+            struct mapping *rx=cover(t->region,BLOB___DATA_START,0,1);
+            struct mapping *rw=cover(t->region+BLOB___DATA_START,sizeof animation_blob-BLOB___DATA_START,1,0);
+            if(!rx||!rw||rx->inode||rw->inode||strcmp(rx->perm,"r-xp")||strcmp(rw->perm,"rw-p")||
+               !match(t->mem,t->region,animation_blob,BLOB___DATA_START)||
+               !read_exact(t->mem,&t->config,sizeof t->config,t->region+BLOB_NX_ANIMATION_CONFIG)||
+               t->config.magic!=0x4e58414e||t->config.abi!=1||t->config.mode>2||t->config.active>1||t->config.active_mode>2)return 0;
+        }
+        for(unsigned i=0;i<sizeof animation_checks/sizeof animation_checks[0];i++){
+            const struct animation_check *c=&animation_checks[i];unsigned skip=(c->address==NX_DRAW||c->address==NX_START)?8:0;
+            if(!app_bytes(t,c->address,c->size)||!match(t->mem,c->address+skip,c->bytes+skip,c->size-skip))return 0;
+        }
     }
     if(authenticate){
         if(!image_open(pid,"libc-2.13.so",STOCK_LIBC_SIZE,STOCK_LIBC_SHA,&t->libc)&&
@@ -159,7 +163,7 @@ static int mutate(unsigned pid,unsigned mode) {
     struct admitted t;memset(&t,0,sizeof t);t.mem=t.libc.fd=-1;
     int rc=3,patch_attempted=0;uint32_t region=0;struct stopped *main_thread=NULL;
     const char *stage="running-file-admission";
-    if(!inspect(pid,&t,1))goto done;
+    if(!inspect(pid,&t,1,mode>=LENS_QUIET))goto done;
     /* Read-only precheck before pausing any thread: repeated service entry or
      * wake must not attach when the live camera already has the target state. */
     if(mode>=LENS_QUIET){
@@ -186,7 +190,7 @@ static int mutate(unsigned pid,unsigned mode) {
     if(!main_thread||!code_check(t.mem,t.libc.bias+STOCK_SVC,stock_svc))goto done;
     /* Re-read mutable hooks/config after the stop, not the earlier snapshot. */
     struct admitted stopped;
-    if(!inspect(pid,&stopped,0)){close_target(&stopped);goto done;}
+    if(!inspect(pid,&stopped,0,mode>=LENS_QUIET)){close_target(&stopped);goto done;}
     if(stopped.start!=t.start||!same_file(&stopped.executable,&t.executable)){close_target(&stopped);goto done;}
     t.region=stopped.region;t.config=stopped.config;close_target(&stopped);
     if(mode>=LENS_QUIET){
@@ -263,13 +267,21 @@ int main(int argc,char **argv) {
             if(!strcmp(exe,"/usr/bin/di-camera-app-nx300")){pid=candidate;found++;}}
         closedir(d);if(found!=1)return 69;
     }else if(argc!=3||!decimal(argv[2],&pid))return 64;
+    if(!strcmp(argv[1],"lens-state")){
+        struct admitted t;
+        if(!inspect(pid,&t,0,1)){close_target(&t);return 69;}
+        int kind=lens_notices_kind(&t);
+        close_target(&t);
+        puts(kind==1?"quiet":kind==2?"stock":"unknown");
+        return 0;
+    }
     if(!strcmp(argv[1],"status")){
-        struct admitted t;int ok=inspect(pid,&t,0);
+        struct admitted t;int ok=inspect(pid,&t,0,0);
         if(ok)printf("%u %u %u\n",pid,t.region?t.config.mode:0,t.region?1:0);
         close_target(&t);return ok?0:69;
     }
     if(!strcmp(argv[1],"state")){
-        struct admitted t;int ok=inspect(pid,&t,0);
+        struct admitted t;int ok=inspect(pid,&t,0,0);
         if(!ok){close_target(&t);return 69;}
         int kind=lens_notices_kind(&t);
         printf("%u %llu %u %u %s\n",pid,t.start,t.region?t.config.mode:0u,

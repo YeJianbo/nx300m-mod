@@ -9,6 +9,8 @@ extern int *__errno_location(void);
 extern int open(const char *, int, ...), close(int), pipe(int *);
 extern int fcntl(int, int, long);
 extern int read(int, void *, u32), write(int, const void *, u32);
+struct lcd_iovec { const unsigned char *base; u32 len; };
+extern int writev(int, const struct lcd_iovec *, int);
 extern int readlink(const char *, char *, u32), strcmp(const char *, const char *);
 extern int snprintf(char *, u32, const char *, ...);
 extern int rename(const char *, const char *), unlink(const char *);
@@ -271,6 +273,37 @@ static int map_plane(struct plane *plane, int fd, u32 address, u32 bytes, u32 ba
     return 0;
 }
 
+static int write_plane(int fd,const unsigned char *data,u32 width,u32 pitch,u32 rows) {
+    if (pitch==width) return write_all(fd,data,width*rows);
+    /* Omit pitch padding without copying or dereferencing device memory. */
+    struct lcd_iovec batch[64];
+    for (u32 row=0;row<rows;) {
+        u32 count=rows-row;
+        if (count>64) count=64;
+        for (u32 i=0;i<count;i++) {
+            batch[i].base=data+(row+i)*pitch;
+            batch[i].len=width;
+        }
+        u32 first=0;
+        while (first<count) {
+            int n=writev(fd,batch+first,count-first);
+            if (n<0 && *__errno_location()==4) continue;
+            if (n<=0) return -1;
+            u32 used=(u32)n;
+            while (first<count && used>=batch[first].len) {
+                used-=batch[first].len;
+                ++first;
+            }
+            if (used) {
+                batch[first].base+=used;
+                batch[first].len-=used;
+            }
+        }
+        row+=count;
+    }
+    return 0;
+}
+
 static int export_video(const struct lcd_video *v, char *temporary, char *target) {
     if (validate_video(v)) return -1;
     u32 pitch=v->stride/2;
@@ -294,10 +327,8 @@ static int export_video(const struct lcd_video *v, char *temporary, char *target
     output=open(temporary,0101|01000|02000000,0600);
     if (output<0) goto done;
     result=write_all(output,v,sizeof *v);
-    for (u32 row=0;!result && row<v->height;row++)
-        result=write_all(output,yp.data+row*pitch,v->width);
-    for (u32 row=0;!result && row<chroma_rows;row++)
-        result=write_all(output,cp.data+row*pitch,v->width);
+    if (!result) result=write_plane(output,yp.data,v->width,pitch,v->height);
+    if (!result) result=write_plane(output,cp.data,v->width,pitch,chroma_rows);
 done:
     if (output>=0 && close(output)<0) result=-1;
     if (yp.mapping) munmap(yp.mapping,yp.length);

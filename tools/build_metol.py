@@ -100,9 +100,10 @@ done
 work/qemu/qemu-arm-static -L "$rf" outputs/metol/panel-font-metadata.arm \
  "$rf/usr/share/fonts/SDIC_GP_US_20120720.ttf" outputs/metol/mfw-font.charset
 "$tc/bin/arm-linux-gnueabi-gcc" -B"$tc/lib/gcc-cross/arm-linux-gnueabi/14/" \
- -std=c99 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -include mod/metol/remote/compat.h \
+ -std=c99 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -include mod/metol/remote/compat.h \
  -U_TIME_BITS -D_TIME_BITS=32 -U_FILE_OFFSET_BITS -D_FILE_OFFSET_BITS=64 \
- -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
+ -march=armv7-a -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -ffp-contract=off \
+ -fno-pic -no-pie -fno-stack-protector \
  -nostdlib -nostartfiles -Wl,-e,_start -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
  -Wl,-rpath-link,"$rf/lib" \
  mod/metol/lut_engine.c mod/metol/remote/compat.c "$crt0" \

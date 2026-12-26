@@ -5,6 +5,7 @@
  * daemon's own; the settings page must not re-implement them. */
 #include "remote/shortcut_actions.h"
 struct nx_ui_lens {char id[64],label[128];int min,max;};
+static void feature_lens_add_manage_rows(void);
 static struct nx_ui_lens feature_lenses[64];
 static int feature_lens_count,feature_lens_selected=-1,feature_focal;
 static int feature_fw_loaded,feature_iso_loaded,feature_preview_enabled,feature_mode_locked=-1;
@@ -95,16 +96,15 @@ static int feature_body_temperature_known,feature_body_dsp_temperature_known;
  * normally unknown; a capacity digit is never converted into millivolts. */
 static long feature_body_voltage_mv;
 static int feature_body_voltage_known;
-/* View assist (V01-V05): saved .state/view-* switches, default all off so
- * the stock viewfinder is unchanged until the user opts in per aid. Live
- * state comes from the daemon's /var/run status file, sampled on entry:
- * alive is the control script's pidfile identity, fresh is a heartbeat_ms
- * within 3000 ms on the same CLOCK_MONOTONIC clock (the daemon's own
- * expiry contract). Numbers are exposed only from a fresh dynamic frame;
- * a missing clip/center line stays unknown, never 0. */
-static int feature_view_grid,feature_view_mask,feature_view_zebra;
-static int feature_view_hist,feature_view_center,feature_view_pip,feature_view_ghost;
-static const char *const feature_view_grid_names[]={"关","三分线","三分线+对角线"};
+/* View assist: five saved .state switches; legacy view-grid/view-hist
+ * files are ignored. Live state comes from the daemon's /var/run status
+ * file, sampled on entry: alive is the control script's pidfile identity,
+ * fresh is a heartbeat_ms within 3000 ms on the same CLOCK_MONOTONIC clock
+ * (the daemon's own expiry contract). Numbers are exposed only from a
+ * fresh dynamic frame; a missing clip/center line stays unknown, never 0. */
+static int feature_view_mask,feature_view_zebra;
+static int feature_view_center,feature_view_pip,feature_view_ghost;
+static char feature_view_sync_notice[64];
 static const char *const feature_view_mask_names[]={"关","65:24","2.35:1"};
 static const char *const feature_view_zebra_names[]={"关","95%","99%"};
 static const char *const feature_view_onoff[]={"关","开"};
@@ -993,16 +993,13 @@ static void feature_snapshot(void) {
     feature_hud_auto_hide=nx_ui_pref_read_switch("lut-hud-auto-hide",1);
     feature_panel_preview=nx_ui_pref_read_switch("lut-panel-preview",0);
     feature_lut_keep_awake=nx_ui_pref_read_switch("lut-keep-awake",1);
-    feature_view_grid=feature_saved_value("view-grid",0);
-    if(feature_view_grid<0||feature_view_grid>2)feature_view_grid=0;
     feature_view_mask=feature_saved_value("view-mask",0);
     if(feature_view_mask<0||feature_view_mask>2)feature_view_mask=0;
     feature_view_zebra=feature_saved_value("view-zebra",0);
     if(feature_view_zebra<0||feature_view_zebra>2)feature_view_zebra=0;
-    feature_view_hist=feature_saved_value("view-hist",0)?1:0;
-    feature_view_center=feature_saved_value("view-center",0)?1:0;
-    feature_view_pip=feature_saved_value("view-pip",0)?1:0;
-    feature_view_ghost=feature_saved_value("view-ghost",0)?1:0;
+    feature_view_center=feature_saved_value("view-center",0)==1;
+    feature_view_pip=feature_saved_value("view-pip",0)==1;
+    feature_view_ghost=feature_saved_value("view-ghost",0)==1;
     if(mfw_preview==13){
         /* Same state resolution the sync script receives as its env:
          * RAM state dir when present, else <service>/.state. */
@@ -1286,14 +1283,6 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_add("开关 MOD 热点","wifi-key-2");
         return 1;
     }
-    if(!strcmp(action,"view-grid-menu")){
-        feature_popup_begin(mfw_preview,row,feature_view_grid);
-        for(int i=0;i<3;i++){
-            char command[24];snprintf(command,sizeof command,"view-grid-%d",i);
-            feature_popup_add(feature_view_grid_names[i],command);
-        }
-        return 1;
-    }
     if(!strcmp(action,"view-mask-menu")){
         feature_popup_begin(mfw_preview,row,feature_view_mask);
         for(int i=0;i<3;i++){
@@ -1363,10 +1352,9 @@ static int feature_popup_open_for(const char *action,int row) {
         feature_popup_add("开","interval-lcd-1");
         return 1;
     }
-    if(!strcmp(action,"view-hist-menu")||!strcmp(action,"view-center-menu")||
+    if(!strcmp(action,"view-center-menu")||
        !strcmp(action,"view-pip-menu")||!strcmp(action,"view-ghost-menu")){
-        int on=!strcmp(action,"view-hist-menu")?feature_view_hist:
-               !strcmp(action,"view-center-menu")?feature_view_center:
+        int on=!strcmp(action,"view-center-menu")?feature_view_center:
                !strcmp(action,"view-pip-menu")?feature_view_pip:feature_view_ghost;
         feature_popup_begin(mfw_preview,row,on);
         char stem[24];
@@ -1456,6 +1444,7 @@ static void feature_page(int page_id) {
         feature_add("当前镜头","lens-info",feature_lens_selected<0?"未记录":feature_lenses[feature_lens_selected].label,1);
         feature_add("选择镜头","lens-select",feature_lens_count?"选择预设":"暂无预设",feature_lens_count>0);
         snprintf(value,sizeof value,"%d mm",feature_focal);
+        feature_lens_add_manage_rows();
         feature_add("记录焦距","lens-focal",feature_lens_selected<0?"先选择镜头":value,feature_lens_selected>=0&&feature_lenses[feature_lens_selected].max>feature_lenses[feature_lens_selected].min);
     }else if(page_id==4){
         int limit=feature_iso_lock<0?feature_saved_iso_lock:feature_iso_lock;
@@ -1568,9 +1557,10 @@ static void feature_page(int page_id) {
         feature_add("系统调试与状态","debug","",1);
     }else if(page_id==6){
         feature_add("不记录手动镜头","lens-clear",feature_lens_selected<0?"当前":"",1);
-        for(int i=0;i<feature_lens_count;i++){char action[80];snprintf(action,sizeof action,"lens-%d",i);
+        for(int i=0;i<feature_lens_count&&i<62;i++){char action[80];snprintf(action,sizeof action,"lens-%d",i);
             feature_add(feature_lenses[i].label,action,i==feature_lens_selected?"当前":"",1);}
-        mfw_selected=feature_lens_selected+1;
+        feature_add("新增镜头","lens-add","",1);
+        mfw_selected=feature_lens_selected>=0&&feature_lens_selected<62?feature_lens_selected+1:0;
     }else if(page_id==7){
         /* Left menu = real actions; the right side is a persistent pairing
          * card drawn by nxui_feature_draw.h. Rows stay in this order because
@@ -1708,24 +1698,21 @@ static void feature_page(int page_id) {
     }else if(page_id==16){
         texture_list_jpegs();
     }else if(page_id==13){
-        /* View assist switches (V01-V05). Each row is independent and
-         * defaults off; confirming writes the preference and syncs the
-         * resident overlay through panel-actions. Live percentages are
-         * the daemon's last published sample, refreshed by reopening. */
-        feature_add("网格","view-grid-menu",feature_view_grid_names[feature_view_grid],1);
-        feature_add("遮幅","view-mask-menu",feature_view_mask_names[feature_view_mask],1);
+        /* Five view-assist switches, all-off, and status refresh. Live
+         * percentages appear only from the daemon's fresh dynamic sample. */
+        feature_add("宽银幕遮幅","view-mask-menu",feature_view_mask_names[feature_view_mask],1);
         if(feature_view_zebra&&
            (feature_view_zebra==2?feature_view_clip99_known:feature_view_clip95_known)){
             unsigned clip=feature_view_zebra==2?feature_view_clip99_x10:feature_view_clip95_x10;
             snprintf(value,sizeof value,"%s · %u.%u%%",feature_view_zebra_names[feature_view_zebra],clip/10,clip%10);
         }else snprintf(value,sizeof value,"%s",feature_view_zebra_names[feature_view_zebra]);
-        feature_add("斑马纹","view-zebra-menu",value,1);
-        feature_add("直方图","view-hist-menu",feature_view_onoff[feature_view_hist],1);
+        feature_add("高光斑马纹","view-zebra-menu",value,1);
         if(feature_view_center&&feature_view_center_ire>=0)snprintf(value,sizeof value,"%d%%",feature_view_center_ire);
         else snprintf(value,sizeof value,"%s",feature_view_onoff[feature_view_center]);
-        feature_add("中心读数","view-center-menu",value,1);
-        feature_add("画中画检焦","view-pip-menu",feature_view_onoff[feature_view_pip],1);
-        feature_add("上张照片鬼影","view-ghost-menu",feature_view_onoff[feature_view_ghost],1);
+        feature_add("中心亮度","view-center-menu",value,1);
+        feature_add("局部放大窗","view-pip-menu",feature_view_onoff[feature_view_pip],1);
+        feature_add("上张叠影","view-ghost-menu",feature_view_onoff[feature_view_ghost],1);
+        feature_add("全部关闭","view-assist-all-off","",1);
         feature_add("刷新读数","view-assist-refresh",feature_view_status_text(),1);
     }else if(page_id==14){
         /* Interval shooting (I01/I02). Presets only; the daemon validates
@@ -1886,8 +1873,12 @@ static int feature_action(const char *action) {
         message(feature_body_sampled?"按首行“刷新状态”重新读取":"尚未读取 · 按首行刷新状态");
         return 1;
     }
-    if(!strcmp(action,"view-assist")||!strcmp(action,"view-assist-refresh")){
-        feature_page(13);return 1;
+    if(!strcmp(action,"view-assist")){feature_page(13);return 1;}
+    if(!strcmp(action,"view-assist-refresh")){
+        feature_page(13);
+        for(int i=0;i<item_count;i++)
+            if(!strcmp(items[i].command,"view-assist-refresh")){mfw_selected=i;break;}
+        return 1;
     }
     if(!strcmp(action,"interval")||!strcmp(action,"interval-refresh")){
         feature_page(14);return 1;
@@ -2052,8 +2043,8 @@ static int feature_action(const char *action) {
        !strcmp(action,"panel-key-rec-short")||!strcmp(action,"panel-key-rec-double")||
        !strcmp(action,"panel-key-rec-long")||!strcmp(action,"back-focus-menu")||!strcmp(action,"highiso-nr-menu")||
        !strcmp(action,"interval-sec-menu")||!strcmp(action,"interval-count-menu")||!strcmp(action,"interval-lcd-menu")||
-       !strcmp(action,"view-grid-menu")||!strcmp(action,"view-mask-menu")||
-       !strcmp(action,"view-zebra-menu")||!strcmp(action,"view-hist-menu")||
+       !strcmp(action,"view-mask-menu")||
+       !strcmp(action,"view-zebra-menu")||
        !strcmp(action,"view-center-menu")||!strcmp(action,"view-pip-menu")||
        !strcmp(action,"view-ghost-menu"))){
         if(feature_popup_open_for(action,mfw_selected))return 1;
@@ -2214,16 +2205,41 @@ static int feature_action(const char *action) {
         message("已保存");
         return 1;
     }
+    if(!strcmp(action,"view-assist-all-off")){
+        if(mfw_readonly){message("截图模式不保存设置");return 1;}
+        if(child){message("上一个操作仍在执行");return 1;}
+        static const char *const prefs[]={
+            "view-mask","view-zebra","view-center","view-pip","view-ghost"};
+        int failed=0;
+        char notice[48]="";
+        for(unsigned i=0;i<sizeof prefs/sizeof prefs[0];i++)
+            if(!nx_ui_pref_write(prefs[i],"0\n"))failed++;
+        if(failed){
+            snprintf(notice,sizeof notice,
+                     failed==(int)(sizeof prefs/sizeof prefs[0])?"全部关闭保存失败":"部分关闭保存失败");
+            snprintf(feature_view_sync_notice,sizeof feature_view_sync_notice,"%s",notice);
+        }else feature_view_sync_notice[0]=0;
+        feature_page(13);
+        for(int i=0;i<item_count;i++)
+            if(!strcmp(items[i].command,"view-assist-all-off")){mfw_selected=i;break;}
+        int synced=start_mfw_action("view-assist-sync");
+        if(failed){
+            char text[96];
+            snprintf(text,sizeof text,"%s · %s",notice,
+                     synced?"正在同步当前设置":"叠层未同步");
+            message(text);
+            if(!synced)feature_view_sync_notice[0]=0;
+        }else if(synced)message("正在关闭全部辅助…");
+        else{
+            feature_view_sync_notice[0]=0;
+            message("已保存 · 叠层未同步");
+        }
+        return 1;
+    }
     if(!strncmp(action,"view-",5)&&action[5]){
-        /* View-assist switch confirmation (popup suffix carries the exact
-         * value; the preference name is the action stem). Writing the
-         * preference is not applying it: the sync action starts/stops the
-         * resident overlay, and both outcomes are reported distinctly. */
         const char *pref=NULL;int max=1;
-        if(!strncmp(action,"view-grid-",10)){pref="view-grid";max=2;}
-        else if(!strncmp(action,"view-mask-",10)){pref="view-mask";max=2;}
+        if(!strncmp(action,"view-mask-",10)){pref="view-mask";max=2;}
         else if(!strncmp(action,"view-zebra-",11)){pref="view-zebra";max=2;}
-        else if(!strncmp(action,"view-hist-",10))pref="view-hist";
         else if(!strncmp(action,"view-center-",12))pref="view-center";
         else if(!strncmp(action,"view-pip-",9))pref="view-pip";
         else if(!strncmp(action,"view-ghost-",11))pref="view-ghost";
@@ -2234,9 +2250,14 @@ static int feature_action(const char *action) {
             if(suffix[0]<'0'||suffix[0]>'0'+max||suffix[1])return 1;
             char text[4];snprintf(text,sizeof text,"%c\n",suffix[0]);
             if(!nx_ui_pref_write(pref,text)){message("保存失败");return 1;}
+            feature_view_sync_notice[0]=0;
+            char row_action[32];
+            snprintf(row_action,sizeof row_action,"%s-menu",pref);
             feature_page(13);
+            for(int i=0;i<item_count;i++)
+                if(!strcmp(items[i].command,row_action)){mfw_selected=i;break;}
             if(start_mfw_action("view-assist-sync"))message("正在同步叠层…");
-            else message("已保存，叠层未同步");
+            else message("已保存 · 叠层未同步");
             return 1;
         }
     }
@@ -2434,7 +2455,7 @@ static int feature_action(const char *action) {
         }
         return 1;
     }
-    if(!strncmp(action,"lens-",5)&&strcmp(action,"lens-focal")){
+    if(!strncmp(action,"lens-",5)&&strncmp(action,"lens-focal",10)){
         char *end;long index=strtol(action+5,&end,10);int clear=!strcmp(action,"lens-clear");
         if(!clear&&(*end||index<0||index>=feature_lens_count))return 0;
         char value[128];if(clear)snprintf(value,sizeof value,"none 0\n");

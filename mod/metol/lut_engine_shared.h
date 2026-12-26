@@ -2020,7 +2020,9 @@ static inline void nx_lut_ram_stage_cache(const char *path) {
         nx_lut_fill_ram_stage_entry(stock,&stage.entries[1]);
     }
     int fd=open(NX_LUT_RAM_STAGE_PATH ".tmp",O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (fd<0) return;
+    /* Selection is already committed. Invalidate a previous event token
+     * even if tmpfs cannot accept a replacement table. */
+    if (fd<0) { unlink(NX_LUT_RAM_STAGE_PATH); return; }
     size_t used=0; int ok=1;
     while (used<sizeof stage) {
         ssize_t w=write(fd,(const char *)&stage+used,sizeof stage-used);
@@ -2029,8 +2031,10 @@ static inline void nx_lut_ram_stage_cache(const char *path) {
         used+=(size_t)w;
     }
     if (close(fd)) ok=0;
-    if (!ok || rename(NX_LUT_RAM_STAGE_PATH ".tmp",NX_LUT_RAM_STAGE_PATH))
+    if (!ok || rename(NX_LUT_RAM_STAGE_PATH ".tmp",NX_LUT_RAM_STAGE_PATH)) {
         unlink(NX_LUT_RAM_STAGE_PATH ".tmp");
+        unlink(NX_LUT_RAM_STAGE_PATH);
+    }
 }
 static inline int nx_lut_stage_with_strength(const char *path,unsigned int strength,unsigned int *staged_generation) {
     unsigned long long started=nx_lut_control_ms();
@@ -2048,7 +2052,7 @@ static inline int nx_lut_stage_with_strength(const char *path,unsigned int stren
     written=fprintf(out,"%u %s %u\n",generation,path,strength)>=0;
     if (fclose(out)) written=0;
     if (!written || rename(NX_LUT_SELECTION ".tmp",NX_LUT_SELECTION)) return 4;
-    if (!nx_lut_mark_session()) return 4;
+    if (!nx_lut_mark_session()) { unlink(NX_LUT_RAM_STAGE_PATH); return 4; }
     if (strength>0) nx_lut_ram_stage_cache(path);
     else unlink(NX_LUT_RAM_STAGE_PATH);
     fprintf(stderr,"LUT_CONTROL phase=ram-selection elapsed_ms=%llu\n",nx_lut_control_ms()-started);
@@ -2070,8 +2074,8 @@ static inline int nx_lut_stage(const char *path,unsigned int *staged_generation)
 /* Legacy stock keeps the adapters resident; disable restores native slots. */
 static inline int nx_lut_stock(void) {
     if (!nx_lut_mark_session()) return 4;
-    unlink(NX_LUT_RAM_STAGE_PATH);
     if (unlink(NX_LUT_SELECTION) && errno!=ENOENT) return 4;
+    if (unlink(NX_LUT_RAM_STAGE_PATH) && errno!=ENOENT) return 4;
     if (!nx_lut_persist_selection()) fputs("PERSIST-WARNING stock selected but not saved to card\n",stderr);
     return nx_lut_sync_preview();
 }

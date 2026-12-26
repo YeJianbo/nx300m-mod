@@ -641,6 +641,26 @@ static void srwui_apply_texture(unsigned dw,unsigned dh,unsigned ox,unsigned oy)
  * pre-texture RGB separate so changing grain never re-runs the LUT. */
 static uint32_t srwui_base[SRWUI_PREVIEW_W * SRWUI_PREVIEW_H];
 static uint32_t srwui_color[SRWUI_PREVIEW_W * SRWUI_PREVIEW_H];
+/* Exact lrint((double)clampf01(v) * 65535.0) >> 8 without double ops.
+ * For positive finite v < 1 the IEEE bits give v = M * 2^(E-150), so
+ * the byte is floor((65535*M + 2^(149-E)) / 2^(158-E)), split into
+ * 32-bit parts. Exhaustively equal over every float in [0,1]. */
+static inline uint32_t srwui_quant8(float v) {
+    uint32_t bits, e, m, shifted, lo, hi, round;
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    memcpy(&bits, &v, sizeof bits);
+    e = bits >> 23;
+    if (e < 118u) return 0;
+    m = (bits & 0x7fffffu) | 0x800000u;
+    shifted = m << 16;
+    lo = shifted - m;                   /* low 32 bits of 65535*M */
+    hi = (m >> 16) - (shifted < m ? 1u : 0u);
+    round = 1u << (149u - e);
+    lo += round;
+    hi += (lo < round);                 /* carry out of the low word */
+    return hi >> (126u - e);
+}
 static void srwui_render(void) {
     static float base_rgb[SRWUI_PREVIEW_W * SRWUI_PREVIEW_H][3];
     static int loaded, strength, tune[SRW_TUNE_FIELDS];
@@ -674,10 +694,14 @@ static void srwui_render(void) {
     srwui_preview_dw = dw; srwui_preview_dh = dh;
     srwui_preview_ox = ox; srwui_preview_oy = oy;
     if (!dw || !dh) return;
+    /* Incremental floor(x*cw/dw), floor(y*ch/dh): no per-pixel divide. */
+    uint32_t xstep = cw / dw, xfrac = cw % dw;
+    uint32_t ystep = ch / dh, yfrac = ch % dh;
+    uint32_t sy = 0, yacc = 0;
     for (uint32_t y = 0; y < dh; y++) {
-        uint32_t sy = y * ch / dh;
         const uint16_t *row = srwui_cache.linear_rgb16 + (size_t)sy * cw * 3u;
         uint32_t *dst = srwui_preview_pixels + (oy + y) * SRWUI_PREVIEW_W + ox;
+        uint32_t sx = 0, xacc = 0;
         for (uint32_t x = 0; x < dw; x++) {
             float *base=base_rgb[y*dw+x],disp[3];
             uint32_t chan[3];
@@ -685,19 +709,19 @@ static void srwui_render(void) {
             if (srwui_base_valid) {
                 srw_develop_grade_srgb(&p,base,disp);
             } else {
-                const uint16_t *px = row + (size_t)(x * cw / dw) * 3u;
+                const uint16_t *px = row + (size_t)sx * 3u;
                 float lin[3];
                 for (c = 0; c < 3; c++) lin[c] = (float)px[c] / 65535.0f;
                 srw_develop_ctx_apply_display(&srwui_dctx, &p, lin, disp);
                 if (plain) memcpy(base,disp,sizeof disp);
             }
-            for (c = 0; c < 3; c++) {
-                float v = disp[c] < 0.0f ? 0.0f : (disp[c] > 1.0f ? 1.0f : disp[c]);
-                long q = lrint((double)v * 65535.0);
-                chan[c] = (uint32_t)(q < 0 ? 0 : q > 65535 ? 65535 : q) >> 8;
-            }
+            for (c = 0; c < 3; c++) chan[c] = srwui_quant8(disp[c]);
             dst[x] = 0xff000000u | (chan[0] << 16) | (chan[1] << 8) | chan[2];
+            xacc += xfrac; sx += xstep;
+            if (xacc >= dw) { xacc -= dw; sx++; }
         }
+        yacc += yfrac; sy += ystep;
+        if (yacc >= dh) { yacc -= dh; sy++; }
     }
     if (plain) {
         memcpy(srwui_base,srwui_preview_pixels,sizeof srwui_base);

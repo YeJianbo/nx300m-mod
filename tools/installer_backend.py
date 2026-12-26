@@ -17,16 +17,22 @@ PREVIEW15_BACKEND_FILES = {
 # from outputs/deployment/smartfilter-session/{smartfilter_ram.bin,
 # smartfilter_loader.arm,smartfilter_probe_launcher.arm} plus
 # mod/deployment/mfw/smartfilter-live-preview.sh.
-CURRENT_SESSION_BUILD = 3056154705
+CURRENT_SESSION_BUILD = 3405865186
 CURRENT_SESSION_PROFILE = f'session-{CURRENT_SESSION_BUILD}'
 BACKEND_FILES = {
-    'ipcs-diagnostic/lib/smartfilter_ram.bin': 'aae455c227b969b043381ee2d9f775b031a68c890bc187e6206f4a6cc8afb801',
-    'ipcs-diagnostic/bin/smartfilter_loader.arm': '59e70d3eb451959dc0016c170b9c6fe68f47492762ba255782f294e2a4067af7',
+    'ipcs-diagnostic/lib/smartfilter_ram.bin': '4be38dcabb4c40e400622b2b64a1f1be3d915116f95e33f4c7329ce511a21d62',
+    'ipcs-diagnostic/bin/smartfilter_loader.arm': '6864cb502fa148566a0801e1540fdbfd510e9b0a055733e205414674b515bfbf',
     'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
     'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
 }
 BACKEND_PROFILES = {
     CURRENT_SESSION_PROFILE: BACKEND_FILES,
+    'session-3056154705': {
+        'ipcs-diagnostic/lib/smartfilter_ram.bin': 'aae455c227b969b043381ee2d9f775b031a68c890bc187e6206f4a6cc8afb801',
+        'ipcs-diagnostic/bin/smartfilter_loader.arm': '59e70d3eb451959dc0016c170b9c6fe68f47492762ba255782f294e2a4067af7',
+        'ipcs-diagnostic/bin/smartfilter_probe_launcher.arm': 'bf76d012359323e50532dafb89181737bd461ed5e12762e31074997d367f9a88',
+        'smartfilter-preview.sh': 'a6f513ece803d720ab3c7c9b2f1b9294ab2ad420b221283e8d34cbeb6d0069d9',
+    },
     'session-412585188': {
         'ipcs-diagnostic/lib/smartfilter_ram.bin': 'b702bf4810111f387f2e1c5000ec050a20527c530e3b88b5afdb2b949e45c49f',
         'ipcs-diagnostic/bin/smartfilter_loader.arm': '31feef7187c8b89293e4bf6c15e1150a3c2c8b9fb8d198ffb834aa3eefed4a73',
@@ -228,6 +234,7 @@ BACKEND_PROFILES = {
 }
 BACKEND_BUILDS = {name: 3392396409 for name in BACKEND_PROFILES}
 BACKEND_BUILDS[CURRENT_SESSION_PROFILE] = CURRENT_SESSION_BUILD
+BACKEND_BUILDS['session-3056154705'] = 3056154705
 BACKEND_BUILDS['session-412585188'] = 412585188
 BACKEND_BUILDS['session-621410374'] = 621410374
 BACKEND_BUILDS['session-3009875360'] = 3009875360

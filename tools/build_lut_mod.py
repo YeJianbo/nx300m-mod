@@ -86,6 +86,9 @@ def build(include_diagnostics=False):
         ('outputs/controls/back-focus-ram/back_focus_ram.arm', 'bin/back_focus_ram.arm'),
         ('outputs/metol/interval_shutter.arm', 'bin/interval_shutter.arm'),
         ('outputs/controls/view-assist/view_assist.arm', 'bin/view_assist.arm'),
+        ('outputs/controls/manual-lens/manual-lens-probe.arm', 'bin/manual-lens-probe.arm'),
+        ('outputs/deployment/cs-live-loader/cs_live_loader.arm', 'bin/cs_live_loader.arm'),
+        ('outputs/controls/manual-lens/cs-ram/manual_lens_cs_ram.bin', 'lib/manual_lens_cs_ram.bin'),
         ('outputs/controls/shutter-safe-ram/shutter_safe_ram.arm', 'bin/shutter_safe_ram.arm'),
         ('outputs/controls/auto-iso-ram/auto_iso_ram.arm', 'bin/auto_iso_ram.arm'),
         ('outputs/controls/high-iso-nr-ram/high_iso_nr_ram.arm', 'bin/high_iso_nr_ram.arm'),
@@ -164,6 +167,9 @@ def build(include_diagnostics=False):
                           'view-assist.sh', 'shutter-safe-control.sh', 'auto-iso-control.sh', 'high-iso-nr-control.sh',
                           'bin/focus_ctl.arm',
                           'bin/interval_shutter.arm', 'bin/view_assist.arm',
+                          'bin/manual-lens-probe.arm',
+                          'bin/cs_live_loader.arm',
+                          'lib/manual_lens_cs_ram.bin',
                           'bin/shutter_safe_ram.arm', 'bin/auto_iso_ram.arm', 'bin/high_iso_nr_ram.arm'})
     runtime_files.update(compatibility_images)
     runtime_files.update(path.relative_to(root).as_posix() for path in (root / 'web_root').rglob('*') if path.is_file())

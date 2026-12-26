@@ -5,7 +5,7 @@ SECTIONS {
     LONG(0x4e584c42) LONG(1) LONG(__blob_end) LONG(__data_start)
     LONG(__data_start) LONG(__blob_end - __data_start)
     LONG(nx_lut_ram_update) LONG(nx_lut_ram_ipcs)
-    LONG(nx_lut_ram_config) LONG(196)
+    LONG(nx_lut_ram_config) LONG(212)
     /* Context stride is loader-visible (header reserved[1]); the build guard
      * in build_lut_ram_blob.py fails when sizeof(struct context) drifts.
      * 9120 = 280 (tid/state/path) + tables[2][2190]*2 + 36 + 28 + stats 16. */

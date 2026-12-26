@@ -2050,7 +2050,7 @@ static int mfw_action_allowed(const char *action) {
     const char *allowed[] = {"status", "network-info", "lut", "menu", "gallery",
         "disable-autostart", "enable-autostart", "nxmod-autostart-on", "nxmod-autostart-off",
         "nxmod-autostart-status", "close",
-        "lenses","exposure","connection","settings", "preview", "debug", "back", "lens-cs-probe", "preview-toggle", "preview-enable", "preview-s2-enable", "preview-preference", "preview-probe-once", "preview-identity", "preview-monochrome", "preview-monochrome-timing", "preview-sync", "texture-sync", "preview-stop", "preview-restore", "preview-status", "preview-diag-export", "preview-panel-configure",
+        "lenses","exposure","connection","settings", "preview", "debug", "back", "lens-cs-on","lens-cs-off","lens-cs-status","lens-cs-probe", "preview-toggle", "preview-enable", "preview-s2-enable", "preview-preference", "preview-probe-once", "preview-identity", "preview-monochrome", "preview-monochrome-timing", "preview-sync", "texture-sync", "preview-stop", "preview-restore", "preview-status", "preview-diag-export", "preview-panel-configure",
         "hotspot-status","hotspot-toggle","hotspot-stop","hotspot-credentials","hotspot-band-2g","hotspot-band-5g","hotspot-band-5g-ht40","hotspot-probe-5g","telnet-status","telnet-toggle","telnet-password","telnet-disable","body-status","view-assist-sync","view-assist-status","srw",
         "remote-auth-on","remote-auth-off","remote-auth-key",
         "fw-mode-lock-on","fw-mode-lock-off","fw-animation-0","fw-animation-1","fw-animation-2",
@@ -2229,6 +2229,7 @@ static int srw_needs_tick(void);
 static int srw_key(KeySym key);
 static void draw_srw_page(void);
 #include "nxui_feature_pages.h"
+#include "nxui_feature_lenses.h"
 
 /* Locked 67..76 must stay blank. Borrow one unused non-dial key only for
  * the explicit menu request, after the stock window has regained focus. */
@@ -2284,6 +2285,7 @@ static int mfw_home(void) {
     return mfw_services&&!mfw_quick&&!mfw_preview&&!*mfw_status;
 }
 static void mfw_step(int delta,int wheel) {
+    if(feature_lens_modal_active()){feature_lens_modal_step(delta);return;}
     if(mfw_preview==12){srw_step(delta,wheel);return;}
     if(item_count<=0||child)return;
     if(feature_popup_open){
@@ -2307,6 +2309,7 @@ static void mfw_focus_action(const char *action) {
         if(!strcmp(items[i].command,action)){mfw_selected=i;return;}
 }
 static void activate_mfw_item(int index) {
+    if(feature_lens_modal_active()){if(index<0)feature_lens_modal_cancel();else feature_lens_modal_ok();return;}
     static const char *parent_row[]={NULL,"preview","debug","lenses","exposure",
         "settings","lens-select","connection","modules","lens-info","capture-options","body-status","srw","view-assist","interval","texture","texture-files"};
     if (index < -1 || index >= item_count) return;
@@ -2324,6 +2327,7 @@ static void activate_mfw_item(int index) {
      * separate pid, so `child` (engine transactions) never blocks it. */
     if(mfw_preview==12){if(index==-1)srw_back();else srw_activate();return;}
     if(child)return;
+    if(feature_lens_activate(index))return;
     if(feature_action(action))return;
     if(backing&&mfw_preview==5&&mfw_settings_direct){
         queue.close_requested=1;
@@ -2430,6 +2434,8 @@ static void poll_child(void) {
             lut_hud_hot_complete(1);
             return;
         }
+        if (busy_kind == 5 && (!strcmp(mfw_child_action,"lens-cs-on") ||
+                               !strcmp(mfw_child_action,"lens-cs-off"))) return;
         if (busy_kind == 6 || busy_kind == 7) return;
         if ((busy_kind == 1 && lut_mode) || (busy_kind == 5 && mfw_child_preview)) {
             if (age > 12000 && !child_slow) {
@@ -2525,23 +2531,7 @@ static void poll_child(void) {
             snprintf(mfw_status, sizeof mfw_status, "%.*s", (int)sizeof mfw_status-1, output);
             if (mfw_preview==3 && (strstr(output, "已追加保存到 logs/lens-cs-probe.log") || strstr(output, "电子镜头："))) {
                 char summary[160] = "";
-                const char *saved_line = strstr(output, "已追加保存到 logs/lens-cs-probe.log");
-                const char *iq_line = strstr(output, "IQ shading=");
-                const char *pp_line = strstr(output, "PP mode=");
-                if (saved_line) {
-                    const char *e = strchr(saved_line, '\n');
-                    int len = e ? (int)(e - saved_line) : (int)strlen(saved_line);
-                    if (iq_line) {
-                        const char *ie = strchr(iq_line, '\n');
-                        int ilen = ie ? (int)(ie - iq_line) : (int)strlen(iq_line);
-                        if (pp_line) {
-                            const char *pe = strchr(pp_line, '\n');
-                            int plen = pe ? (int)(pe - pp_line) : (int)strlen(pp_line);
-                            snprintf(summary, sizeof summary, "%.*s | %.*s | %.*s", len, saved_line, ilen, iq_line, plen, pp_line);
-                        } else snprintf(summary, sizeof summary, "%.*s | %.*s", len, saved_line, ilen, iq_line);
-                    } else snprintf(summary, sizeof summary, "%.*s", len, saved_line);
-                } else snprintf(summary, sizeof summary, "%.*s", (int)sizeof summary - 1, output);
-                summary[strcspn(summary, "\r\n")] = 0;
+                snprintf(summary,sizeof summary,"%.*s",(int)strcspn(output,"\r\n"),output);
                 message(summary);
             } else message("");
             /* A firmware control answered with read-back state: rebuild the
@@ -2700,6 +2690,15 @@ static void poll_child(void) {
                 else queue.close_requested = 1;
             }
             if(!strcmp(mfw_child_action,"texture-export"))message(texture_output_name());
+            if(!strcmp(mfw_child_action,"view-assist-sync") && mfw_preview==13) {
+                int keep_selected=mfw_selected;
+                char notice[sizeof feature_view_sync_notice];
+                snprintf(notice,sizeof notice,"%s",feature_view_sync_notice);
+                feature_view_sync_notice[0]=0;
+                feature_page(13);
+                if(keep_selected>=0&&keep_selected<item_count)mfw_selected=keep_selected;
+                if(notice[0])message(notice);
+            }
         } else if (mfw_child_readonly) {
             mfw_status_message(mfw_cancel_started
                 ? (queue.close_requested ? "读取已取消" : "读取超时 · 请重试")
@@ -2750,6 +2749,19 @@ static void poll_child(void) {
              * a persisted failed:<stage>): rebuild so the failure shows and
              * the start row is retryable. */
             if (mfw_preview==7) feature_page(7);
+            if(!strcmp(mfw_child_action,"view-assist-sync") && mfw_preview==13) {
+                int keep_selected=mfw_selected;
+                char notice[sizeof feature_view_sync_notice];
+                snprintf(notice,sizeof notice,"%s",feature_view_sync_notice);
+                feature_view_sync_notice[0]=0;
+                feature_page(13);
+                if(keep_selected>=0&&keep_selected<item_count)mfw_selected=keep_selected;
+                if(notice[0]){
+                    char text[96];
+                    snprintf(text,sizeof text,"%s · 叠层未同步",notice);
+                    message(text);
+                }
+            }
             if (!strncmp(mfw_child_action,"back-focus-",11) && mfw_preview==5) {
                 char keep[sizeof status];int keep_selected=mfw_selected;
                 snprintf(keep,sizeof keep,"%s",status);
@@ -4017,7 +4029,8 @@ int main(int argc, char **argv) {
                 if(lut_mode&&(lut_leave_dialog||lut_list_open||lut_toolbar_focus>=0||
                               (lut_hud&&(lut_hud_drawer||lut_hud_group_menu)))){lut_key(key);}
                 else if (key == XK_Escape || key == XK_Menu) {
-                    if(feature_popup_open && mfw_services) feature_popup_close();
+                    if(feature_lens_modal_active() && mfw_services) feature_lens_modal_cancel();
+                    else if(feature_popup_open && mfw_services) feature_popup_close();
                     else if (mfw_services && mfw_preview && !child) activate_mfw_item(-1);
                     else if(lut_mode)lut_request_leave(mfw_menu_root?2:1);
                     else close_choice();
@@ -4026,6 +4039,7 @@ int main(int argc, char **argv) {
                     int left=key==XK_Left||key==XK_KP_Left, right=key==XK_Right||key==XK_KP_Right;
                     int up=key==XK_Up||key==XK_KP_Up, down=key==XK_Down||key==XK_KP_Down;
                     int ok=key==XK_Return||key==XK_KP_Enter;
+                    if(feature_lens_modal_key(left,right,up,down,ok)){left=right=up=down=ok=0;}
                     int stride=mfw_quick||mfw_preview>=3||mfw_home()?1:2;
                     if(left&&feature_popup_open)feature_popup_close();
                     else if(key==XF86XK_ScrollUp||key==XF86XK_ScrollDown)
@@ -4148,6 +4162,7 @@ int main(int argc, char **argv) {
         if (mfw_open_lut && !queue.close_requested) open_mfw_lut();
         panel_check_visibility();
         poll_child();
+        lens_cs_tick();
         feature_back_focus_tick(now_ms());
         srw_tick();
         if((queue.close_requested||mfw_return_requested)&&!child&&!queue.commit_requested){

@@ -1,15 +1,16 @@
 /* NX300M view-assist overlay daemon: transparent X11 child of the stock
- * camera window drawing grid/mask/zebra/histogram/PiP/ghost aids for V01-V05.
+ * camera window drawing mask/zebra/centre/PiP/ghost aids for V01-V05.
+ * Grid and histogram are stock features and are deliberately ignored here.
  *
  * Visibility is decided by the proven read-only stock context
  * (remote/custom_key_context.h): photo-liveview idle means preview state,
  * UI state 1, capture-run bit clear and not recording, re-read stable;
  * a held S1/S2 (half/full press, via XQueryKeymap) also yields. Static
- * aids (grid/mask/ghost) need no frame at all and redraw only on
+ * aids (mask/ghost) need no frame at all and redraw only on
  * preference/geometry/state change, never on frame sequence. Menu,
  * playback, recording and half-press all hide the overlay.
  *
- * Dynamic aids (zebra/histogram/centre/PiP) need a real fresh frame:
+ * Dynamic aids (zebra/centre/PiP) need a real fresh frame:
  *  1. runtime/lcd_capture.c exports when that observer happens to be
  *     loaded (normal MFW does not preload it). Freshness is the
  *     `completed` counter advancing under the monotonic clock; file
@@ -23,16 +24,25 @@
  *     says dynamic=unavailable; nothing is fabricated.
  *
  * The window follows the proven nxui pattern (nxui.c panel creation):
- * override-redirect child of the stock di-camera-app window, premultiplied
- * ARGB32 uploaded through a raw<->logical transpose, alpha 0 = the stock
- * video plane shows through, drawn before mapping so no blank frame ever
- * shows. Dynamic aids refresh at 4 Hz from fresh frames only; otherwise
- * the loop sleeps in select(), it does not spin.
+ * override-redirect child of the stock di-camera-app window. The body X11
+ * depth is 24, so the high byte of premultiplied ARGB is not transparency:
+ * blank pixels would display black. The window is therefore clipped with
+ * an XShape bounding mask of the actually drawn pixels (and an empty input
+ * mask for touch pass-through); ghost pixels use an ordered stipple on
+ * depth 24 so the previous photo never becomes an opaque full rectangle.
+ * XPutImage is retained and writes an unclipped backing pixmap, which is
+ * also the window background; the window is mapped with its real bounding
+ * and empty input shapes and the backing is copied while mapped. Thus the
+ * first display and any remap after the panel closes never depend on an
+ * unmapped window's contents or show an undrawn black cover. The overlay
+ * yields without raising when a panel window is already open. Dynamic aids
+ * refresh from fresh frames only; otherwise the loop sleeps in select(),
+ * it does not spin.
  *
- * Unverified on hardware: XShape input behaviour (guarded, best effort),
- * colour calibration of the magnifier/ghost, portrait-photo ghost
- * orientation, and mailbox lease interplay timing. Every such path
- * fails closed (overlay hidden) rather than guessing.
+ * Unverified on hardware: XShape touch-hit behaviour, colour calibration
+ * of the magnifier/ghost, portrait-photo ghost orientation, and mailbox
+ * lease interplay timing. Every such path fails closed (overlay hidden)
+ * rather than guessing.
  */
 #define _POSIX_C_SOURCE 200809L
 #define _LARGEFILE64_SOURCE 1
@@ -57,12 +67,16 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
-#if defined(__has_include) && __has_include(<X11/extensions/shape.h>)
-#include <X11/extensions/shape.h>
-#define VA_HAVE_SHAPE 1
-#else
-#define VA_HAVE_SHAPE 0
-#endif
+/* The cross toolchain ships shapeconst.h/shapeproto.h without the Xlib
+ * shape.h wrapper. Include the real constants header and declare the four
+ * libXext 6.4.0 SHAPE entry points with the standard XShape prototypes; a
+ * final ARM link must import them (no silent conditional removal). */
+#include <X11/extensions/shapeconst.h>
+extern Bool XShapeQueryExtension(Display *, int *, int *);
+extern Status XShapeQueryVersion(Display *, int *, int *);
+extern void XShapeCombineRectangles(Display *, Window, int, int, int,
+                                    XRectangle *, int, int, int);
+extern void XShapeCombineMask(Display *, Window, int, int, int, Pixmap, int);
 #include "view_assist.h"
 #include "remote/custom_key_context.h"
 #include "../../runtime/menu_live_frame_posix.h"
@@ -73,8 +87,7 @@ extern int __xstat64(int, const char *, struct stat64 *);
 extern int __fxstat64(int, int, struct stat64 *);
 
 #define VA_STATUS_PATH "/var/run/nx300m-view-assist-status"
-#define VA_DYNAMIC_MS 400LL
-#define VA_STATIC_MS 1000LL
+#include "../../runtime/perf_tuning.h"
 
 static volatile sig_atomic_t va_stop;
 static void va_on_signal(int sig) { (void)sig; va_stop = 1; }
@@ -121,20 +134,19 @@ static int va_read_pref(const char *root, const char *name, int fallback,
 }
 
 struct va_prefs {
-    int grid, mask, zebra, hist, center, pip, ghost;
+    int mask, zebra, center, pip, ghost;
 };
 static int va_prefs_any(const struct va_prefs *p) {
-    return p->grid || p->mask || p->zebra || p->hist || p->center || p->pip ||
-           p->ghost;
+    return p->mask || p->zebra || p->center || p->pip || p->ghost;
 }
 static int va_prefs_dynamic(const struct va_prefs *p) {
-    return p->zebra || p->hist || p->center || p->pip;
+    return p->zebra || p->center || p->pip;
 }
 static void va_load_prefs(const char *root, struct va_prefs *p) {
-    p->grid = va_read_pref(root, "view-grid", 0, 0, 2);
+    /* Old view-grid/view-hist files are intentionally left on disk and
+     * ignored everywhere: stock already provides grid and histogram. */
     p->mask = va_read_pref(root, "view-mask", 0, 0, 2);
     p->zebra = va_read_pref(root, "view-zebra", 0, 0, 2);
-    p->hist = va_read_pref(root, "view-hist", 0, 0, 1);
     p->center = va_read_pref(root, "view-center", 0, 0, 1);
     p->pip = va_read_pref(root, "view-pip", 0, 0, 1);
     p->ghost = va_read_pref(root, "view-ghost", 0, 0, 1);
@@ -146,7 +158,10 @@ static unsigned long long va_state_stamp(const char *root) {
     if (snprintf(path, sizeof path, "%s/.state", root) >= (int)sizeof path)
         return 0;
     if (!va_stat64(path, &st)) return 0;
+    /* Include nanoseconds: atomic rewrites within one second can keep the
+     * directory size unchanged, and preference off/switches must be seen. */
     return (unsigned long long)st.st_mtime * 1000003ULL ^
+           (unsigned long long)st.st_mtim.tv_nsec * 2654435761ULL ^
            (unsigned long long)st.st_size;
 }
 
@@ -1220,6 +1235,7 @@ static void va_ghost_tick(struct va_ghost_watch *w, struct va_thumb *t,
 /* ------------------------- canvas drawing ---------------------------- */
 static unsigned *va_canvas;
 static unsigned va_cw, va_ch;
+static int va_depth; /* root window depth: 24 on the camera body */
 struct va_dirty_box {
     int valid, x0, y0, x1, y1;
 };
@@ -1243,10 +1259,25 @@ static void va_dirty_full(void) {
     if (va_cw && va_ch)
         va_prev_dirty = (struct va_dirty_box){1, 0, 0, (int)va_cw, (int)va_ch};
 }
-static unsigned va_premult(unsigned r, unsigned g, unsigned b, unsigned a) {
+/* (t + 127) / 255 for t in [0, 65025], identical to the division but
+ * without a software divide (Cortex-A9 has no integer divide). */
+static inline unsigned va_div255_round(unsigned t) {
+    unsigned u = t + 128u;
+    return (u + (u >> 8)) >> 8;
+}
+static inline unsigned va_premult(unsigned r, unsigned g, unsigned b,
+                                  unsigned a) {
     if (a > 255) a = 255;
-    return VA_ARGB(a, (r * a + 127) / 255, (g * a + 127) / 255,
-                   (b * a + 127) / 255);
+    return VA_ARGB(a, va_div255_round(r * a), va_div255_round(g * a),
+                   va_div255_round(b * a));
+}
+/* On depth 24 the server ignores alpha, and a premultiplied pixel would
+ * display darkened (or black when alpha is 0). Aid pixels are opaque there;
+ * XShape clipping exposes the stock frame everywhere else. */
+static unsigned va_aid_color(unsigned r, unsigned g, unsigned b,
+                             unsigned a) {
+    if (va_depth == 24) return VA_ARGB(255, r, g, b);
+    return va_premult(r, g, b, a);
 }
 static inline void va_blend_px_raw(int x, int y, unsigned src) {
     unsigned *p = &va_canvas[(size_t)y * va_cw + x];
@@ -1255,10 +1286,10 @@ static inline void va_blend_px_raw(int x, int y, unsigned src) {
     unsigned dst = *p;
     if (!dst) { *p = src; return; }
     unsigned inv = 255 - sa;
-    unsigned r = ((src >> 16) & 0xff) + (((dst >> 16) & 0xff) * inv + 127) / 255;
-    unsigned g = ((src >> 8) & 0xff) + (((dst >> 8) & 0xff) * inv + 127) / 255;
-    unsigned b = (src & 0xff) + ((dst & 0xff) * inv + 127) / 255;
-    unsigned a = sa + (((dst >> 24) & 0xff) * inv + 127) / 255;
+    unsigned r = ((src >> 16) & 0xff) + va_div255_round(((dst >> 16) & 0xff) * inv);
+    unsigned g = ((src >> 8) & 0xff) + va_div255_round(((dst >> 8) & 0xff) * inv);
+    unsigned b = (src & 0xff) + va_div255_round((dst & 0xff) * inv);
+    unsigned a = sa + va_div255_round(((dst >> 24) & 0xff) * inv);
     *p = VA_ARGB(a > 255 ? 255 : a, r > 255 ? 255 : r, g > 255 ? 255 : g,
                  b > 255 ? 255 : b);
 }
@@ -1286,16 +1317,65 @@ static void va_hline(int x, int y, int w, int thick, unsigned color) {
 static void va_vline(int x, int y, int h, int thick, unsigned color) {
     va_fill_rect((struct va_rect){x - thick / 2, y, thick, h}, color);
 }
-static void va_diag(struct va_rect r, unsigned color) {
-    if (r.w < 2 || r.h < 2) return;
-    for (int i = 0; i < r.w; i++) {
-        int y = r.y + (int)((long long)i * (r.h - 1) / (r.w - 1));
-        va_blend_px(r.x + i, y, color);
-        va_blend_px(r.x + i, y + 1, color);
-        int y2 = r.y + (r.h - 1) - (int)((long long)i * (r.h - 1) / (r.w - 1));
-        va_blend_px(r.x + i, y2, color);
-        va_blend_px(r.x + i, y2 + 1, color);
+/* Pre-scaled ARGB ghost overlay: nearest-neighbour sampling, EXIF
+ * orientation and the constant alpha=110 premultiply depend only on the
+ * decoded thumbnail and the destination rect, not on the liveview frame.
+ * Rebuilt only when one of those identities changes. */
+struct va_ghost_cache {
+    unsigned *argb;
+    int x, y, w, h;
+    unsigned version, tw, th;
+    int orientation;
+    int valid;
+};
+static struct va_ghost_cache va_ghost_cache;
+static void va_ghost_cache_reset(void) {
+    free(va_ghost_cache.argb);
+    memset(&va_ghost_cache, 0, sizeof va_ghost_cache);
+}
+static const unsigned *va_ghost_scale(const struct va_thumb *thumb,
+                                      struct va_rect dest) {
+    if (va_ghost_cache.valid && va_ghost_cache.argb &&
+        va_ghost_cache.version == thumb->version &&
+        va_ghost_cache.tw == thumb->w && va_ghost_cache.th == thumb->h &&
+        va_ghost_cache.orientation == thumb->orientation &&
+        va_ghost_cache.x == dest.x && va_ghost_cache.y == dest.y &&
+        va_ghost_cache.w == dest.w && va_ghost_cache.h == dest.h)
+        return va_ghost_cache.argb;
+    if (dest.w <= 0 || dest.h <= 0) return NULL;
+    unsigned *scaled =
+        malloc((size_t)dest.w * (size_t)dest.h * sizeof *scaled);
+    if (!scaled) {
+        /* Drop a stale cache so the caller's direct fallback never
+         * shares pixels with an older thumbnail or geometry. */
+        va_ghost_cache_reset();
+        return NULL;
     }
+    for (int dy = 0; dy < dest.h; dy++) {
+        for (int dx = 0; dx < dest.w; dx++) {
+            unsigned sx, sy;
+            va_thumb_sample(thumb->orientation, dx, dy, dest.w, dest.h,
+                            thumb->w, thumb->h, &sx, &sy);
+            const unsigned char *px =
+                thumb->rgb + ((size_t)sy * thumb->w + sx) * 3;
+            scaled[(size_t)dy * dest.w + dx] =
+                va_depth == 24
+                    ? VA_ARGB(255, px[0], px[1], px[2])
+                    : va_premult(px[0], px[1], px[2], 110);
+        }
+    }
+    free(va_ghost_cache.argb);
+    va_ghost_cache.argb = scaled;
+    va_ghost_cache.x = dest.x;
+    va_ghost_cache.y = dest.y;
+    va_ghost_cache.w = dest.w;
+    va_ghost_cache.h = dest.h;
+    va_ghost_cache.version = thumb->version;
+    va_ghost_cache.tw = thumb->w;
+    va_ghost_cache.th = thumb->h;
+    va_ghost_cache.orientation = thumb->orientation;
+    va_ghost_cache.valid = 1;
+    return scaled;
 }
 /* 3x5 mini font for the few numeric readouts the overlay shows. */
 struct va_glyph { char ch; const char *rows[5]; };
@@ -1320,7 +1400,7 @@ static int va_text_w(const char *s, int scale) {
 }
 static void va_draw_text(int x, int y, const char *s, int scale,
                          unsigned color) {
-    unsigned shadow = va_premult(0, 0, 0, 170);
+    unsigned shadow = va_aid_color(0, 0, 0, 170);
     for (int pass = 0; pass < 2; pass++) {
         int is_shadow = pass == 0;
         int ox = x + (is_shadow ? scale : 0), oy = y + (is_shadow ? scale : 0);
@@ -1347,9 +1427,18 @@ static Window va_window;
 static Window va_parent;
 static XImage *va_image;
 static GC va_gc;
-static int va_mapped;
+static int va_mapped;        /* window is mapped with a non-empty shape */
+static int va_window_mapped; /* window is mapped (shape may be empty) */
 static unsigned va_raw_w, va_raw_h;
 static int va_x_error;
+static int va_shape_ok, va_shape_major, va_shape_minor;
+static Pixmap va_shape_pixmap;
+static Pixmap va_backing;
+static XImage *va_shape_image;
+static GC va_shape_gc;
+static int va_force_redraw = 1;
+static int va_force_full_upload = 1;
+static int va_have_drawn;
 static int va_on_x_error(Display *d, XErrorEvent *e) {
     (void)d; (void)e;
     va_x_error = 1;
@@ -1363,7 +1452,7 @@ static int va_on_x_error(Display *d, XErrorEvent *e) {
  * no movie recording. Returns 1 idle, 0 not idle, -1 unreadable. */
 static struct custom_key_context va_ctx;
 static int va_ctx_open;
-static long long va_ctx_retry_ms, va_ctx_last_ok_ms;
+static long long va_ctx_retry_ms;
 static int va_ctx_log_pending = 1;
 static KeyCode va_s1_code, va_s2_code;
 static int va_shutter_held(void) {
@@ -1390,20 +1479,21 @@ static int va_stock_idle(long long now) {
         va_ctx_log_pending = 1;
         va_log("stock context open pid=%d", va_ctx.pid);
     }
-    int ok = custom_key_context_ready_capture_idle(&va_ctx) &&
-             !va_shutter_held();
-    if (ok) {
-        va_ctx_last_ok_ms = now;
-        return 1;
-    }
-    if (now - va_ctx_last_ok_ms > 3000) {
-        /* Camera process may have restarted under the same context:
-         * reopen (identity is re-verified inside the ready check). */
+    unsigned failures = va_ctx.failure_count;
+    int ready = custom_key_context_ready_capture_idle(&va_ctx);
+    if (va_ctx.failure_count != failures) {
+        /* Process identity changed (camera restart / PID reuse) or a
+         * /proc/<pid>/mem read failed: drop the context and re-find/
+         * reopen it after a short retry. A normal not-idle result
+         * (menu, playback, recording, AF selection) keeps the verified
+         * fd open instead of re-opening it on every retry tick. */
         custom_key_context_close(&va_ctx);
         va_ctx_open = 0;
         va_ctx_retry_ms = now + 500;
+        return -1;
     }
-    return 0;
+    if (!ready || va_shutter_held()) return 0;
+    return 1;
 }
 static int va_is_stock_parent(Window candidate) {
     XClassHint hint;
@@ -1477,104 +1567,272 @@ static Window va_stock_parent(void) {
     XSetErrorHandler(old);
     return found;
 }
+static int va_panel_name(const char *name) {
+    return name && (!strcmp(name, "Metol-NX300M") ||
+                    !strcmp(name, "NX300M Quick Share"));
+}
+static int va_find_panel_tree(Window parent, unsigned depth) {
+    if (depth > 6) return 0;
+    Window tree_root, returned_parent, *children = NULL;
+    unsigned count = 0;
+    if (!XQueryTree(va_display, parent, &tree_root, &returned_parent,
+                    &children, &count))
+        return 0;
+    int found = 0;
+    for (unsigned i = 0; i < count && !found; i++) {
+        Window child = children[i];
+        XWindowAttributes a;
+        if (!XGetWindowAttributes(va_display, child, &a) ||
+            a.map_state != IsViewable || a.class != InputOutput)
+            continue;
+        char *name = NULL;
+        if (XFetchName(va_display, child, &name)) {
+            if (va_panel_name(name)) found = 1;
+            if (name) XFree(name);
+        }
+        if (!found) found = va_find_panel_tree(child, depth + 1);
+    }
+    if (children) XFree(children);
+    return found;
+}
+static int va_panel_visible(void) {
+    int saved = va_x_error;
+    va_x_error = 0;
+    int found = va_find_panel_tree(
+        RootWindow(va_display, DefaultScreen(va_display)), 0);
+    /* A vanished transient may set BadWindow while scanning; that must not
+     * mask a later real error from a drawing request. */
+    va_x_error = saved;
+    return found;
+}
+static int va_panel_blocking(long long now) {
+    if (va_panel_visible()) return 1;
+    /* nxui.arm owns all MOD panels; while it is alive a panel may be one
+     * map request away, so never race it to the top at startup either. */
+    return va_panel_alive(now);
+}
+static int va_shape_init(void) {
+    int event_base = 0, error_base = 0, major = 0, minor = 0;
+    va_x_error = 0;
+    if (!XShapeQueryExtension(va_display, &event_base, &error_base)) {
+        va_log("shape unavailable; overlay disabled");
+        return 0;
+    }
+    if (!XShapeQueryVersion(va_display, &major, &minor)) {
+        va_log("shape version query failed; overlay disabled");
+        return 0;
+    }
+    XSync(va_display, False);
+    if (va_x_error) {
+        va_x_error = 0;
+        va_log("shape query error; overlay disabled");
+        return 0;
+    }
+    /* Input shapes (ShapeInput) are part of SHAPE 1.1. Older servers only
+     * bound clipping and cannot prove touch pass-through: fail closed. */
+    if (major < 1 || (major == 1 && minor < 1)) {
+        va_log("shape version %d.%d unsupported; overlay disabled", major,
+               minor);
+        return 0;
+    }
+    va_shape_major = major;
+    va_shape_minor = minor;
+    va_shape_ok = 1;
+    va_log("shape ready=%d.%d event=%d error=%d", major, minor, event_base,
+           error_base);
+    return 1;
+}
+static void va_shape_empty(Window w) {
+    if (!va_shape_ok || !w) return;
+    XShapeCombineRectangles(va_display, w, ShapeBounding, 0, 0, NULL, 0,
+                            ShapeSet, Unsorted);
+    XShapeCombineRectangles(va_display, w, ShapeInput, 0, 0, NULL, 0,
+                            ShapeSet, Unsorted);
+}
+static int va_shape_resources(void) {
+    int screen = DefaultScreen(va_display);
+    if (!va_shape_pixmap) {
+        va_shape_pixmap = XCreatePixmap(
+            va_display, RootWindow(va_display, screen), va_raw_w, va_raw_h, 1);
+        if (!va_shape_pixmap) return 0;
+    }
+    if (!va_shape_gc) {
+        va_shape_gc = XCreateGC(va_display, va_shape_pixmap, 0, NULL);
+        if (!va_shape_gc) return 0;
+        XSetForeground(va_display, va_shape_gc, 1);
+        XSetBackground(va_display, va_shape_gc, 0);
+    }
+    if (!va_backing) {
+        va_backing = XCreatePixmap(va_display, RootWindow(va_display, screen),
+                                   va_raw_w, va_raw_h, va_depth);
+        if (!va_backing) return 0;
+    }
+    if (!va_shape_image) {
+        va_shape_image = XCreateImage(
+            va_display, DefaultVisual(va_display, screen), 1, XYBitmap, 0,
+            NULL, va_raw_w, va_raw_h, 8, 0);
+        if (!va_shape_image) return 0;
+        va_shape_image->bitmap_bit_order = LSBFirst;
+        va_shape_image->byte_order = LSBFirst;
+        va_shape_image->data = calloc(
+            (size_t)va_shape_image->bytes_per_line * va_raw_h, 1);
+        if (!va_shape_image->data) {
+            XDestroyImage(va_shape_image);
+            va_shape_image = NULL;
+            return 0;
+        }
+    }
+    return 1;
+}
+static void va_canvas_reset(void) {
+    if (va_canvas)
+        memset(va_canvas, 0, (size_t)va_cw * va_ch * sizeof *va_canvas);
+    if (va_image && va_image->data)
+        memset(va_image->data, 0,
+               (size_t)va_image->bytes_per_line * va_raw_h);
+    va_prev_dirty = (struct va_dirty_box){0, 0, 0, 0, 0};
+    va_cur_dirty = (struct va_dirty_box){0, 0, 0, 0, 0};
+    va_have_drawn = 0;
+}
+static void va_destroy_window(void) {
+    if (va_window) {
+        va_x_error = 0;
+        XDestroyWindow(va_display, va_window);
+        XSync(va_display, False);
+        va_x_error = 0;
+    }
+    va_window = None;
+    va_parent = None;
+    va_window_mapped = 0;
+    va_mapped = 0;
+}
 static int va_ensure_window(void) {
+    if (!va_shape_ok) return 0;
     if (va_window) {
         XWindowAttributes a;
         va_x_error = 0;
         if (XGetWindowAttributes(va_display, va_window, &a)) return 1;
-        va_window = None;
-        va_mapped = 0;
+        va_x_error = 0;
+        va_destroy_window();
     }
     Window parent = va_stock_parent();
-    if (parent == None) return 0;
+    if (parent == None) {
+        static int warned;
+        if (!warned) { warned = 1; va_log("stock parent not found"); }
+        return 0;
+    }
+    if (!va_shape_resources()) {
+        static int warned;
+        if (!warned) { warned = 1; va_log("shape mask resources failed"); }
+        return 0;
+    }
     va_parent = parent;
     XSetWindowAttributes attr;
     memset(&attr, 0, sizeof attr);
     attr.override_redirect = True;
-    attr.background_pixel = 0UL;
-    attr.event_mask = 0; /* the stock parent keeps every key/touch */
+    /* The backing pixmap is filled before every map and updated together
+     * with the window, so mapping never exposes an undrawn (black) frame
+     * and depth 24 needs no alpha. */
+    attr.background_pixmap = va_backing;
+    attr.border_pixel = 0;
+    attr.event_mask = ExposureMask | VisibilityChangeMask | StructureNotifyMask;
     va_window = XCreateWindow(
-        va_display, parent, 0, 0, va_raw_w, va_raw_h, 0,
-        DefaultDepth(va_display, DefaultScreen(va_display)), InputOutput,
-        DefaultVisual(va_display, DefaultScreen(va_display)),
-        CWOverrideRedirect | CWBackPixel | CWEventMask, &attr);
+        va_display, parent, 0, 0, va_raw_w, va_raw_h, 0, va_depth,
+        InputOutput, DefaultVisual(va_display, DefaultScreen(va_display)),
+        CWOverrideRedirect | CWBackPixmap | CWBorderPixel | CWEventMask,
+        &attr);
     if (!va_window) return 0;
     XStoreName(va_display, va_window, "NX300M-ViewAssist");
-#if VA_HAVE_SHAPE
-    {
-        int supported = 0, first = 0, ver = 0, rev = 0;
-        if (XShapeQueryExtension(va_display, &first, &ver, &rev)) {
-            supported = 1;
-            XShapeCombineRectangles(va_display, va_window, ShapeInput, 0, 0,
-                                    NULL, 0, ShapeSet, Unsorted);
-        }
-        va_log("window created shape_input=%d", supported);
-    }
-#else
-    va_log("window created shape_unavailable=1");
-#endif
+    va_x_error = 0;
+    va_shape_empty(va_window);
     XSync(va_display, False);
     if (va_x_error) {
-        XDestroyWindow(va_display, va_window);
-        va_window = None;
+        va_x_error = 0;
+        va_destroy_window();
         return 0;
     }
+    va_log("window created depth=%d shape=%d.%d", va_depth,
+           va_shape_major, va_shape_minor);
     return 1;
 }
 static void va_hide_window(void) {
-    if (va_mapped) {
+    if (va_window && va_window_mapped) {
         va_x_error = 0;
+        if (va_shape_ok) {
+            /* Empty the visible shape before unmapping so a hidden window
+             * never leaves a frame of stale pixels on screen. */
+            XShapeCombineRectangles(va_display, va_window, ShapeBounding, 0, 0,
+                                    NULL, 0, ShapeSet, Unsorted);
+        }
         XUnmapWindow(va_display, va_window);
-        va_mapped = 0;
+        XSync(va_display, False);
+        if (va_x_error) {
+            va_x_error = 0;
+            va_destroy_window();
+        }
+        va_window_mapped = 0;
     }
-    if (va_x_error) {
-        if (va_window) XDestroyWindow(va_display, va_window);
-        va_window = None;
-        va_mapped = 0;
-        va_x_error = 0;
-    }
+    va_mapped = 0;
+    if (va_have_drawn || va_prev_dirty.valid || va_cur_dirty.valid)
+        va_canvas_reset();
+    va_force_redraw = 1;
+    va_force_full_upload = 1;
 }
-/* Draw-then-map: callers upload before mapping so the window never
- * presents an undrawn (black) frame. */
-static void va_map_window(void) {
-    if (va_mapped || !va_window) return;
-    va_x_error = 0;
-    XMapWindow(va_display, va_window);
-    XRaiseWindow(va_display, va_window);
-    va_mapped = 1;
-    XSync(va_display, False);
-    if (va_x_error) {
-        XDestroyWindow(va_display, va_window);
-        va_window = None;
-        va_mapped = 0;
-        va_x_error = 0;
-    }
-}
-/* Logical 800x480 canvas -> raw portrait XImage, using 16x16 tiled
- * transpose and uploading only the union of the previous and current
- * logical dirty boxes: raw_x = H-1-logical_y, raw_y = x. */
-static void va_upload(void) {
-    if (!va_window || !va_image) return;
-    int has = 0, dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
-    if (va_prev_dirty.valid) {
-        has = 1;
-        dx0 = va_prev_dirty.x0; dy0 = va_prev_dirty.y0;
-        dx1 = va_prev_dirty.x1; dy1 = va_prev_dirty.y1;
-    }
-    if (va_cur_dirty.valid) {
-        if (!has) {
-            has = 1;
-            dx0 = va_cur_dirty.x0; dy0 = va_cur_dirty.y0;
-            dx1 = va_cur_dirty.x1; dy1 = va_cur_dirty.y1;
-        } else {
-            if (va_cur_dirty.x0 < dx0) dx0 = va_cur_dirty.x0;
-            if (va_cur_dirty.y0 < dy0) dy0 = va_cur_dirty.y0;
-            if (va_cur_dirty.x1 > dx1) dx1 = va_cur_dirty.x1;
-            if (va_cur_dirty.y1 > dy1) dy1 = va_cur_dirty.y1;
+/* Build the raw portrait 1-bit bounding mask from the logical canvas.
+ * XShape masks are window coordinates: raw_x = H-1-logical_y, raw_y = x. */
+static unsigned va_shape_mask_build(void) {
+    if (!va_shape_image || !va_shape_image->data) return 0;
+    unsigned char *bits = (unsigned char *)va_shape_image->data;
+    unsigned rb = (unsigned)va_shape_image->bytes_per_line;
+    memset(bits, 0, (size_t)rb * va_raw_h);
+    unsigned count = 0;
+    for (unsigned y = 0; y < va_ch; y++) {
+        unsigned rx = va_ch - 1U - y;
+        const unsigned *row = va_canvas + (size_t)y * va_cw;
+        for (unsigned x = 0; x < va_cw; x++) {
+            if (!((row[x] >> 24) & 0xffu)) continue;
+            /* XYBitmap LSBFirst: leftmost pixel of a byte is its LSB. */
+            bits[(size_t)x * rb + (rx >> 3)] |=
+                (unsigned char)(1u << (rx & 7u));
+            count++;
         }
     }
+    return count;
+}
+/* Logical 800x480 canvas -> raw portrait XImage, using 16x16 tiled
+ * transpose, uploaded into the backing pixmap (never an unmapped window;
+ * XShape bounding clipping also drops drawing into an empty-shaped map).
+ * The caller copies the returned raw rect from backing to the mapped
+ * window; full uploads are required after every fresh map. */
+static int va_upload_canvas(int full, int *rx_out, int *ry_out,
+                            unsigned *rw_out, unsigned *rh_out) {
+    if (!va_backing || !va_image) return 0;
+    int dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+    if (!full) {
+        int has = 0;
+        if (va_prev_dirty.valid) {
+            has = 1;
+            dx0 = va_prev_dirty.x0; dy0 = va_prev_dirty.y0;
+            dx1 = va_prev_dirty.x1; dy1 = va_prev_dirty.y1;
+        }
+        if (va_cur_dirty.valid) {
+            if (!has) {
+                has = 1;
+                dx0 = va_cur_dirty.x0; dy0 = va_cur_dirty.y0;
+                dx1 = va_cur_dirty.x1; dy1 = va_cur_dirty.y1;
+            } else {
+                if (va_cur_dirty.x0 < dx0) dx0 = va_cur_dirty.x0;
+                if (va_cur_dirty.y0 < dy0) dy0 = va_cur_dirty.y0;
+                if (va_cur_dirty.x1 > dx1) dx1 = va_cur_dirty.x1;
+                if (va_cur_dirty.y1 > dy1) dy1 = va_cur_dirty.y1;
+            }
+        }
+        if (!has || dx0 >= dx1 || dy0 >= dy1) return 0;
+    } else {
+        dx1 = (int)va_cw;
+        dy1 = (int)va_ch;
+    }
     va_prev_dirty = va_cur_dirty;
-    if (!has || dx0 >= dx1 || dy0 >= dy1) return;
     int stride = va_image->bytes_per_line;
     char *base = va_image->data;
     const int tile = 16;
@@ -1596,9 +1854,80 @@ static void va_upload(void) {
     int raw_y0 = dx0;
     unsigned raw_w = (unsigned)(dy1 - dy0);
     unsigned raw_h = (unsigned)(dx1 - dx0);
-    XPutImage(va_display, va_window, va_gc, va_image, raw_x0, raw_y0,
+    XPutImage(va_display, va_backing, va_gc, va_image, raw_x0, raw_y0,
               raw_x0, raw_y0, raw_w, raw_h);
-    XFlush(va_display);
+    *rx_out = raw_x0; *ry_out = raw_y0; *rw_out = raw_w; *rh_out = raw_h;
+    return 1;
+}
+static int va_canvas_has_content(void) {
+    size_t n = (size_t)va_cw * va_ch;
+    for (size_t i = 0; i < n; i++)
+        if (va_canvas[i] >> 24) return 1;
+    return 0;
+}
+static int va_present_canvas(void) {
+    if (!va_shape_ok) return 0;
+    if (va_panel_blocking(va_now_ms())) {
+        va_hide_window();
+        return 0;
+    }
+    if (!va_canvas_has_content()) {
+        va_hide_window();
+        return 0;
+    }
+    if (!va_ensure_window()) return 0;
+    unsigned visible = va_shape_mask_build();
+    if (!visible) {
+        va_hide_window();
+        return 0;
+    }
+    int full = !va_window_mapped || va_force_full_upload;
+    va_x_error = 0;
+    int ux = 0, uy = 0;
+    unsigned uw = 0, uh = 0;
+    if (va_upload_canvas(full, &ux, &uy, &uw, &uh)) {
+        XPutImage(va_display, va_shape_pixmap, va_shape_gc, va_shape_image,
+                  0, 0, 0, 0, va_raw_w, va_raw_h);
+        if (!va_window_mapped) {
+            /* Set the real bounding shape and empty input shape before
+             * mapping: background pixmap already holds the current image,
+             * so neither first map nor remap shows a black cover. */
+            XShapeCombineMask(va_display, va_window, ShapeBounding, 0, 0,
+                              va_shape_pixmap, ShapeSet);
+            XShapeCombineRectangles(va_display, va_window, ShapeInput, 0, 0,
+                                    NULL, 0, ShapeSet, Unsorted);
+            XMapWindow(va_display, va_window);
+            va_window_mapped = 1;
+        } else {
+            XShapeCombineMask(va_display, va_window, ShapeBounding, 0, 0,
+                              va_shape_pixmap, ShapeSet);
+            XShapeCombineRectangles(va_display, va_window, ShapeInput, 0, 0,
+                                    NULL, 0, ShapeSet, Unsorted);
+        }
+        /* Draw into the mapped window; the bounding shape clips this to the
+         * aid pixels, while XPutImage went to the unclipped backing pixmap. */
+        if (!full) {
+            XCopyArea(va_display, va_backing, va_window, va_gc,
+                      ux, uy, uw, uh, ux, uy);
+        } else {
+            XCopyArea(va_display, va_backing, va_window, va_gc, 0, 0,
+                      va_raw_w, va_raw_h, 0, 0);
+        }
+    }
+    XSync(va_display, False);
+    if (va_x_error) {
+        va_x_error = 0;
+        va_destroy_window();
+        return 0;
+    }
+    if (va_panel_blocking(va_now_ms())) {
+        va_hide_window();
+        return 0;
+    }
+    va_mapped = 1;
+    va_force_redraw = 0;
+    va_force_full_upload = 0;
+    return 1;
 }
 
 /* --------------------------- composition ----------------------------- */
@@ -1633,6 +1962,18 @@ static void va_draw_assist(const struct va_prefs *p,
     }
     va_cur_dirty.valid = 0;
     struct va_rect eff = f->eff;
+    struct va_rect inner = va_mask_rect(eff, p->mask);
+    int show_mask = p->mask && (inner.w < eff.w || inner.h < eff.h);
+    int show_ghost = p->ghost && thumb->rgb && thumb->w && thumb->h &&
+                     eff.w > 8 && eff.h > 8;
+    int show_zebra = p->zebra && f->stats && f->stats->samples &&
+                     f->w && f->h && eff.w > 0 && eff.h > 0;
+    int show_center = p->center && f->stats && f->stats->center_n &&
+                      eff.w > 0 && eff.h > 0;
+    int show_pip = p->pip && f->y && f->uv && f->w && f->h &&
+                   eff.w > 0 && eff.h > 0;
+    int show_any = show_mask || show_ghost || show_zebra || show_center ||
+                   show_pip;
     /* Ghost first: previous photo, half-overlaid, under every other aid.
      * The destination is aspect-fitted and centred (a 3:2 photo is never
      * stretched over the whole 720x480 effective area), and the EXIF
@@ -1640,19 +1981,46 @@ static void va_draw_assist(const struct va_prefs *p,
      * canvas is screen-logical while the decoded pixels are stored
      * (sensor) order, so orientations 5-8 swap the axes here and only
      * here, never a second rotation. */
-    if (p->ghost && thumb->rgb && thumb->w && thumb->h && eff.w > 8 &&
-        eff.h > 8) {
+    if (show_ghost) {
         struct va_rect dest = va_thumb_rect(eff, thumb->w, thumb->h,
                                             thumb->orientation);
-        for (int dy = 0; dy < dest.h; dy++) {
-            for (int dx = 0; dx < dest.w; dx++) {
-                unsigned sx, sy;
-                va_thumb_sample(thumb->orientation, dx, dy, dest.w, dest.h,
-                                thumb->w, thumb->h, &sx, &sy);
-                const unsigned char *px =
-                    thumb->rgb + ((size_t)sy * thumb->w + sx) * 3;
-                va_blend_px(dest.x + dx, dest.y + dy,
-                            va_premult(px[0], px[1], px[2], 110));
+        const unsigned *scaled = va_ghost_scale(thumb, dest);
+        /* Ordered 4x4 stipple: 110/255 coverage (~43.75%) on depth 24, so
+         * the photo is never an opaque full rectangle and the stock frame
+         * remains visible between dots. */
+        static const unsigned char bayer[4][4] = {
+            {0, 8, 2, 10}, {12, 4, 14, 6},
+            {3, 11, 1, 9}, {15, 7, 13, 5},
+        };
+        if (scaled) {
+            for (int dy = 0; dy < dest.h; dy++) {
+                const unsigned *srow = scaled + (size_t)dy * dest.w;
+                for (int dx = 0; dx < dest.w; dx++) {
+                    if (va_depth == 24 &&
+                        bayer[(unsigned)dy & 3u][(unsigned)dx & 3u] * 255u >=
+                            110u * 16u)
+                        continue;
+                    va_blend_px(dest.x + dx, dest.y + dy, srow[dx]);
+                }
+            }
+        } else {
+            /* Allocation failure: keep the original per-pixel draw. */
+            for (int dy = 0; dy < dest.h; dy++) {
+                for (int dx = 0; dx < dest.w; dx++) {
+                    if (va_depth == 24 &&
+                        bayer[(unsigned)dy & 3u][(unsigned)dx & 3u] * 255u >=
+                            110u * 16u)
+                        continue;
+                    unsigned sx, sy;
+                    va_thumb_sample(thumb->orientation, dx, dy, dest.w,
+                                    dest.h, thumb->w, thumb->h, &sx, &sy);
+                    const unsigned char *px =
+                        thumb->rgb + ((size_t)sy * thumb->w + sx) * 3;
+                    va_blend_px(dest.x + dx, dest.y + dy,
+                                va_depth == 24
+                                    ? VA_ARGB(255, px[0], px[1], px[2])
+                                    : va_premult(px[0], px[1], px[2], 110));
+                }
             }
         }
     }
@@ -1665,8 +2033,8 @@ static void va_draw_assist(const struct va_prefs *p,
         zebra_pct_x10 = va_percent_x10(
             p->zebra == VA_ZEBRA_99 ? f->stats->clip99 : f->stats->clip95,
             f->stats->samples);
-        unsigned white_stripe = va_premult(255, 255, 255, 235);
-        unsigned black_stripe = va_premult(0, 0, 0, 235);
+        unsigned white_stripe = va_aid_color(255, 255, 255, 235);
+        unsigned black_stripe = va_aid_color(0, 0, 0, 235);
         int drew = 0;
         if (f->rotated) {
             uint32_t lx_step2 = (((uint32_t)eff.w << 16) / f->h) << 1;
@@ -1728,9 +2096,8 @@ static void va_draw_assist(const struct va_prefs *p,
         }
         if (drew) va_dirty_mark(eff.x, eff.y, eff.x + eff.w, eff.y + eff.h);
     }
-    struct va_rect inner = va_mask_rect(eff, p->mask);
-    if (p->mask && (inner.w < eff.w || inner.h < eff.h)) {
-        unsigned dim = va_premult(0, 0, 0, 115);
+    if (show_mask) {
+        unsigned dim = va_aid_color(0, 0, 0, 115);
         va_fill_rect((struct va_rect){eff.x, eff.y, eff.w,
                                       inner.y - eff.y}, dim);
         va_fill_rect((struct va_rect){eff.x, inner.y + inner.h, eff.w,
@@ -1742,27 +2109,14 @@ static void va_draw_assist(const struct va_prefs *p,
                                       eff.x + eff.w - (inner.x + inner.w),
                                       inner.h}, dim);
     }
-    /* Effective-area border, then grid inside the visible (masked) area. */
-    {
-        unsigned border = va_premult(255, 255, 255, 70);
+    /* Effective-area border only when at least one real aid is present.
+     * Grid and histogram are intentionally absent: stock provides both. */
+    if (show_any) {
+        unsigned border = va_aid_color(255, 255, 255, 70);
         va_hline(eff.x, eff.y, eff.w, 1, border);
         va_hline(eff.x, eff.y + eff.h - 1, eff.w, 1, border);
         va_vline(eff.x, eff.y, eff.h, 1, border);
         va_vline(eff.x + eff.w - 1, eff.y, eff.h, 1, border);
-    }
-    struct va_rect grid = p->mask ? inner : eff;
-    if (p->grid) {
-        unsigned shadow = va_premult(0, 0, 0, 130);
-        unsigned line = va_premult(255, 255, 255, 170);
-        for (int i = 1; i < 3; i++) {
-            int gx = grid.x + grid.w * i / 3;
-            int gy = grid.y + grid.h * i / 3;
-            va_vline(gx, grid.y, grid.h, 3, shadow);
-            va_vline(gx, grid.y, grid.h, 1, line);
-            va_hline(grid.x, gy, grid.w, 3, shadow);
-            va_hline(grid.x, gy, grid.w, 1, line);
-        }
-        if (p->grid == 2) va_diag(grid, va_premult(255, 255, 255, 110));
     }
     /* Highlight badge: threshold and overflow share, numbers only. */
     if (p->zebra && f->stats && f->stats->samples) {
@@ -1771,30 +2125,7 @@ static void va_draw_assist(const struct va_prefs *p,
                  p->zebra == VA_ZEBRA_99 ? 99U : 95U, zebra_pct_x10 / 10,
                  zebra_pct_x10 % 10);
         va_draw_text(eff.x + 10, eff.y + 8, text, 2,
-                     va_premult(255, 255, 255, 230));
-    }
-    /* Histogram with red overflow buckets at both ends. */
-    if (p->hist && f->stats && f->stats->samples) {
-        int bw = 204, bh = 78;
-        int bx = eff.x + eff.w - bw - 10, by = eff.y + eff.h - bh - 10;
-        if (bx < eff.x + 4) bx = eff.x + 4;
-        if (by < eff.y + 4) by = eff.y + 4;
-        va_fill_rect((struct va_rect){bx, by, bw, bh},
-                     va_premult(0, 0, 0, 150));
-        unsigned peak = 1;
-        for (int i = 0; i < 64; i++)
-            if (f->stats->hist[i] > peak) peak = f->stats->hist[i];
-        unsigned lo_pct = va_percent_x10(f->stats->low_clip, f->stats->samples);
-        for (int i = 0; i < 64; i++) {
-            int bar_h = (int)(((unsigned long long)f->stats->hist[i] *
-                               (unsigned)(bh - 16)) / peak);
-            if (!bar_h && f->stats->hist[i]) bar_h = 1;
-            unsigned col = va_premult(232, 232, 232, 215);
-            if (i == 0 && lo_pct > 5) col = va_premult(255, 70, 70, 235);
-            if (i == 63 && f->stats->clip99) col = va_premult(255, 70, 70, 235);
-            va_fill_rect((struct va_rect){bx + 6 + i * 3, by + bh - 8 - bar_h,
-                                          2, bar_h}, col);
-        }
+                     va_aid_color(255, 255, 255, 230));
     }
     /* Centre luma readout (IRE percent of the middle-sixth sample). */
     if (p->center && f->stats && f->stats->center_n) {
@@ -1803,13 +2134,13 @@ static void va_draw_assist(const struct va_prefs *p,
         char text[16];
         snprintf(text, sizeof text, "%u%%", pct);
         int cx = eff.x + eff.w / 2, cy = eff.y + eff.h / 2;
-        unsigned tick = va_premult(255, 255, 255, 190);
+        unsigned tick = va_aid_color(255, 255, 255, 190);
         va_hline(cx - 14, cy, 8, 1, tick);
         va_hline(cx + 7, cy, 8, 1, tick);
         va_vline(cx, cy - 14, 8, 1, tick);
         va_vline(cx, cy + 7, 8, 1, tick);
         va_draw_text(cx - va_text_w(text, 3) / 2, cy - 26, text, 3,
-                     va_premult(255, 255, 255, 235));
+                     va_aid_color(255, 255, 255, 235));
     }
     /* Picture-in-picture check focus (frame required): centre crop of the liveview frame at
      * native pixels, nearest-neighbour enlarged. It magnifies the captured
@@ -1857,14 +2188,14 @@ static void va_draw_assist(const struct va_prefs *p,
                 }
             }
         }
-        unsigned border = va_premult(255, 255, 255, 230);
+        unsigned border = va_aid_color(255, 255, 255, 230);
         va_dirty_mark(bx, by, bx + pw, by + ph);
         va_hline(bx, by, pw, 1, border);
         va_hline(bx, by + ph - 1, pw, 1, border);
         va_vline(bx, by, ph, 1, border);
         va_vline(bx + pw - 1, by, ph, 1, border);
         va_draw_text(bx + 8, by + ph - 18, "1:1", 2,
-                     va_premult(255, 255, 255, 235));
+                     va_aid_color(255, 255, 255, 235));
     }
 }
 /* Status contract for the settings page: heartbeat_ms is
@@ -1897,8 +2228,8 @@ static void va_write_status(const char *state_txt, int source,
     fprintf(f, "dynamic=%s\n", dynamic_state > 0 ? "on"
                                : dynamic_state == 0 ? "unavailable" : "off");
     fprintf(f, "source=%s\n", source == 1 ? "lcd" : source == 2 ? "menu" : "none");
-    fprintf(f, "grid=%d\nmask=%d\nzebra=%d\nhist=%d\ncenter=%d\npip=%d\nghost=%d\n",
-            p->grid, p->mask, p->zebra, p->hist, p->center, p->pip, p->ghost);
+    fprintf(f, "mask=%d\nzebra=%d\ncenter=%d\npip=%d\nghost=%d\n",
+            p->mask, p->zebra, p->center, p->pip, p->ghost);
     if (st && st->samples) {
         fprintf(f, "clip95_x10=%u\nclip99_x10=%u\nlow_x10=%u\n",
                 va_percent_x10(st->clip95, st->samples),
@@ -1919,6 +2250,8 @@ int main(int argc, char **argv) {
         return 64;
     }
     const char *root = argv[1];
+    struct nx_perf_tuning tuning;
+    nx_perf_load(&tuning,root);
     const char *media_root = argc > 2 ? argv[2] : "/mnt/mmc/DCIM";
     signal(SIGTERM, va_on_signal);
     signal(SIGINT, va_on_signal);
@@ -1936,15 +2269,27 @@ int main(int argc, char **argv) {
     if (!va_raw_w || !va_raw_h) { va_log("empty display geometry"); return 70; }
     va_cw = va_raw_h; /* logical width  = raw height (rotated panel) */
     va_ch = va_raw_w; /* logical height = raw width */
-    if (DefaultDepth(va_display, screen) != 24 &&
-        DefaultDepth(va_display, screen) != 32) {
-        va_log("unsupported depth=%d", DefaultDepth(va_display, screen));
+    va_depth = DefaultDepth(va_display, screen);
+    if (va_depth != 24 && va_depth != 32) {
+        va_log("unsupported depth=%d", va_depth);
         return 70;
     }
+    struct va_prefs prefs;
+    memset(&prefs, 0, sizeof prefs);
+    va_load_prefs(root, &prefs);
+    if (!va_shape_init()) {
+        /* Without SHAPE 1.1 bounding+input masks, depth 24 has no safe
+         * transparency or touch pass-through: stay hidden and exit. */
+        va_write_status("hidden", 0, &prefs, NULL,
+                        (struct va_rect){0, 0, (int)va_cw, (int)va_ch}, 0, 0,
+                        -1, va_now_ms());
+        XCloseDisplay(va_display);
+        return 0;
+    }
     va_image = XCreateImage(va_display,
-                            DefaultVisual(va_display, screen),
-                            DefaultDepth(va_display, screen), ZPixmap, 0, NULL,
-                            (unsigned)va_raw_w, (unsigned)va_raw_h, 32, 0);
+                            DefaultVisual(va_display, screen), va_depth,
+                            ZPixmap, 0, NULL, (unsigned)va_raw_w,
+                            (unsigned)va_raw_h, 32, 0);
     if (!va_image || va_image->bits_per_pixel != 32 ||
         va_image->byte_order != LSBFirst) {
         va_log("unsupported XImage path");
@@ -1957,8 +2302,8 @@ int main(int argc, char **argv) {
         va_log("allocation failed");
         return 71;
     }
-    va_log("started raw=%ux%u logical=%ux%u root=%s", va_raw_w, va_raw_h,
-           va_cw, va_ch, root);
+    va_log("started raw=%ux%u logical=%ux%u depth=%d root=%s", va_raw_w,
+           va_raw_h, va_cw, va_ch, va_depth, root);
     struct va_frame_buf fb;
     memset(&fb, 0, sizeof fb);
     struct va_thumb thumb;
@@ -1966,11 +2311,9 @@ int main(int argc, char **argv) {
     struct va_ghost_watch ghost_watch;
     memset(&ghost_watch, 0, sizeof ghost_watch);
     ghost_watch.fd = -1;
-    struct va_prefs prefs;
-    memset(&prefs, 0, sizeof prefs);
-    unsigned long long stamp = 0;
+    unsigned long long stamp = va_state_stamp(root);
     unsigned last_token = 0;
-    int have_token = 0, was_mapped = 0, parent_waited = 0;
+    int have_token = 0, parent_waited = 0;
     long long last_status_ms = 0;
     struct va_rect last_eff = {0, 0, 0, 0};
     int last_prefs_key = -1;
@@ -1978,19 +2321,41 @@ int main(int argc, char **argv) {
     unsigned last_ghost_version = 0;
     while (!va_stop) {
         long long now = va_now_ms();
+        int yield_now = 0;
         XEvent event;
         while (XPending(va_display)) {
             XNextEvent(va_display, &event);
-            if (event.type == Expose && event.xexpose.window == va_window) {
-                was_mapped = 0; /* force a redraw by token invalidation below */
-                va_dirty_full();
+            if (event.xany.window != va_window) continue;
+            if (event.type == Expose) {
+                if (event.xexpose.count == 0) {
+                    va_force_redraw = 1;
+                    va_force_full_upload = 1;
+                    va_dirty_full();
+                }
+            } else if (event.type == VisibilityNotify) {
+                if (event.xvisibility.state != VisibilityUnobscured) {
+                    yield_now = 1;
+                } else {
+                    va_force_redraw = 1;
+                    va_force_full_upload = 1;
+                }
+            } else if (event.type == DestroyNotify) {
+                va_window = None;
+                va_window_mapped = 0;
+                va_mapped = 0;
             }
+        }
+        if (yield_now) {
+            va_hide_window();
+            have_token = 0;
+            last_prefs_key = -1;
         }
         unsigned long long fresh_stamp = va_state_stamp(root);
         if (fresh_stamp != stamp) {
             stamp = fresh_stamp;
             va_load_prefs(root, &prefs);
             have_token = 0;
+            va_force_redraw = 1;
         }
         if (!va_prefs_any(&prefs)) {
             va_log("all aids off, exiting");
@@ -2045,10 +2410,8 @@ int main(int argc, char **argv) {
         }
         frame.eff = eff;
         va_ghost_tick(&ghost_watch, &thumb, media_root, now, prefs.ghost);
-        int prefs_key = prefs.grid * 100000 + prefs.mask * 10000 +
-                        prefs.zebra * 1000 + prefs.hist * 100 +
-                        prefs.center * 10 + prefs.pip * 1000000 +
-                        prefs.ghost * 10000000;
+        int prefs_key = prefs.mask * 10000 + prefs.zebra * 1000 +
+                        prefs.center * 10 + prefs.pip * 100000 + prefs.ghost * 1000000;
         int geo_changed = eff.x != last_eff.x || eff.y != last_eff.y ||
                           eff.w != last_eff.w || eff.h != last_eff.h;
         int frame_changed = have_frame &&
@@ -2056,31 +2419,43 @@ int main(int argc, char **argv) {
         int static_changed = geo_changed ||
             prefs_key != last_prefs_key ||
             thumb.version != last_ghost_version ||
-            have_frame != last_have_frame || !was_mapped;
-        int show = stock > 0 && va_prefs_any(&prefs);
-        if (show) {
-            if (va_ensure_window()) {
-                if (static_changed || frame_changed) {
-                    va_draw_assist(&prefs, &frame, &thumb);
-                    va_upload();
-                    last_token = frame.seq_token;
-                    have_token = have_frame;
-                    was_mapped = 1;
-                    last_eff = eff;
-                    last_prefs_key = prefs_key;
-                    last_ghost_version = thumb.version;
+            have_frame != last_have_frame || !va_mapped || va_force_redraw;
+        int want_show = stock > 0 && va_prefs_any(&prefs) &&
+                        !va_panel_blocking(now);
+        if (want_show) {
+            int presented = va_mapped;
+            if (static_changed || frame_changed) {
+                if (va_force_redraw) {
+                    va_canvas_reset();
+                    va_force_full_upload = 1;
                 }
-                va_map_window();
+                va_draw_assist(&prefs, &frame, &thumb);
+                va_have_drawn = 1;
+                last_token = frame.seq_token;
+                have_token = have_frame;
+                last_eff = eff;
+                last_prefs_key = prefs_key;
+                last_ghost_version = thumb.version;
+                va_force_redraw = 0;
+                presented = va_present_canvas();
+            }
+            if (presented) {
                 parent_waited = 0;
-            } else if (++parent_waited > 30) {
-                va_log("no stock parent after retries, exiting");
-                break;
+            } else if (!va_panel_blocking(now) && stock > 0 &&
+                       va_window == None) {
+                if (++parent_waited > 30) {
+                    va_log("no stock parent after retries, exiting");
+                    break;
+                }
+            } else {
+                parent_waited = 0;
             }
         } else {
             va_hide_window();
-            was_mapped = 0;
             have_token = 0;
-            va_dirty_full();
+            last_prefs_key = -1;
+            va_force_redraw = 1;
+            parent_waited = 0;
         }
         last_have_frame = have_frame;
         if (now - last_status_ms >= 1000) {
@@ -2088,11 +2463,12 @@ int main(int argc, char **argv) {
             int dyn_state = !dyn_on ? -1 : have_frame ? 1 : 0;
             va_write_status(have_frame && va_mapped ? "live" : "hidden",
                             have_frame ? frame.source : 0, &prefs,
-                            have_frame ? frame.stats : NULL,
-                            eff, show && va_mapped, stock, dyn_state, now);
+                            have_frame ? frame.stats : NULL, eff,
+                            va_mapped && stock > 0, stock, dyn_state, now);
         }
-        long long wait_ms = dyn_on ? (stock > 0 ? VA_DYNAMIC_MS : 500)
-                                   : VA_STATIC_MS;
+        long long wait_ms = dyn_on ? (stock > 0 ? tuning.va_dynamic_ms : 500)
+                                   : tuning.va_static_ms;
+        if (!want_show && stock > 0 && wait_ms > 250) wait_ms = 250;
         fd_set rfds;
         FD_ZERO(&rfds);
         int xfd = ConnectionNumber(va_display);
@@ -2118,9 +2494,39 @@ int main(int argc, char **argv) {
                         va_now_ms());
     }
     va_hide_window();
-    if (va_window) XDestroyWindow(va_display, va_window);
+    va_destroy_window();
+    if (va_shape_image) {
+        free(va_shape_image->data);
+        va_shape_image->data = NULL;
+        XDestroyImage(va_shape_image);
+        va_shape_image = NULL;
+    }
+    if (va_backing) {
+        XFreePixmap(va_display, va_backing);
+        va_backing = 0;
+    }
+    if (va_shape_pixmap) {
+        XFreePixmap(va_display, va_shape_pixmap);
+        va_shape_pixmap = 0;
+    }
+    if (va_shape_gc) {
+        XFreeGC(va_display, va_shape_gc);
+        va_shape_gc = NULL;
+    }
+    if (va_image) {
+        free(va_image->data);
+        va_image->data = NULL;
+        XDestroyImage(va_image);
+        va_image = NULL;
+    }
+    if (va_gc) {
+        XFreeGC(va_display, va_gc);
+        va_gc = NULL;
+    }
+    XSync(va_display, False);
     XCloseDisplay(va_display);
     free(thumb.rgb);
+    va_ghost_cache_reset();
     free(fb.data);
     va_log("stopped");
     return 0;

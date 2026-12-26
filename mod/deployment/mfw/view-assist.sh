@@ -21,11 +21,14 @@ read_pref() {
     if [ -f "$DATA/.state/$1" ] && [ ! -L "$DATA/.state/$1" ]; then
         IFS= read -r value < "$DATA/.state/$1" || value=0
     fi
-    case $value in 0|1|2) ;; *) value=0 ;; esac
+    case $1:$value in
+        view-mask:[012]|view-zebra:[012]|view-center:[01]|view-pip:[01]|view-ghost:[01]) ;;
+        *) value=0 ;;
+    esac
     printf '%s\n' "$value"
 }
 any_on() {
-    for name in view-grid view-mask view-zebra view-hist view-center view-pip view-ghost; do
+    for name in view-mask view-zebra view-center view-pip view-ghost; do
         [ "$(read_pref "$name")" != 0 ] && return 0
     done
     return 1
@@ -61,13 +64,11 @@ case $action in
         stop_daemon
         printf '取景辅助已关闭\n' ;;
     status)
-        printf '网格：%s\n' "$(read_pref view-grid)"
-        printf '遮幅：%s\n' "$(read_pref view-mask)"
-        printf '斑马纹：%s\n' "$(read_pref view-zebra)"
-        printf '直方图：%s\n' "$(read_pref view-hist)"
-        printf '中心读数：%s\n' "$(read_pref view-center)"
-        printf '画中画：%s\n' "$(read_pref view-pip)"
-        printf '鬼影：%s\n' "$(read_pref view-ghost)"
+        printf '宽银幕遮幅：%s\n' "$(read_pref view-mask)"
+        printf '高光斑马纹：%s\n' "$(read_pref view-zebra)"
+        printf '中心亮度：%s\n' "$(read_pref view-center)"
+        printf '局部放大窗：%s\n' "$(read_pref view-pip)"
+        printf '上张叠影：%s\n' "$(read_pref view-ghost)"
         if pid=$(running_pid); then printf '进程：运行中 (PID %s)\n' "$pid";
         else printf '进程：未运行\n'; fi ;;
     start|sync)

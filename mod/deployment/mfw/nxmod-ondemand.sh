@@ -20,6 +20,23 @@ exec 9>"$STATE/nxmod-ondemand.lock" || exit 1
 flock -n 9 || exit 0
 fn_note 'nxmod ondemand watcher begin'
 
+idle_delay=0.500
+conf=$source_root/.state/perf-tuning.conf
+if [ -f "$conf" ] && [ ! -L "$conf" ] && [ "$(stat -c %s "$conf")" -le 4096 ]; then
+    # Read once. Never source card contents as shell commands.
+    idle_delay=$(LC_ALL=C awk '
+        BEGIN { ms=500 }
+        { bytes+=length($0)+1; if (bytes>4097) { ms=500; exit } }
+        { sub(/#.*/, "") }
+        /^[ \t]*ondemand_poll_ms[ \t]*=[ \t]*[-+]?[0-9]+[ \t\r]*$/ {
+            sub(/^[^=]*=/, ""); ms=$0+0
+            if (ms<200) ms=200
+            if (ms>2000) ms=2000
+        }
+        END { printf "%d.%03d", int(ms/1000), ms%1000 }
+    ' "$conf") || idle_delay=0.500
+fi
+
 while :; do
     [ -e "$ROOT/DISABLED" ] && exit 0
     if [ -e "$request" ]; then
@@ -27,10 +44,10 @@ while :; do
     elif [ -e "$request_alt" ]; then
         req=$request_alt
     else
-        sleep 0.5 2>/dev/null || sleep 1
+        sleep "$idle_delay" 2>/dev/null || sleep 1
         continue
     fi
-    [ -f "$req" ] && [ ! -L "$req" ] || { sleep 0.5 2>/dev/null || sleep 1; continue; }
+    [ -f "$req" ] && [ ! -L "$req" ] || { sleep "$idle_delay" 2>/dev/null || sleep 1; continue; }
     action=
     IFS= read -r action < "$req" || action=
     rm -f "$req" || :

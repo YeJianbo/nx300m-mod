@@ -41,6 +41,9 @@ case $ROOT in *[!A-Za-z0-9_./-]*) fail 'unsupported data root' ;; esac
 case $(uname -m) in armv7l) ;; *) fail 'native ARMv7 required' ;; esac
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH NX300M_MOD_SOURCE_ROOT NX300M_MOD_SOURCE_ID
 export NX300M_MOD_ROOT="$ROOT"
+if [ -e /var/run/nx300m-lut-trace-enabled ] || [ -e "$CODE_ROOT/TRACE_HTTP" ]; then
+    export NX_LUT_COMPAT_POLL=1
+fi
 # Still upgrades and preview controls both stop the same target threads.
 # Serialize them before any ptrace operation; retain unresolved recovery state.
 if [ "$operation" != status ]; then

@@ -111,6 +111,7 @@ struct nx_sfr_config {
     unsigned fx;
     /* Set once at install from the ARM kernel's AT_HWCAP. */
     unsigned still_neon;
+    unsigned capture_settle_ms;
 #endif
 };
 enum nx_sfr_probe_state {
@@ -137,7 +138,7 @@ struct nx_sfr_capture_owner { volatile unsigned tid; unsigned native,skipped,ope
  * its own full re-validation; the loader never writes config directly here. */
 struct nx_sfr_mailbox {
     volatile unsigned seq;
-    unsigned checksum, generation, strength, fps_limit, fx;
+    unsigned checksum, generation, strength, fps_limit, fx, capture_settle_ms;
     char look_id[NX_SF_LOOK_ID_SIZE];
     unsigned short table[NX_SF_TABLE_WORDS];
 };

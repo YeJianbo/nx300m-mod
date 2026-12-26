@@ -118,7 +118,7 @@ export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu"
  -mfloat-abi=soft -fno-pic -no-pie -fno-stack-protector \
  -nostdlib -nostartfiles -Wl,-e,_start -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
  -Wl,--allow-shlib-undefined -Wl,-rpath-link,"$rf/usr/lib" -Wl,-rpath-link,"$rf/lib" \
- mod/metol/remote/remote.c mod/metol/remote/compat.c "$src/nx_model.c" "$src/status.c" "$src/util.c" "$src/command.c" "$mg/mongoose.c" \
+ mod/metol/remote/remote.c mod/metol/remote/compat.c mod/metol/remote/manual_lens_exif.c "$src/nx_model.c" "$src/status.c" "$src/util.c" "$src/command.c" "$mg/mongoose.c" \
  work/reference/metol/test_server/nxui/nxui_model.c \
  work/reference/metol/test_server/filmlab/src/crt0_arm.S \
  "$rf/usr/lib/libX11.so.6" "$rf/usr/lib/libXext.so.6" "$rf/usr/lib/libXtst.so.6" "$rf/usr/lib/libjpeg.so.8" \

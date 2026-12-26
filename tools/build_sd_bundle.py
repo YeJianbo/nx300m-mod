@@ -200,6 +200,8 @@ def build(remote=None, *, lut_method=DEFAULT_METHOD):
                 PROJECT / 'outputs/focus-ctl/focus_ctl.arm',
                 PROJECT / 'outputs/controls/back-focus-ram/back_focus_ram.arm',
                 PROJECT / 'outputs/controls/view-assist/view_assist.arm',
+                PROJECT / 'outputs/controls/manual-lens/manual-lens-probe.arm',
+                PROJECT / 'outputs/deployment/cs-live-loader/cs_live_loader.arm',
                 PROJECT / 'outputs/controls/shutter-safe-ram/shutter_safe_ram.arm',
                 PROJECT / 'outputs/controls/auto-iso-ram/auto_iso_ram.arm',
                 PROJECT / 'outputs/controls/high-iso-nr-ram/high_iso_nr_ram.arm',
@@ -235,6 +237,7 @@ def build(remote=None, *, lut_method=DEFAULT_METHOD):
     for source, target in (
         (PROJECT / 'outputs/deployment/smartfilter-session/smartfilter_ram.bin', lib_dir / 'smartfilter_ram.bin'),
         (PROJECT / 'outputs/deployment/lut-live-loader/lut_ram_blob.bin', lib_dir / 'lut_ram_blob.bin'),
+        (PROJECT / 'outputs/controls/manual-lens/cs-ram/manual_lens_cs_ram.bin', lib_dir / 'manual_lens_cs_ram.bin'),
     ):
         shutil.copyfile(source, target)
     shutil.copytree(web, root / 'web_root')

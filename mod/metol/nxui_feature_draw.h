@@ -30,6 +30,7 @@ static void feature_key_hint(struct nk_command_buffer *canvas,float x,const char
 }
 
 static void draw_feature_page(void) {
+    if(feature_lens_modal_active()){feature_lens_draw_modal();return;}
     static const char *titles[]={"","","","镜头管理","曝光增强","系统设置",
         "选择镜头","手机连接","模块状态","镜头信息","拍摄优化","机身状态","SRW 换色","取景辅助","间隔拍摄","柔光与颗粒","另存 JPEG"};
     const struct nk_user_font *font=ctx->style.font;

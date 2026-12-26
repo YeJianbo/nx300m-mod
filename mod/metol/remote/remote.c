@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include <arpa/inet.h>
+#include "../../../runtime/perf_tuning.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <limits.h>
@@ -36,6 +37,7 @@
 #include "status.h"
 #include "http_auth.h"
 #include "media_replace.h"
+#include "manual_lens_exif.h"
 
 extern Bool XTestFakeKeyEvent(Display *, unsigned int, Bool, unsigned long);
 extern Bool XTestFakeButtonEvent(Display *, unsigned int, Bool, unsigned long);
@@ -2769,6 +2771,7 @@ int main(int argc,char **argv) {
      * reads from a stalled or malicious sender at a fixed ceiling. */
     server->recv_mbuf_limit=NX_RECV_LIMIT_BYTES;
     nx_discovery_init(server->sock,get_nx_model_name(),get_nx_model_version());
+    nx_manual_lens_exif_init();
     fprintf(stderr,"NX_REMOTE_READY model=%s version=%s listen=%s media=%s source=stock-LCD-and-X11\n",get_nx_model_name(),get_nx_model_version(),listen,media_root);
     custom_key_init();
     wifi_key_init();
@@ -2778,6 +2781,8 @@ int main(int argc,char **argv) {
     /* The supervisor creates "starting" before fork. Publish only after the
      * HTTP listener and key helpers are initialized; readers still verify the
      * exact daemon identity before accepting this RAM-only notification. */
+    struct nx_perf_tuning tuning;
+    nx_perf_load(&tuning,nx_lut_data_root());
     int result=0;
     if (publish_ready()<0) { perror("NX REMOTE: readiness notification");stopping=1;result=6; }
     unsigned int traced_polls=0;
@@ -2797,19 +2802,17 @@ int main(int argc,char **argv) {
             NX_UPLOAD_SLICE_INTERVAL_MS : (mjpeg_active_count > 0 ? 16 : 50);
         mg_mgr_poll(&manager, poll_ms);
         if (trace_poll) { fprintf(stderr,"NX_REMOTE_HTTP poll_end=%u\n",traced_polls);traced_polls++; }
-        /* Low-frequency housekeeping polls are throttled to 250 ms during
-         * high-rate file transfers, MJPEG streaming, or staged uploads so
-         * the single-core SoC stops spinning them 60-200 times/s. */
+        /* Keep input, active transfers and pause handling on the fast path. */
         long long poll_now=now_ms();
         ex_poll();rp_poll();
         if (media_paused) media_io_poll(&manager);
-        xw_poll();panel_shortcut_poll();custom_key_poll();wifi_key_poll();menu_key_poll();rec_key_poll();
-        if (!last_slow_poll_ms || poll_ms>=50 || poll_now-last_slow_poll_ms>=250) {
+        xw_poll();xw_input_watchdog();panel_shortcut_poll();custom_key_poll();wifi_key_poll();menu_key_poll();rec_key_poll();
+        if (!last_slow_poll_ms || poll_now-last_slow_poll_ms>=tuning.remote_housekeeping_ms) {
             last_slow_poll_ms=poll_now;
             media_power_poll();qs_poll();nx_body_poll();usb_storage_poll(0);
             if (!media_paused) media_io_poll(&manager);
-            nx_media_watch_poll();nx_discovery_poll(media_paused);xw_input_watchdog();
+            nx_media_watch_poll();nx_manual_lens_exif_poll(media_root, media_paused, nx_media_current_mount_id);nx_discovery_poll(media_paused);
         }
     }
-    usb_storage_shutdown();custom_key_shutdown();wifi_key_shutdown();menu_key_shutdown();rec_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_scratch);mjpeg_scratch=NULL;mjpeg_scratch_cap=0;media_power_shutdown();mg_mgr_free(&manager);xw_shutdown();return result;
+    usb_storage_shutdown();custom_key_shutdown();wifi_key_shutdown();menu_key_shutdown();rec_key_shutdown();ex_release();if (rp_task.active) rp_release();qs_shutdown();gp_clear();nv12_jpeg_encoder_free(&mjpeg_encoder);free(mjpeg_scratch);mjpeg_scratch=NULL;mjpeg_scratch_cap=0;media_power_shutdown();nx_manual_lens_exif_shutdown();mg_mgr_free(&manager);xw_shutdown();return result;
 }
