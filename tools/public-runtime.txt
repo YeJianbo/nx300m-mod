@@ -258,6 +258,7 @@ tools/host_shell.py
 tools/build_remote.py
 tools/check_workspace_size.py
 tools/check_markdown_links.py
+tools/update_readme_apk.py
 tools/build_original_looks.py
 tools/deployment_boot_chain.py
 tools/deployment_pic_literals.py

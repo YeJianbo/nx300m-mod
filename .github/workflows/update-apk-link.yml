@@ -1,0 +1,38 @@
+name: update apk link
+
+# 发布、编辑或删除 Release 后，自动遍历最近 Releases 找到最新的
+# NXConnect APK 附件，并同步更新 README.md 中的直链与版本徽章。
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-apk-link:
+    name: sync latest NXConnect APK link
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Probe releases and update README
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tools/update_readme_apk.py --repo "${{ github.repository }}" --files README.md
+      - name: Commit if changed
+        run: |
+          if git diff --quiet README.md; then
+            echo 'No README change needed.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add README.md
+          git commit -m 'chore: sync latest NXConnect APK link in README'
+          git push origin main
