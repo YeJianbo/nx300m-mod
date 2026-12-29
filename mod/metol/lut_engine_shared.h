@@ -2116,29 +2116,26 @@ static inline int nx_lut_lock(int nonblocking,int exclusive) {
      * keep the flock after this engine exits. Ownership stays with the
      * engine process only. */
     int fd=open("/var/run/nx300m-lut-engine.lock",O_RDONLY|O_CREAT|O_CLOEXEC,0600);if (fd<0) return -1;
-    int flags=(exclusive?LOCK_EX:LOCK_SH)|(nonblocking?LOCK_NB:0);
-    if (!flock(fd,flags)) return fd;
-    int error=errno;
-    if (nonblocking||(error!=EWOULDBLOCK&&error!=EINTR)) { close(fd);errno=error;return -1; }
-    /* The panel blocks here while another engine owns the control lock. A
-     * plain blocking flock has no bound: an orphaned control chain left
-     * behind by an abandoned apply (see service_control's "abandon, do not
-     * signal" path) keeps the lock until it finishes, and the panel then
-     * hangs with no log line at all. Wait a bounded time, printing one line
-     * so the next occurrence is diagnosable, then fail instead of hanging. */
+    /* Every attempt is nonblocking. A first blocking flock would bypass the
+     * bounded wait below entirely: while another engine (for example an
+     * abandoned browsing-restore chain) owns the lock, the panel would hang
+     * with no log line at all instead of timing out diagnosably. */
+    int flags=(exclusive?LOCK_EX:LOCK_SH)|LOCK_NB;
     unsigned elapsed=0;
     int announced=0;
-    while (elapsed<15000) {
-        struct timespec pause={0,50000000};
-        nanosleep(&pause,0);
-        elapsed+=50;
+    for (;;) {
         if (!flock(fd,flags)) return fd;
-        error=errno;
+        int error=errno;
         if (error!=EWOULDBLOCK&&error!=EINTR) { close(fd);errno=error;return -1; }
+        if (nonblocking) { close(fd);errno=error;return -1; }
+        if (elapsed>=15000) break;
         if (!announced&&elapsed>=1000) {
             announced=1;
             fputs("LUT_LOCK waiting owner=another-engine elapsed_ms=1000\n",stderr);
         }
+        struct timespec pause={0,50000000};
+        nanosleep(&pause,0);
+        elapsed+=50;
     }
     fputs("LUT_LOCK timeout elapsed_ms=15000; control lock still held by another engine\n",stderr);
     close(fd);errno=ETIMEDOUT;return -1;

@@ -64,6 +64,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/file.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
@@ -303,14 +304,45 @@ static int va_menu_stats_valid;
  * - snapshots are seqlock reads either way; a stolen lease just leaves
  *   the daemon passive for that tick. */
 static int va_menu_owned;
-static int va_panel_alive_cached;
-static long long va_panel_check_ms;
-static int va_panel_alive(long long now) {
-    if (now - va_panel_check_ms < 1000) return va_panel_alive_cached;
-    va_panel_check_ms = now;
-    va_panel_alive_cached = 0;
+/* Probe the launcher lock files non-blockingly. A panel launcher inherits
+ * this lock across exec (or nxui takes it for --mfw-services), so a busy
+ * lock means a panel exists or is being launched. The lock is released
+ * immediately: this probe never blocks panel startup and does not cover
+ * an unlocked manual nxui launch, which the window scan below still sees.
+ * Returns 1 held, 0 not held/absent, -1 probe unavailable. */
+static int va_panel_lock_probe_path(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    int locked;
+    do {
+        locked = flock(fd, LOCK_EX | LOCK_NB);
+    } while (locked < 0 && errno == EINTR);
+    if (locked == 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 0;
+    }
+    int err = errno;
+    close(fd);
+    return (err == EWOULDBLOCK || err == EAGAIN) ? 1 : -1;
+}
+static int va_panel_lock_busy(void) {
+    static const char *const paths[] = {
+        "/tmp/nx300m-panel-launch.lock",
+        "/tmp/nx300m-panel-launch-flash.lock",
+    };
+    int unavailable = 0;
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        int r = va_panel_lock_probe_path(paths[i]);
+        if (r > 0) return 1;
+        if (r < 0) unavailable = 1;
+    }
+    return unavailable ? -1 : 0;
+}
+static int va_panel_proc_scan(void) {
     DIR *dir = opendir("/proc");
     if (!dir) return 0;
+    int found = 0;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         char *end = NULL;
@@ -323,12 +355,40 @@ static int va_panel_alive(long long now) {
         target[n] = 0;
         size_t len = strlen(target);
         if (len > 9 && !strcmp(target + len - 9, "/nxui.arm")) {
-            va_panel_alive_cached = 1;
+            found = 1;
             break;
         }
     }
     closedir(dir);
-    return va_panel_alive_cached;
+    return found;
+}
+static long long va_panel_proc_check_ms;
+static int va_panel_proc_cached;
+static long long va_panel_tick_ms;
+static int va_panel_tick_valid;
+static int va_panel_tick_alive;
+static int va_panel_alive(long long now) {
+    if (va_panel_tick_valid && va_panel_tick_ms == now)
+        return va_panel_tick_alive;
+    va_panel_tick_ms = now;
+    va_panel_tick_valid = 1;
+    int lock = va_panel_lock_busy();
+    if (lock > 0) {
+        va_panel_tick_alive = 1;
+    } else if (lock == 0) {
+        va_panel_tick_alive = 0;
+    } else {
+        /* Lock probe unavailable: keep the previous /proc fallback with
+         * its 1 s cache so the uncovered-entry path still works. */
+        if (va_panel_proc_check_ms == 0 ||
+            now < va_panel_proc_check_ms ||
+            now - va_panel_proc_check_ms >= 1000) {
+            va_panel_proc_check_ms = now;
+            va_panel_proc_cached = va_panel_proc_scan();
+        }
+        va_panel_tick_alive = va_panel_proc_cached;
+    }
+    return va_panel_tick_alive;
 }
 static void va_menu_release(void) {
     if (va_menu_map && va_menu_owned) {
@@ -1435,6 +1495,9 @@ static int va_shape_ok, va_shape_major, va_shape_minor;
 static Pixmap va_shape_pixmap;
 static Pixmap va_backing;
 static XImage *va_shape_image;
+static unsigned char *va_shape_scratch;
+static int va_shape_committed;
+static int va_shape_pixmap_valid;
 static GC va_shape_gc;
 static int va_force_redraw = 1;
 static int va_force_full_upload = 1;
@@ -1605,11 +1668,33 @@ static int va_panel_visible(void) {
     va_x_error = saved;
     return found;
 }
+/* The window tree only changes when a panel maps/unmaps; visibility events
+ * hide immediately, and a fresh scan is forced before mapping a new window.
+ * Between those points cache the result to avoid walking the whole tree on
+ * every dynamic frame. */
+#define VA_PANEL_WINDOW_SCAN_MS 1000LL
+static long long va_panel_window_check_ms;
+static int va_panel_window_found;
+static int va_panel_window_valid;
+static void va_panel_window_invalidate(void) {
+    va_panel_window_valid = 0;
+    va_panel_window_check_ms = 0;
+}
+static int va_panel_window_cached(long long now, int force) {
+    if (force || !va_panel_window_valid || now < va_panel_window_check_ms ||
+        now - va_panel_window_check_ms >= VA_PANEL_WINDOW_SCAN_MS) {
+        va_panel_window_found = va_panel_visible();
+        va_panel_window_check_ms = now;
+        va_panel_window_valid = 1;
+    }
+    return va_panel_window_found;
+}
+static int va_panel_blocking_ex(long long now, int force_window) {
+    if (va_panel_alive(now)) return 1;
+    return va_panel_window_cached(now, force_window);
+}
 static int va_panel_blocking(long long now) {
-    if (va_panel_visible()) return 1;
-    /* nxui.arm owns all MOD panels; while it is alive a panel may be one
-     * map request away, so never race it to the top at startup either. */
-    return va_panel_alive(now);
+    return va_panel_blocking_ex(now, 0);
 }
 static int va_shape_init(void) {
     int event_base = 0, error_base = 0, major = 0, minor = 0;
@@ -1641,13 +1726,6 @@ static int va_shape_init(void) {
     va_log("shape ready=%d.%d event=%d error=%d", major, minor, event_base,
            error_base);
     return 1;
-}
-static void va_shape_empty(Window w) {
-    if (!va_shape_ok || !w) return;
-    XShapeCombineRectangles(va_display, w, ShapeBounding, 0, 0, NULL, 0,
-                            ShapeSet, Unsorted);
-    XShapeCombineRectangles(va_display, w, ShapeInput, 0, 0, NULL, 0,
-                            ShapeSet, Unsorted);
 }
 static int va_shape_resources(void) {
     int screen = DefaultScreen(va_display);
@@ -1681,6 +1759,11 @@ static int va_shape_resources(void) {
             va_shape_image = NULL;
             return 0;
         }
+    }
+    if (!va_shape_scratch) {
+        va_shape_scratch = calloc(
+            (size_t)va_shape_image->bytes_per_line * va_raw_h, 1);
+        if (!va_shape_scratch) return 0;
     }
     return 1;
 }
@@ -1744,7 +1827,6 @@ static int va_ensure_window(void) {
     if (!va_window) return 0;
     XStoreName(va_display, va_window, "NX300M-ViewAssist");
     va_x_error = 0;
-    va_shape_empty(va_window);
     XSync(va_display, False);
     if (va_x_error) {
         va_x_error = 0;
@@ -1778,23 +1860,34 @@ static void va_hide_window(void) {
     va_force_redraw = 1;
     va_force_full_upload = 1;
 }
-/* Build the raw portrait 1-bit bounding mask from the logical canvas.
+/* Build the raw portrait 1-bit bounding mask from the logical canvas into
+ * the scratch bitmap; the caller compares it with the committed copy before
+ * uploading. 16x16 tiles keep the transposed writes local to L1 instead of
+ * striding across the whole bit-row for every logical row.
  * XShape masks are window coordinates: raw_x = H-1-logical_y, raw_y = x. */
 static unsigned va_shape_mask_build(void) {
-    if (!va_shape_image || !va_shape_image->data) return 0;
-    unsigned char *bits = (unsigned char *)va_shape_image->data;
+    if (!va_shape_image || !va_shape_image->data || !va_shape_scratch)
+        return 0;
+    unsigned char *bits = va_shape_scratch;
     unsigned rb = (unsigned)va_shape_image->bytes_per_line;
     memset(bits, 0, (size_t)rb * va_raw_h);
     unsigned count = 0;
-    for (unsigned y = 0; y < va_ch; y++) {
-        unsigned rx = va_ch - 1U - y;
-        const unsigned *row = va_canvas + (size_t)y * va_cw;
-        for (unsigned x = 0; x < va_cw; x++) {
-            if (!((row[x] >> 24) & 0xffu)) continue;
-            /* XYBitmap LSBFirst: leftmost pixel of a byte is its LSB. */
-            bits[(size_t)x * rb + (rx >> 3)] |=
-                (unsigned char)(1u << (rx & 7u));
-            count++;
+    for (unsigned ty = 0; ty < va_ch; ty += 16) {
+        unsigned ty_end = ty + 16 < va_ch ? ty + 16 : va_ch;
+        for (unsigned tx = 0; tx < va_cw; tx += 16) {
+            unsigned tx_end = tx + 16 < va_cw ? tx + 16 : va_cw;
+            for (unsigned y = ty; y < ty_end; y++) {
+                unsigned rx = va_ch - 1U - y;
+                unsigned col = rx >> 3;
+                unsigned char bit = (unsigned char)(1u << (rx & 7u));
+                const unsigned *row = va_canvas + (size_t)y * va_cw;
+                for (unsigned x = tx; x < tx_end; x++) {
+                    if (!(row[x] >> 24)) continue;
+                    /* XYBitmap LSBFirst: leftmost pixel is its LSB. */
+                    bits[(size_t)x * rb + col] |= bit;
+                    count++;
+                }
+            }
         }
     }
     return count;
@@ -1859,50 +1952,69 @@ static int va_upload_canvas(int full, int *rx_out, int *ry_out,
     *rx_out = raw_x0; *ry_out = raw_y0; *rw_out = raw_w; *rh_out = raw_h;
     return 1;
 }
-static int va_canvas_has_content(void) {
-    size_t n = (size_t)va_cw * va_ch;
-    for (size_t i = 0; i < n; i++)
-        if (va_canvas[i] >> 24) return 1;
-    return 0;
-}
-static int va_present_canvas(void) {
+static int va_present_canvas(long long now, int panel_blocked) {
     if (!va_shape_ok) return 0;
-    if (va_panel_blocking(va_now_ms())) {
+    if (panel_blocked) {
         va_hide_window();
         return 0;
     }
-    if (!va_canvas_has_content()) {
+    /* Before a first map or remap, do a fresh lock probe and tree scan so
+     * a panel already open/starting cannot be covered by a stale cache. */
+    if (!va_window_mapped &&
+        (va_panel_lock_busy() > 0 || va_panel_blocking_ex(now, 1))) {
         va_hide_window();
         return 0;
     }
-    if (!va_ensure_window()) return 0;
+    if (!va_shape_resources()) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            va_log("shape mask resources failed");
+        }
+        return 0;
+    }
+    /* The mask build itself is the content check: no separate full-canvas
+     * pre-scan is needed to decide whether anything is visible. */
     unsigned visible = va_shape_mask_build();
     if (!visible) {
         va_hide_window();
         return 0;
     }
+    if (!va_ensure_window()) return 0;
+    size_t mask_bytes = (size_t)va_shape_image->bytes_per_line * va_raw_h;
+    int shape_changed = !va_shape_committed ||
+        memcmp(va_shape_scratch, va_shape_image->data, mask_bytes) != 0;
+    int shape_dirty = shape_changed || !va_shape_pixmap_valid;
     int full = !va_window_mapped || va_force_full_upload;
     va_x_error = 0;
     int ux = 0, uy = 0;
     unsigned uw = 0, uh = 0;
+    int shape_uploaded = 0;
     if (va_upload_canvas(full, &ux, &uy, &uw, &uh)) {
-        XPutImage(va_display, va_shape_pixmap, va_shape_gc, va_shape_image,
-                  0, 0, 0, 0, va_raw_w, va_raw_h);
+        if (shape_dirty) {
+            if (shape_changed) {
+                memcpy(va_shape_image->data, va_shape_scratch, mask_bytes);
+                va_shape_committed = 1;
+            }
+            XPutImage(va_display, va_shape_pixmap, va_shape_gc, va_shape_image,
+                      0, 0, 0, 0, va_raw_w, va_raw_h);
+            shape_uploaded = 1;
+        }
         if (!va_window_mapped) {
-            /* Set the real bounding shape and empty input shape before
-             * mapping: background pixmap already holds the current image,
-             * so neither first map nor remap shows a black cover. */
+            /* Set the real bounding shape and empty input shape once before
+             * mapping: background pixmap already holds the current image, so
+             * neither first map nor remap shows a black cover. */
             XShapeCombineMask(va_display, va_window, ShapeBounding, 0, 0,
                               va_shape_pixmap, ShapeSet);
             XShapeCombineRectangles(va_display, va_window, ShapeInput, 0, 0,
                                     NULL, 0, ShapeSet, Unsorted);
             XMapWindow(va_display, va_window);
             va_window_mapped = 1;
-        } else {
+        } else if (shape_dirty) {
+            /* The mask and shape pixmap already hold this exact bitmap for
+             * pure-PiP frame updates: skip both upload and shape commit. */
             XShapeCombineMask(va_display, va_window, ShapeBounding, 0, 0,
                               va_shape_pixmap, ShapeSet);
-            XShapeCombineRectangles(va_display, va_window, ShapeInput, 0, 0,
-                                    NULL, 0, ShapeSet, Unsorted);
         }
         /* Draw into the mapped window; the bounding shape clips this to the
          * aid pixels, while XPutImage went to the unclipped backing pixmap. */
@@ -1917,10 +2029,12 @@ static int va_present_canvas(void) {
     XSync(va_display, False);
     if (va_x_error) {
         va_x_error = 0;
+        if (shape_uploaded) va_shape_pixmap_valid = 0;
         va_destroy_window();
         return 0;
     }
-    if (va_panel_blocking(va_now_ms())) {
+    if (shape_uploaded) va_shape_pixmap_valid = 1;
+    if (va_panel_lock_busy() > 0) {
         va_hide_window();
         return 0;
     }
@@ -2159,32 +2273,60 @@ static void va_draw_assist(const struct va_prefs *p,
         uint32_t sx_step = (cw << 16) / (unsigned)pw;
         uint32_t sy_step = (ch << 16) / (unsigned)ph;
         uint32_t sy_acc = 0;
+        unsigned prev_ly = 0;
+        int have_prev_row = 0;
         for (int yy = 0; yy < ph; yy++, sy_acc += sy_step) {
             unsigned ly = y0 + (sy_acc >> 16);
             if (ly >= lh) ly = lh - 1;
             unsigned *dst_row = va_canvas + (size_t)(by + yy) * va_cw + bx;
+            /* Nearest-neighbour vertical repeat: the row depends only on ly,
+             * so reuse the previous output row without resampling it. */
+            if (have_prev_row && ly == prev_ly) {
+                memcpy(dst_row, dst_row - va_cw,
+                       (size_t)pw * sizeof *dst_row);
+                continue;
+            }
+            have_prev_row = 1;
+            prev_ly = ly;
             uint32_t sx_acc = 0;
+            int have_prev_col = 0;
+            unsigned prev_lx = 0;
+            unsigned cached_px = 0;
             if (f->rotated) {
                 unsigned fx = f->w - 1 - ly;
                 for (int xx = 0; xx < pw; xx++, sx_acc += sx_step) {
                     unsigned lx = x0 + (sx_acc >> 16);
                     if (lx >= lw) lx = lw - 1;
+                    if (have_prev_col && lx == prev_lx) {
+                        dst_row[xx] = cached_px;
+                        continue;
+                    }
                     int cb, cr;
                     va_sample_uv(f, fx, lx, &cb, &cr);
                     unsigned char rgb[3];
                     va_yuv_to_rgb(f->y[(size_t)lx * f->stride + fx], cb, cr, rgb);
-                    dst_row[xx] = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+                    cached_px = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+                    dst_row[xx] = cached_px;
+                    prev_lx = lx;
+                    have_prev_col = 1;
                 }
             } else {
                 const unsigned char *y_row = f->y + (size_t)ly * f->stride;
                 for (int xx = 0; xx < pw; xx++, sx_acc += sx_step) {
                     unsigned lx = x0 + (sx_acc >> 16);
                     if (lx >= lw) lx = lw - 1;
+                    if (have_prev_col && lx == prev_lx) {
+                        dst_row[xx] = cached_px;
+                        continue;
+                    }
                     int cb, cr;
                     va_sample_uv(f, lx, ly, &cb, &cr);
                     unsigned char rgb[3];
                     va_yuv_to_rgb(y_row[lx], cb, cr, rgb);
-                    dst_row[xx] = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+                    cached_px = VA_ARGB(255, rgb[0], rgb[1], rgb[2]);
+                    dst_row[xx] = cached_px;
+                    prev_lx = lx;
+                    have_prev_col = 1;
                 }
             }
         }
@@ -2347,6 +2489,7 @@ int main(int argc, char **argv) {
         }
         if (yield_now) {
             va_hide_window();
+            va_panel_window_invalidate();
             have_token = 0;
             last_prefs_key = -1;
         }
@@ -2420,8 +2563,9 @@ int main(int argc, char **argv) {
             prefs_key != last_prefs_key ||
             thumb.version != last_ghost_version ||
             have_frame != last_have_frame || !va_mapped || va_force_redraw;
+        int panel_blocked = va_panel_blocking(now);
         int want_show = stock > 0 && va_prefs_any(&prefs) &&
-                        !va_panel_blocking(now);
+                        !panel_blocked;
         if (want_show) {
             int presented = va_mapped;
             if (static_changed || frame_changed) {
@@ -2437,11 +2581,11 @@ int main(int argc, char **argv) {
                 last_prefs_key = prefs_key;
                 last_ghost_version = thumb.version;
                 va_force_redraw = 0;
-                presented = va_present_canvas();
+                presented = va_present_canvas(now, panel_blocked);
             }
             if (presented) {
                 parent_waited = 0;
-            } else if (!va_panel_blocking(now) && stock > 0 &&
+            } else if (!panel_blocked && stock > 0 &&
                        va_window == None) {
                 if (++parent_waited > 30) {
                     va_log("no stock parent after retries, exiting");
@@ -2495,6 +2639,8 @@ int main(int argc, char **argv) {
     }
     va_hide_window();
     va_destroy_window();
+    free(va_shape_scratch);
+    va_shape_scratch = NULL;
     if (va_shape_image) {
         free(va_shape_image->data);
         va_shape_image->data = NULL;

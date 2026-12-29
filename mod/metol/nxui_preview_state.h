@@ -21,7 +21,9 @@ static int nx_preview_lut_applied(const char *data_root) {
  * and the boot worker's lock distinguishes active restoration from a dead job.
  * LUT Off with the user's preview preference still on is a distinct state: the
  * preference is intact but the hardware path is suspended with the LUT. */
-static int nx_preview_state(const char *data_root) {
+static int nx_preview_state_ex(const char *data_root,int *lut_applied_result) {
+    int lut_applied=nx_preview_lut_applied(data_root);
+    if(lut_applied_result)*lut_applied_result=lut_applied;
     char path[1024], service_state[1024], text[64]="";
     const char *state=getenv("NX_STATE_DIR");
     const char *base=getenv("NX300M_MFW_RAM_BASE");
@@ -57,7 +59,6 @@ static int nx_preview_state(const char *data_root) {
         }
         if(pfd>=0)close(pfd);
     }
-    int lut_applied=nx_preview_lut_applied(data_root);
     if(!lut_applied&&pref_on)return NX_PREVIEW_SUSPENDED;
     if(snprintf(path,sizeof path,"%s/lut-boot.status",state)>=(int)sizeof path)return NX_PREVIEW_FAILED;
     text[0]=0;f=fopen(path,"r");
@@ -66,6 +67,9 @@ static int nx_preview_state(const char *data_root) {
     if(!strcmp(text,"restoring\n")||!strcmp(text,"restoring"))return NX_PREVIEW_WAIT;
     int finished=*text!=0;
     return finished?NX_PREVIEW_FAILED:NX_PREVIEW_WAIT;
+}
+static int nx_preview_state(const char *data_root) {
+    return nx_preview_state_ex(data_root,NULL);
 }
 
 static const char *nx_preview_action(int displayed,int lut_applied) {

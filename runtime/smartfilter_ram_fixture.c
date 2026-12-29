@@ -494,6 +494,10 @@ static void ram_capture_test(void) {
 }
 #if defined(NX_SFR_SESSION) && defined(NX_LUT_SWITCH_FIXTURE)
 static pthread_t ram_stream;
+static const struct nx_sfr_config *stream_config;
+static int stream_stock(void) {
+    return stream_config&&__atomic_load_n(ram_slots[0],__ATOMIC_ACQUIRE)==stream_config->original[0];
+}
 static unsigned ram_stream_stop,ram_stream_frames,ram_stream_processed,ram_stream_capture,ram_stream_captured;
 static void ram_still_capture(void) {
     REQUIRE(!ram_b2y_open_call()); REQUIRE(!ram_prepare());
@@ -509,8 +513,10 @@ static void *ram_stream_worker(void *unused) {
             __atomic_store_n(&ram_stream_capture,0,__ATOMIC_RELEASE);
             __atomic_store_n(&ram_stream_captured,1,__ATOMIC_RELEASE);
         }
-        ram_off_prepare(1); ram_off_worker();
-        ++ram_stream_frames; if(operations) ++ram_stream_processed;
+        if(!stream_stock()) {
+            ram_off_prepare(1); ram_off_worker();
+            ++ram_stream_frames; if(operations) ++ram_stream_processed;
+        }
         usleep(1000);
     }
     return NULL;
@@ -632,6 +638,28 @@ int main(void) {
             unsigned m3=ram_get_mode(3);
             REQUIRE(m1==1&&m3==3);
         }
+#if defined(NX_SFR_SESSION) && defined(NX_LUT_SWITCH_FIXTURE)
+        else if(stream_stock()) {
+            /* Full Off removes the RAM entry points. Check the actual stock
+             * slots before exercising firmware with its own work buffer. */
+            if(command==117) ram_stream_stop_and_check();
+            else if(command==10) {
+                for(unsigned i=0;i<NX_SFR_SLOTS;i++) REQUIRE(*ram_slots[i]==stream_config->original[i]);
+                reset(); filter_mode=15;
+                REQUIRE(prepare_node(node)==1&&execute_node(node,data+2,data,71)==1&&queued==1);
+                processing=1; if(!setjmp(worker_done)) run_worker(node); processing=0;
+                REQUIRE(!operations&&!callbacks&&!buffer_lock[0]&&!node_status[0]);
+                REQUIRE(!memcmp(input,original,FRAME));
+                save("/tmp/smartfilter-ram.frame",input,FRAME);
+            } else {
+                REQUIRE(command==113);
+                REQUIRE(!ipcs_open());
+                lut_sync_enabled=1; native_iq_initialize(0); ram_probe_iq_process(0);
+                save("/tmp/lut-switch-still.bin",table,sizeof table);
+                REQUIRE(!ipcs_close());
+            }
+        }
+#endif
         else {
             const struct nx_sfr_header *h=(void *)(uintptr_t)(*ram_slots[0]&~4095U);
             REQUIRE(h->magic==NX_SFR_MAGIC&&(unsigned)h+h->entry[0]==*ram_slots[0]);
@@ -643,7 +671,10 @@ int main(void) {
             }
             else if(command==114) lut_sync_enabled=0;
             else if(command==115) save("/tmp/lut-switch-still.bin",table,sizeof table);
-            else if(command==116) ram_stream_start();
+            else if(command==116) {
+                stream_config=(void *)((unsigned)h+h->config_offset);
+                ram_stream_start();
+            }
             else if(command==117) ram_stream_stop_and_check();
             else if(command==118) {
                 __atomic_store_n(&ram_stream_capture,1,__ATOMIC_RELEASE);

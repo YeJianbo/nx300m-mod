@@ -211,9 +211,8 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
     char path[256];
     unsigned char source[4380],tuned[4380];
     if(!nx_lut_id_valid(look)||strength>100) return 2;
-    if(access(NX_LUT_SELECTION,F_OK)) {
-        fputs("PREVIEW-HOT requires an applied LUT\n",stderr);return 5;
-    }
+    int stock=access(NX_LUT_SELECTION,F_OK)!=0;
+    if(stock&&(errno!=ENOENT||!nx_lut_preview_pref_value())) return 5;
     /* The memo validation used to read the direct table and then the cache read
      * it again. Read it once through the cache, validate the bytes in hand, and
      * keep its table-stock3d verdict: that variant is not an input to the hot
@@ -281,7 +280,8 @@ static int preview_hot(const char *look,unsigned int strength,const struct nx_lu
     if(!look_same&&nx_write_ram_file(NX_HUD_RAM_LOOK,look_line,(size_t)line_len)<0)return 4;
     unsigned int generation=0;
     if(nx_publish_hud_ram_selection(&generation,NX_HUD_RAM_TABLE,strength)) return 4;
-    int result=service_control("smartfilter-preview.sh","sync-ram",0);
+    int start=stock&&access("/var/run/nx300m-preview-backend",F_OK)!=0;
+    int result=service_control("smartfilter-preview.sh",start?"browse-ram":"sync-ram",0);
     printf("LUT_PREVIEW_HOT look=%s strength=%u generation=%u rc=%d\n",look,strength,generation,result);
     nx_lut_journal(result?"preview-hot-failed":"preview-hot",look);
     return result;

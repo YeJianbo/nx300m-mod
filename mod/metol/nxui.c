@@ -241,6 +241,9 @@ static int lut_edit, lut_field, lut_category, lut_category_focus, lut_reference_
 static long long lut_reference_due, lut_reference_final;
 static int lut_toolbar_focus=-1;
 static int lut_preview_shown=-1;
+/* Card-recorded applied state, refreshed with the preview snapshot. With the
+ * LUT off there is no real live preview to toggle; the control stays hidden. */
+static int lut_preview_lut_applied;
 static long long lut_preview_due,lut_preview_until;
 static unsigned lut_preview_reads;
 static int lut_brand[NXUI_MAX_LUT_CHOICES],lut_favorite[NXUI_MAX_LUT_CHOICES];
@@ -261,6 +264,10 @@ struct nx_lut_look_draft { char key[64]; struct nx_lut_tune tune; unsigned fx; i
 static struct nx_lut_look_draft lut_look_drafts[NX_LUT_DRAFT_MAX];
 static int lut_look_draft_count;
 static pid_t child;
+/* Preview child retired after the UI deadline. It is reaped here but never
+ * signalled: preview-hot owns its SmartFilter control chain. No new preview
+ * starts until this PID is gone, so timed-out children cannot pile up. */
+static pid_t lut_hud_retired;
 static struct nx_lut_tune lut_base_tune;  /* persisted baseline of the selected look */
 static int lut_base_strength;
 /* Confirmed LUT requests are immutable snapshots: pending = confirmed and
@@ -315,10 +322,22 @@ static int lut_runtime_matches_recipe(const char *path,const char *key) {
 static int lut_confirm_dedupe(int target) {
     const char *off=getenv("NX_LUT_CONFIRM_DEDUPE");
     if(off&&off[0]=='0'&&!off[1])return 0;
-    if(!lut_mode||!lut_hud||target<0||target>2)return 0;
+    if(!lut_mode||target<0||target>2)return 0;
     if(child||queue.commit_requested||queue.close_requested||lut_leave_dialog)return 0;
     if(target&&lut_look_draft_count)return 0;
-    if(!lut_confirm_durable||lut_submit_failed||lut_has_changes()||selected<=0)return 0;
+    if(lut_submit_failed||lut_has_changes())return 0;
+    /* Already stock: confirming again closes/saves without queueing another
+     * LUT Off transaction. This matters on the stock panel where Save/OK is
+     * still offered even though there is nothing new to apply. */
+    if(selected==0&&lut_origin_selected==0&&!lut_preview_lut_applied&&
+       !lut_hud_preview_used&&!lut_hud_retired&&
+       (lut_preview_shown==NX_PREVIEW_OFF||lut_preview_shown==NX_PREVIEW_SUSPENDED)){
+        struct nx_lut_choice current;
+        if(!nx_lut_choice_read_root(root,&current)||!current.valid||!current.off)return 0;
+        fprintf(stderr,"LUT_CONFIRM noop=1 reason=stock-already-applied key=__off target=%d\n",target);
+        return 1;
+    }
+    if(!lut_hud||!lut_confirm_durable||selected<=0)return 0;
     if(lut_preview_shown!=NX_PREVIEW_ON||!lut_matches_applied())return 0;
     if(!strcmp(recipes[selected].key,"__off"))return 0;
     struct nx_lut_choice saved;memset(&saved,0,sizeof saved);
@@ -592,7 +611,10 @@ static void panel_stage(const char *stage) {
 static int lut_refresh_preview(void) {
     long long tick=now_ms();
     if(lut_preview_shown>=0&&tick<lut_preview_due)return 0;
-    int observed=nx_preview_state(root),changed=observed!=lut_preview_shown;
+    int applied=0;
+    int observed=nx_preview_state_ex(root,&applied);
+    int changed=observed!=lut_preview_shown||applied!=lut_preview_lut_applied;
+    lut_preview_lut_applied=applied;
     lut_preview_reads++;
     if(changed)fprintf(stderr,"LUT_PREVIEW_STATE state=%d label=%s\n",observed,nx_preview_label(observed));
     lut_preview_shown=observed;lut_preview_due=tick+500;
@@ -1405,7 +1427,8 @@ static int load_lut_choices(const char *path) {
     load_blend_choices();
     lut_hud_name_cache_reset();
     selected = lut_draft = lut_edit = lut_category_focus = 0; lut_strength = 100;lut_toolbar_focus=-1;
-    lut_preview_shown=-1;lut_preview_due=lut_preview_until=0;
+    lut_preview_shown=-1;lut_preview_lut_applied=nx_preview_lut_applied(root);
+    lut_preview_due=lut_preview_until=0;
     memset(&lut_tune,0,sizeof lut_tune);
     nx_queue_init(&queue);
     snprintf(status, sizeof status, "当前选择：关 · 原厂拍摄");
@@ -1562,6 +1585,7 @@ static void return_mfw_menu(void) {
     lut_carousel=NX_HUD_THEME_CLASSIC;
     lut_hud_compact=lut_hud_peek=0;
     lut_panel_preview=lut_panel_preview_requested=0;
+    lut_preview_lut_applied=0;
     lut_hud_preview_due=0;lut_hud_preview_used=0;
     lut_hud_preview_seq=lut_hud_preview_due_seq=lut_hud_preview_active_seq=0;
     lut_hud_last_sent_valid=0;
@@ -1605,9 +1629,19 @@ static void choose(int index) {
 }
 static void confirm_lut(int target) {
     if (count <= 0 || queue.close_requested) return;
+    /* A duplicate Off confirmation while Off is already pending/running must
+     * not queue a second control transaction. */
+    if(selected==0&&((queue.commit_requested&&lut_request_pending_valid&&lut_request_pending.is_off)||
+        (child&&busy_kind==1&&lut_request_inflight_valid&&lut_request_inflight.is_off)))return;
     /* An explicit commit or save owns the card and the preview now. */
     lut_prefetch_cancel();
     lut_hud_last_sent_valid=0;
+    if(selected==0){
+        /* Off itself restores native stock; do not also start a browsing undo
+         * (kind 7) before or alongside that submit. */
+        lut_hud_preview_due=0;
+        lut_hud_restore_pending=0;
+    }
     if(lut_confirm_dedupe(target)){
         lut_request_pending_valid=0;
         lut_exit_after_save=0;lut_leave_flush_after=0;
@@ -1879,7 +1913,7 @@ static int start_child(int kind, int index, const char *command) {
 static void lut_hud_schedule_preview(void) {
     if(!lut_live_panel()||!lut_mode||queue.commit_requested||queue.close_requested)return;
     if(selected<=0&&!lut_hud_preview_used){lut_hud_preview_due=0;return;}
-    if(lut_preview_shown!=NX_PREVIEW_ON)return;
+    if(lut_preview_shown!=NX_PREVIEW_ON&&lut_preview_shown!=NX_PREVIEW_SUSPENDED)return;
     /* Debounce from the last input, even when the previous preview is still
      * running. Reaping it must not start another full debounce interval. */
     if(child&&busy_kind!=6&&busy_kind!=7)return;
@@ -1920,7 +1954,7 @@ static void lut_hud_preview_tick(void) {
     if(!lut_hud_preview_due||child||now_ms()<lut_hud_preview_due)return;
     lut_hud_preview_due=0;
     if(!lut_live_panel()||!lut_mode||queue.commit_requested||queue.close_requested||mfw_return_requested)return;
-    if(lut_preview_shown!=NX_PREVIEW_ON)return;
+    if(lut_preview_shown!=NX_PREVIEW_ON&&lut_preview_shown!=NX_PREVIEW_SUSPENDED)return;
     /* Browsing stock cancels the unsaved preview. Only confirmation changes
      * the saved selection and hands both pipelines back to the camera. */
     if(selected<=0){
@@ -1939,7 +1973,7 @@ static void lut_hud_preview_tick(void) {
  * Neither path persists a choice: the card is written only by confirm_lut. */
 static int lut_hud_spawn(int kind,char *const argv[]) {
     int pipefd[2];pid_t pid;
-    if(child||!live)return 0;
+    if(child||lut_hud_retired||!live)return 0;
     if(pipe(pipefd)<0)return 0;
     pid=fork();
     if(pid<0){close(pipefd[0]);close(pipefd[1]);return 0;}
@@ -1999,7 +2033,7 @@ static int lut_hud_start_preview(void) {
 static int lut_hud_start_restore(int browsing_stock) {
     char strength[4];
     if(!lut_hud_preview_used)return 0;
-    if(lut_panel_preview&&!browsing_stock){lut_hud_preview_used=0;return 0;}
+    if(lut_panel_preview&&!browsing_stock&&!lut_hud_restore_off){lut_hud_preview_used=0;return 0;}
     lut_hud_last_sent_valid=0;
     /* A session with no committed table returns to native liveview.
      * Neither branch writes .state. */
@@ -2016,7 +2050,7 @@ static int lut_hud_start_restore(int browsing_stock) {
  * Mirrors the shutter-close defer logic when a kind-6 hot update still owns
  * the mailbox, so the viewfinder never keeps an unsaved preview. */
 static void lut_hud_request_menu_restore(void) {
-    if(!lut_mode||!lut_live_panel()||!lut_hud_preview_used||lut_panel_preview)return;
+    if(!lut_mode||!lut_live_panel()||!lut_hud_preview_used||(lut_panel_preview&&!lut_hud_restore_off))return;
     if(child&&busy_kind==6){
         lut_hud_restore_pending=1;
         fprintf(stderr,"LUT_HUD menu_restore deferred busy=6\n");
@@ -2387,6 +2421,14 @@ static void poll_child(void) {
             mfw_retired_child = 0;
         }
     }
+    if (lut_hud_retired) {
+        result = waitpid(lut_hud_retired, &code, WNOHANG);
+        if (result == lut_hud_retired || (result < 0 && errno == ECHILD)) {
+            fprintf(stderr, "LUT_HUD_PREVIEW_REAPED pid=%ld\n", (long)lut_hud_retired);
+            lut_hud_retired = 0;
+            dirty = 1;
+        }
+    }
     if (!child) return;
     read_output(); result = waitpid(child, &code, WNOHANG);
     if (result == 0) {
@@ -2422,6 +2464,7 @@ static void poll_child(void) {
             fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE abandoned pid=%ld elapsed_ms=%lld\n",
                 (long)child, age);
             lut_hud_restore_pending=0;
+            if(!lut_hud_retired)lut_hud_retired=child;
             close(child_fd); child_fd=-1; child=0;
             dirty=1;
             return;
@@ -2430,6 +2473,7 @@ static void poll_child(void) {
             fprintf(stderr,"LUT_HUD_PREVIEW_HOT_TIMEOUT abandoned pid=%ld elapsed_ms=%lld\n",
                 (long)child, age);
             lut_hud_last_sent_valid=0;
+            if(!lut_hud_retired)lut_hud_retired=child;
             close(child_fd); child_fd=-1; child=0;
             lut_hud_hot_complete(1);
             return;
@@ -2654,7 +2698,19 @@ static void poll_child(void) {
                     message("已保存");
                 }else message("预览设置未保存");
             } else if (mfw_child_preview && !mfw_child_readonly) {
-                if(!strcmp(mfw_child_action,"texture-sync")){
+                if(lut_mode&&!strcmp(mfw_child_action,"preview-preference")){
+                    mfw_status[0]=0;
+                    lut_hud_preview_due=0;
+                    lut_hud_last_sent_valid=0;
+                    lut_refresh_preview();
+                    if(nx_ui_pref_read_switch("lut-preview",0)){
+                        lut_hud_schedule_preview();
+                    }else if(lut_hud_preview_used){
+                        lut_hud_start_restore(1);
+                    }
+                    dirty=1;
+                }
+                else if(!strcmp(mfw_child_action,"texture-sync")){
                     /* The save already landed before this sync launched.
                      * BUSY_PENDING (loader rc 76, converted to panel exit 0
                      * by the script) and DEFERRED both mean saved but not
@@ -2834,10 +2890,12 @@ static void poll_child(void) {
         }
         /* Reaped normally: the shared tail handles lut_hud_restore_pending
          * and starts lut_hud_start_restore() when an undo was deferred. */
+        if(lut_hud_restore_off){lut_preview_due=0;lut_refresh_preview();}
         lut_hud_hot_complete(0);
     } else if (busy_kind == 7) {
         if(success)nx_ui_log("LUT_HUD_PREVIEW_RESTORE ok=1");
         else fprintf(stderr,"LUT_HUD_PREVIEW_RESTORE ok=0\n");
+        if(lut_hud_restore_off){lut_preview_due=0;lut_refresh_preview();}
         lut_hud_restore_pending=0;
         dirty=1;
     } else if (busy_kind == 1) {
@@ -2884,6 +2942,8 @@ static void poll_child(void) {
             if(!flush_failed)lut_draft_drop(lut_request_inflight.key);
             lut_baseline_load(request_index);
             lut_hud_preview_used=0;
+            lut_preview_due=0;
+            lut_refresh_preview();
             lut_origin_selected=request_index;lut_origin_strength=lut_request_inflight.strength;
             lut_origin_tune=lut_request_inflight.tune;
             lut_origin_fx=lut_request_inflight.fx;
@@ -4203,7 +4263,7 @@ int main(int argc, char **argv) {
          * the display and runs in its own process group, so the panel does not
          * have to wait for it: fork it, then exit on the same frame. */
         if (queue.close_requested && !queue.commit_requested && !hud_closing) {
-            if(lut_mode&&lut_live_panel()&&lut_hud_preview_used&&!lut_panel_preview) {
+            if(lut_mode&&lut_live_panel()&&lut_hud_preview_used&&(!lut_panel_preview||lut_hud_restore_off)) {
                 if(child&&busy_kind==6) {
                     /* A hot update owns the mailbox; undo it as soon as that
                      * bounded child finishes instead of racing its rename. */

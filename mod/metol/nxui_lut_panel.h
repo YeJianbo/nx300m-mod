@@ -320,9 +320,16 @@ static void lut_adjust(int delta) {
 }
 static void lut_toolbar_activate(int index) {
     if(child||queue.commit_requested||queue.close_requested)return;
+    if(index==1&&!selected)return;
     fprintf(stderr,"LUT_TOOLBAR action=%d\n",index);
     if(index==0){choose(0);confirm_lut(1);}
     else if(index==1&&live&&selected>0){
+        if(!nx_preview_lut_applied(root)){
+            /* The highlighted card owns the preview, not the saved photo LUT. */
+            if(nx_preview_state(root)==NX_PREVIEW_BUSY){message("正在恢复预览 · 请稍候");dirty=1;return;}
+            if(!start_mfw_action("preview-preference"))message("预览操作未启动 · 请重试");
+            return;
+        }
         if(lut_panel_preview){
             if(lut_panel_preview_fd>=0||lut_panel_preview_requested){
                 lut_panel_preview_requested=0;
@@ -336,7 +343,7 @@ static void lut_toolbar_activate(int index) {
         if(nx_preview_state(root)==NX_PREVIEW_BUSY){message("正在恢复预览 · 请稍候");dirty=1;return;}
         /* Submit the displayed intent, never a backend toggle whose meaning
          * can reverse when the boot worker finishes between draw and click.
-         * With the LUT off the toggle only records the preference. */
+         * Stock hides this toggle; only an applied LUT reaches here. */
         const char *action=nx_preview_action(lut_preview_shown,nx_preview_lut_applied(root));
         if(!start_mfw_action(action))message("预览操作未启动 · 请重试");
     }
@@ -631,7 +638,10 @@ static void lut_key(KeySym key) {
     }
     if(lut_toolbar_focus>=0){
         if(!selected&&lut_toolbar_focus<2)lut_toolbar_focus=2;
-        if(left||right)lut_toolbar_focus=selected?(lut_toolbar_focus+(right?1:3))%4:5-lut_toolbar_focus;
+        if(left||right){
+            if(!selected)lut_toolbar_focus=5-lut_toolbar_focus;
+            else lut_toolbar_focus=(lut_toolbar_focus+(right?1:3))%4;
+        }
         if(down){lut_toolbar_focus=-1;lut_category_focus=1;}
         if(ok&&lut_toolbar_focus>=0)lut_toolbar_activate(lut_toolbar_focus);
         if(key==XK_Menu||key==XK_Escape)lut_request_leave(mfw_menu_root?2:1);
@@ -2807,7 +2817,8 @@ static void draw_lut_hud_carousel(void) {
              * when preview toggles between 预览 开/关 and 同步中…. */
             /* Slots: 0=preview, 1=favourite, 2=off. Hosts mask out the
              * actions they cannot offer. Playback uses slot 2 for comparison. */
-            const int action_mask=!hud_sel&&hud_host()==&lut_hud_shooting_host?0:hud_host()->toolbar_mask;
+            const int shooting_host=hud_host()==&lut_hud_shooting_host;
+            int action_mask=!hud_sel&&shooting_host?0:hud_host()->toolbar_mask;
             const char *action_labels[3]={0,0,0};
             if(action_mask&1)action_labels[0]=hud_preview_label();
             if(action_mask&2)action_labels[1]=hud_sel&&hud_card_favorite(hud_sel)?(theme?"★ 收藏":"★ 已藏"):"☆ 收藏";

@@ -130,7 +130,7 @@ static void lut_full_menu_action(void) {
 }
 static void lut_full_off(void) {
     if(queue.commit_requested||queue.close_requested)return;
-    choose(0);lut_hud_schedule_preview();confirm_lut(1);
+    choose(0);confirm_lut(1);
 }
 static void lut_full_key(KeySym key) {
     int up=key==XK_Up||key==XK_KP_Up,down=key==XK_Down||key==XK_KP_Down;

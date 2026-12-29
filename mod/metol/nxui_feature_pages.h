@@ -1555,6 +1555,7 @@ static void feature_page(int page_id) {
         feature_add("间隔拍摄","interval","",1);
         feature_add("拍摄优化","capture-options","",1);
         feature_add("系统调试与状态","debug","",1);
+        feature_add("恢复相机设置默认值","camera-reset","重启后生效",1);
     }else if(page_id==6){
         feature_add("不记录手动镜头","lens-clear",feature_lens_selected<0?"当前":"",1);
         for(int i=0;i<feature_lens_count&&i<62;i++){char action[80];snprintf(action,sizeof action,"lens-%d",i);
@@ -1784,7 +1785,60 @@ static void feature_page(int page_id) {
     }
     resize_panel();dirty=1;
 }
+/* Absence lets each boot service use its own default, including the
+ * camera's native ISO limit. Never remove the whole preference directory. */
+static int feature_reset_camera(void) {
+    static const char *const keys[]={
+        "fw-mode-lock","fw-animation","dial-boot","fw-auto-iso-lock","fw-auto-iso-max",
+        "fw-shutter-safe","fw-highiso-nr",
+        NX_SHORTCUT_SHORT_STATE,NX_SHORTCUT_LONG_STATE,NX_SHORTCUT_DOUBLE_STATE,
+        NX_FEATURE_FN_LONG_STATE,NX_FEATURE_MENU_LONG_STATE,
+        "panel-key-rec-short","panel-key-rec-double","panel-key-rec-long",
+        "view-mask","view-zebra","view-center","view-pip","view-ghost",
+        "interval-sec","interval-count","interval-lcd"
+    };
+    const char *data=nx_ui_data_root(),*expected=getenv("NX300M_MOD_SOURCE_ID");
+    struct stat64 st;
+    if(!nx_mod_root_valid(data))return 0;
+    int base=open(data,O_DIRECTORY|O_NOFOLLOW|O_RDONLY|O_CLOEXEC);
+    if(base<0)return 0;
+    if(expected&&*expected){
+        char id[64];
+        if(__fxstat64(3,base,&st)){close(base);return 0;}
+        snprintf(id,sizeof id,"%llu:%llu",(unsigned long long)st.st_dev,(unsigned long long)st.st_ino);
+        if(strcmp(id,expected)){close(base);return 0;}
+    }
+    int dir=openat(base,".state",O_DIRECTORY|O_NOFOLLOW|O_RDONLY|O_CLOEXEC);
+    int missing=dir<0&&errno==ENOENT;
+    close(base);
+    if(dir<0)return missing;
+    int lock=openat(dir,".prefs.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    int ok=lock>=0&&!__fxstat64(3,lock,&st)&&S_ISREG(st.st_mode)&&!flock(lock,LOCK_EX|LOCK_NB);
+    const unsigned n=sizeof keys/sizeof keys[0];
+    for(unsigned i=0;ok&&i<n+sizeof capture_options/sizeof capture_options[0];i++){
+        const char *key=i<n?keys[i]:capture_options[i-n].key;
+        if(unlinkat(dir,key,0)&&errno!=ENOENT)ok=0;
+    }
+    if(lock>=0)close(lock);
+    close(dir);
+    return ok;
+}
 static int feature_action(const char *action) {
+    if(mfw_preview==5&&!strcmp(action,"camera-reset")){
+        feature_popup_begin(5,mfw_selected,0);
+        feature_popup_add("取消","camera-reset-cancel");
+        feature_popup_add("恢复 NXMOD 相机设置","camera-reset-confirm");
+        return 1;
+    }
+    if(!strcmp(action,"camera-reset-cancel"))return 1;
+    if(!strcmp(action,"camera-reset-confirm")){
+        if(mfw_preview!=5||!feature_popup_applying||mfw_readonly)return 1;
+        if(child){message("上一个操作仍在执行");return 1;}
+        int ok=feature_reset_camera();
+        feature_page(5);
+        message(ok?"已恢复默认，请重启相机":"恢复未完成，请重试");
+        return 1;
+    }
     if(!strcmp(action,"texture-master")){
         int cur=nx_tex_enabled(nx_ui_data_root());
         feature_popup_begin(5,mfw_selected,cur);

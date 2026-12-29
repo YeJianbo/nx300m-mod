@@ -12,7 +12,7 @@ boot_restore=0
 case $command in
     capabilities) printf 'continuous-s2\n'; exit 0 ;;
     boot-enable) boot_restore=1; command=enable-s2 ;;
-    panel-session|panel-enable|panel-pause|lut-off) ;;
+    panel-session|panel-enable|panel-pause|lut-off|browse-ram) ;;
     probe-once|test-identity) command=probe-once ;;
     enable-s2|enable-s2-stock|test-monochrome|test-monochrome-timing|sync|sync-ram|texture-sync|stock|status|stop|restore|diag-export|pause|admission-prewarm) ;;
     *) fail 'use enable-s2, sync, texture-sync, stock, status, stop, restore, diag-export or probe-once' ;;
@@ -348,7 +348,7 @@ else
         # bounded chance to drain after the engine has committed Off.
         attempts=0
         while ! flock -n 9; do
-            [ "$attempts" -lt 20 ] || fail 'another preview operation is running'
+            [ "$attempts" -lt 100 ] || fail 'another preview operation is running'
             attempts=$((attempts+1))
             sleep 0.1
         done
@@ -483,7 +483,7 @@ case $command in
         else exit 0
         fi
         ;;
-    sync-ram)
+    sync-ram|browse-ram)
         # HUD live preview: the engine composed this table in RAM. It must not
         # exist on the card, and the look ID is published separately because a
         # /var/run table path carries no <source>/looks/<look> shape.
@@ -516,12 +516,21 @@ case $command in
         [ "${#strength}" -le 3 ] && [ "$strength" -le 100 ] || fail 'strength must be 0..100'
         table=$ram_table
         operation=hot-apply
+        if [ "$command" = browse-ram ]; then
+            # Cold start from stock. Only the HUD table is live until OK.
+            [ "${NX300M_LUT_ENGINE_OWNS_LOCK:-}" = 1 ] && [ -z "$value" ] &&
+                [ ! -e /var/run/nx300m-lut-selection ] && [ ! -e "$panel_owner" ] &&
+                [ ! -e "/var/run/nx300m-ipcm-preview-$camera_pid.state" ] &&
+                IFS= read -r wanted < "$source_root/.state/lut-preview" &&
+                [ "$wanted" = 1 ] || fail 'HUD preview no longer requested'
+            operation=apply
+        fi
         ;;
 esac
 if [ -n "$table" ]; then
     [ -f "$table" ] && [ ! -L "$table" ] || fail 'compiled LUT table is missing or linked; preview was not updated'
     before=$(stat -c '%d:%i:%s:%Y' "$table") || fail 'cannot inspect LUT table'
-    if [ "$command" = sync-ram ]; then
+    if [ "$command" = sync-ram ] || [ "$command" = browse-ram ]; then
         # The HUD composed this table in /var/run and already checked owner,
         # type, 4380-byte size and the selection pointing at it. Copying those
         # same bytes into the job dir cost one extra process and one 4380-byte
@@ -552,7 +561,7 @@ if [ -n "$table" ]; then
 fi
 set -- "$operation" --pid "$camera_pid" --blob "$job/blob.bin"
 case $command in
-    enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 0 ;;
+    enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram|browse-ram) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 0 ;;
     test-monochrome-timing) set -- "$@" --s2 --fps-limit "$fps_limit" --timing 1 ;;
     texture-sync) set -- "$@" --s2 ;;
     restore) set -- "$@" --keep-timing ;;
@@ -561,7 +570,7 @@ esac
 if [ "$open_diagnostic" = 1 ]; then
     case $command in
         test-monochrome-timing) set -- "$@" --session 0 --calltrace 1 ;;
-        enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram|texture-sync) set -- "$@" --session "$session_preview" --calltrace 0 ;;
+        enable-s2|test-monochrome|enable-s2-stock|stock|sync|sync-ram|browse-ram|texture-sync) set -- "$@" --session "$session_preview" --calltrace 0 ;;
     esac
 fi
 if [ -n "$table" ]; then
@@ -587,7 +596,7 @@ sf_stage launcher
 # They were previously stranded in a private RAM job, hiding the cause of a
 # slow switch after power-off. This is control-event output, never frame I/O.
 [ ! -f "$job/control.stderr" ] || while IFS= read -r line; do
-    case $line in 'Control admission:'*|'Target stop window:'*|'Pause attempt:'*|'Control attempts:'*|'Hot transaction:'*) printf '%s\n' "$line" >&2 ;; esac
+    case $line in 'Control admission:'*|'Target stop window:'*|'Pause attempt:'*|'Control attempts:'*|'Hot transaction:'*|'LUT_OFF_UNINSTALL '*) printf '%s\n' "$line" >&2 ;; esac
 done < "$job/control.stderr"
 [ ! -f "$job/control.json" ] || while IFS= read -r line; do printf '%s\n' "$line"; done < "$job/control.json"
 if [ "$command" = sync-ram ]; then
@@ -657,7 +666,7 @@ if [ "$open_diagnostic:$command" = 1:restore ]; then
     if [ "$export_rc" != 0 ]; then printf 'IPCS Open 诊断未能保存 rc=%s；预览已软停，RAM=%s。\n' "$export_rc" "$job"; fi
 fi
 case $command in
-    enable-s2|test-monochrome|test-monochrome-timing)
+    enable-s2|test-monochrome|test-monochrome-timing|browse-ram)
         marker=$(mktemp /var/run/nx300m-preview-backend.XXXXXX) || fail 'cannot publish backend'
         printf 'smartfilter\n' > "$marker"
         mv -f "$marker" "$backend"

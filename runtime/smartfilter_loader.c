@@ -76,6 +76,10 @@ static unsigned still_neon_available(void) {
 #endif
 static int keep_timing,fixture_keep_failure;
 static int lut_off;
+static int uninstall_requested;
+#ifdef NX_SFR_SESSION
+static unsigned off_generation;
+#endif
 struct kept_timing {
     struct nx_sfr_config config;
     struct nx_sfr_runtime runtime;
@@ -826,6 +830,35 @@ static int texture_hot_transaction(unsigned pid,struct target *t,const char *pat
     return hot_transaction(pid,t,path,h,blob,look,cfg->strength,fx,table,
                            s,cfg,runtime);
 }
+/* A committed LUT Off may only drop the resident S2 slots once the stock
+ * topology has drained: no managed-work path, no queued refresh, no owned
+ * sensor-fps cap and no still/context activity remains. Until then the
+ * slots stay attached and every managed frame takes the passthrough path,
+ * exactly as after an ordinary soft stop. */
+static int lut_off_drained(const struct nx_sfr_config *cfg,
+                           const struct nx_sfr_runtime *runtime,
+                           unsigned generation) {
+    if(!cfg||!runtime||cfg->generation!=generation||runtime->initialized!=2) return 0;
+    if(cfg->enabled||cfg->insert_enabled||cfg->strength||cfg->fx||cfg->session_mode||
+       strcmp(cfg->look_id,"stock")) return 0;
+    if(runtime->s2_path||runtime->saved_sensor_fps||
+       runtime->refresh_pending||runtime->refresh_queued||runtime->mail.seq) return 0;
+    if(runtime->inflight||runtime->backend_active||runtime->captures||
+       runtime->b2y_leases||runtime->control_pause) return 0;
+    if(runtime->bridge.gate||runtime->bridge.capture_pending||
+       runtime->bridge.paused||runtime->bridge.fault||runtime->s2_fault) return 0;
+    if(runtime->session.held||runtime->session.active||runtime->session.mutex||
+       runtime->session.error||runtime->session.state!=NX_IPS_IDLE||
+       runtime->frame_lifecycle_held) return 0;
+    for(unsigned i=0;i<NX_IPS_REASONS;++i) if(runtime->session.blockers[i]) return 0;
+    /* The bridge releases the context by clearing tid. admitted retains the
+     * result of the last frame even after its gate has been released. */
+    for(unsigned i=0;i<NX_SF_CONTEXTS;++i)
+        if(runtime->origins[i].pending||runtime->origins[i].active||
+           runtime->bridge.contexts[i].tid) return 0;
+    if(nx_sfr_still_blocks(runtime,(unsigned)now_ms(),NX_SFR_STILL_TIMEOUT_MS)) return 0;
+    return 1;
+}
 static unsigned capture_preferences(int fixture) {
     static const struct { const char *name; unsigned bit; } prefs[]={
         {"capture-rebuild",NX_SFR_LEGACY_REBUILD},
@@ -851,7 +884,7 @@ static unsigned capture_preferences(int fixture) {
     return legacy;
 }
 #endif
-static int execute(unsigned pid,const char *command,const char *blob_path,const char *table,const char *look,unsigned strength,int fixture,int s2,struct target *t) {
+static int execute_once(unsigned pid,const char *command,const char *blob_path,const char *table,const char *look,unsigned strength,int fixture,int s2,struct target *t) {
 #ifdef NX_SFR_SESSION
     if(!strcmp(command,"kdd-probe")) return kdd_observe(pid,blob_path,fixture);
 #endif
@@ -1108,6 +1141,9 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
 #undef NX_SF_PAUSE_LINE
     t_checks=now_ms();
     if(runtime.bridge.fault&&strcmp(command,"restore")) { fprintf(stderr,"Backend recovery required; restore the candidate first.\n"); goto done; }
+#ifdef NX_SFR_SESSION
+    if(uninstall_requested&&!lut_off_drained(&cfg,&runtime,off_generation)) { rc=4; goto done; }
+#endif
     if(!has_state) {
         if(!strcmp(command,"restore")) { status_pending=1; rc=0; goto done; }
         struct stopped *leader=pick_syscall_thread(pid,before,nstops);
@@ -1249,7 +1285,12 @@ static int execute(unsigned pid,const char *command,const char *blob_path,const 
     unsigned mail_zero=0;
     if(!poke(pid,s.runtime+offsetof(struct nx_sfr_runtime,mail.seq),&mail_zero,4)) goto done;
 #endif
-    int installing=strcmp(command,"restore")!=0||cfg.profile==NX_SFR_S2;
+    /* Ordinary preview stops retain the S2 slots so queued managed frames
+     * can finish through passthrough. A drained LUT Off restores the
+     * original call sites instead, leaving no preview interception; a
+     * later ordinary restore must not silently re-hook them. */
+    int installing=strcmp(command,"restore")!=0||
+                   (cfg.profile==NX_SFR_S2&&!uninstall_requested&&installed);
     for(unsigned i=0;i<owned_slots(&s);++i) {
         unsigned desired=installing?s.region+h.entry[i]:t->original[i],actual;
         attempted=(int)i+1;
@@ -1334,6 +1375,8 @@ done:
 #ifdef NX_SFR_SESSION
         if(status_pending==2) { if(!session_export(&cfg,&runtime,pid,&ledger,fixture)) rc=3; }
         else
+        if(lut_off&&!uninstall_requested&&installed) off_generation=cfg.generation;
+        else
 #endif
         status(pid,command,installed,&cfg,&runtime,t->start);
     }
@@ -1371,6 +1414,57 @@ done:
     if(rc==3) fprintf(stderr,"SmartFilter admission/transaction failed; exit=3.\n");
     return rc;
 }
+/* Sequential two-phase LUT Off: first the ordinary soft-stop transaction
+ * (its status is suppressed), then, once the live resident proves the
+ * stock topology has drained, one uninstall transaction that restores the
+ * original slots and prints the single final status. The authenticated
+ * target descriptor stays open across both phases; a failure result is
+ * returned to the supervisor unchanged once execute_once has confirmed
+ * detach/rollback (rc 5) or reported its busy result (rc 4). */
+static int execute_transaction(unsigned pid,const char *command,const char *blob,
+                               const char *table,const char *look,unsigned strength,
+                               int fixture,int s2,struct target *t) {
+#ifdef NX_SFR_SESSION
+    if(lut_off&&!uninstall_requested&&!strcmp(command,"restore")&&s2) {
+        char path[128];
+        struct ram_state s;
+        int rc;
+        off_generation=0;
+        rc=execute_once(pid,command,blob,table,look,strength,fixture,s2,t);
+        if(rc||!off_generation) return rc;
+        if(!state_path(pid,path,sizeof path)||!state_read(path,pid,&s)) {
+            fprintf(stderr,"LUT_OFF_UNINSTALL pending state unreadable; soft Off retained\n");
+            return 0;
+        }
+        unsigned long long deadline=now_ms()+1500;
+        int drained=0;
+        while(!abort_requested&&now_ms()<deadline) {
+            struct nx_sfr_config live_cfg;
+            struct nx_sfr_runtime live_runtime;
+            if(read_exact(t->mem,&live_cfg,sizeof live_cfg,s.config)&&
+               read_exact(t->mem,&live_runtime,sizeof live_runtime,s.runtime)&&
+               lut_off_drained(&live_cfg,&live_runtime,off_generation)) { drained=1; break; }
+            struct timespec pause={0,10000000}; nanosleep(&pause,NULL);
+        }
+        if(!drained) {
+            fprintf(stderr,"LUT_OFF_UNINSTALL pending topology-drain; soft Off retained\n");
+            return 0;
+        }
+        uninstall_requested=1;
+        rc=execute_once(pid,command,blob,NULL,NULL,0,fixture,s2,t);
+        uninstall_requested=0;
+        if(rc==4&&pause_owner.present) {
+            int resumed=!execute_once(pid,"resume",blob,NULL,NULL,0,fixture,s2,t);
+            fprintf(stderr,"LUT_OFF_UNINSTALL busy admission_restored=%d\n",resumed);
+            return resumed?4:5;
+        }
+        if(rc) fprintf(stderr,"LUT_OFF_UNINSTALL failed rc=%d\n",rc);
+        else fprintf(stderr,"LUT_OFF_UNINSTALL complete slots=stock\n");
+        return rc;
+    }
+#endif
+    return execute_once(pid,command,blob,table,look,strength,fixture,s2,t);
+}
 static int supervise(unsigned pid,const char *command,const char *blob,const char *table,const char *look,unsigned strength,int fixture,int s2) {
     int observation=0;
 #ifdef NX_SFR_SESSION
@@ -1407,13 +1501,15 @@ static int supervise(unsigned pid,const char *command,const char *blob,const cha
         int result;
         unsigned attempts=0;
         for(;;) {
-            result=execute(pid,command,blob,table,look,strength,fixture,s2,&target);
+            result=execute_transaction(pid,command,blob,table,look,strength,fixture,s2,&target);
             ++attempts;
             if(result!=4||abort_requested) break;
             /* Hashing the native images precedes the first pause request.
              * Start the drain budget only after that request, and always give
-             * the resumed target a subsequent transaction to commit it. */
-            if(!control_deadline) control_deadline=now_ms()+2000;
+             * the resumed target a subsequent transaction to commit it. A
+             * confirmed LUT Off gets a longer bounded drain so a short
+             * capture/session churn cannot strand the half-closed state. */
+            if(!control_deadline) control_deadline=now_ms()+(lut_off?8000:2000);
             else if(now_ms()>=control_deadline) break;
             struct timespec pause={0,1000000}; nanosleep(&pause,NULL);
         }
@@ -1422,7 +1518,7 @@ static int supervise(unsigned pid,const char *command,const char *blob,const cha
             /* After verified detach, cancellation still owes admission
              * restoration. This recovery does not submit the cancelled LUT. */
             sig_atomic_t cancelled=abort_requested;abort_requested=0;
-            int resumed=execute(pid,"resume",blob,NULL,NULL,0,fixture,s2,&target);
+            int resumed=execute_once(pid,"resume",blob,NULL,NULL,0,fixture,s2,&target);
             abort_requested|=cancelled;
             fprintf(stderr,"Control transaction cancelled; preview admission restored=%s.\n",resumed?"false":"true");
             if(resumed) result=5;
