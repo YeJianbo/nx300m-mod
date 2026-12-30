@@ -267,7 +267,9 @@ class CameraPairing(private val activity: AppCompatActivity,
     }
     fun joinCredential(credential: NfcWifiCredential) {
         dispose()
-        join(credential.ssid, credential.password, credential.isWpa3)
+        val saved = wifiMemory.lookup(credential.ssid)
+        join(credential.ssid, credential.password, credential.isWpa3,
+            fromMemory = saved?.password == credential.password && saved.wpa3 == credential.isWpa3)
     }
 
     /**
@@ -370,7 +372,7 @@ class CameraPairing(private val activity: AppCompatActivity,
             if (fromMemory) rememberJoin(ssid)
             startIdentification(ssid,currentAttempt); return
         }
-        if (Build.VERSION.SDK_INT >= 30 && joinViaSystemSave(ssid,password,wpa3,currentAttempt)) return
+        if (!fromMemory && Build.VERSION.SDK_INT >= 30 && joinViaSystemSave(ssid,password,wpa3,currentAttempt)) return
         joinViaSpecifier(ssid,password,wpa3,currentAttempt)
     }
     private fun rememberJoin(ssid: String) {
@@ -378,45 +380,10 @@ class CameraPairing(private val activity: AppCompatActivity,
         wifiMemory.remember(req.ssid, req.password, req.wpa3)
     }
     private fun onWifiJoinFailed(ssid:String, message:String?) {
-        val req = joinRequest?.takeIf { it.ssid == ssid }
-        if (req != null && req.fromMemory) {
-            wifiMemory.forget(ssid)
-            joinRequest = null
-            failed()
-            status("已清除保存的 $ssid 密码，请重新输入")
-            repromptRememberedPassword(ssid, req.wpa3,
-                "保存的密码无法连接，已清除。请确认相机热点已开启后重新输入。")
-            return
-        }
+        // Android also reports cancellation and radio timeouts here.
+        joinRequest = null
         failed()
-        status(message ?: "连接失败")
-    }
-    private fun repromptRememberedPassword(ssid:String, wpa3:Boolean, notice:String) {
-        awaitingInput = true
-        val input = EditText(activity).apply {
-            hint = "相机屏幕上显示的 WLAN 密码"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine()
-        }
-        val dialog = NxDialogBuilder(activity).setTitle(ssid).setIcon(R.drawable.ic_wifi)
-            .setMessage(notice).setView(input)
-            .setPositiveButton("连接", null)
-            .setNegativeButton("取消") { _,_-> awaitingInput=false;failed();status("已取消 WLAN 连接") }
-            .setOnCancelListener { awaitingInput=false;failed();status("已取消 WLAN 连接") }
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val password = input.text.toString()
-                if (!isValidWpaPassphrase(password)) {
-                    input.error = "请输入 8–63 位非空白密码"
-                    return@setOnClickListener
-                }
-                awaitingInput = false
-                dialog.dismiss()
-                join(ssid, password, wpa3)
-            }
-        }
-        dialog.show()
+        status(message ?: "无法连接 $ssid，请重试或重新扫码")
     }
 
     /** Match the selected SSID and a usable IPv4 before probing any service. */

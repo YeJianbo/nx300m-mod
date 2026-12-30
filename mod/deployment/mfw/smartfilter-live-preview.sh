@@ -579,10 +579,14 @@ elif [ "$command" = texture-sync ]; then
     set -- "$@" --look "$look"
 fi
 [ "$fixture" != 1 ] || set -- "$@" --fixture
+if [ "$command" = diag-export ] &&
+   [ "${NX_FN_KEY_LOG:-}" = /tmp/nx300m-mfw/state/logs/fn-key.log ]; then
+    NX_FN_KEY_LOG=$source_root/logs/fn-key.log
+fi
 if [ "$command" = diag-export ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
     [ "$NX_FN_KEY_LOG" = "$expected_diag_log" ] || fail 'diagnostic log belongs to another source'
     set -- "$@" --diag-log "$NX_FN_KEY_LOG"
-elif [ "$command" = restore ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
+elif [ "$command" = restore ] && [ -n "${NX_FN_KEY_LOG:-}" ] && [ "$NX_FN_KEY_LOG" != /tmp/nx300m-mfw/state/logs/fn-key.log ]; then
     if [ "$NX_FN_KEY_LOG" = "$expected_diag_log" ]; then
         set -- "$@" --diag-log "$NX_FN_KEY_LOG"
     else

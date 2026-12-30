@@ -158,4 +158,5 @@ data class DirListing(
     val modified: Map<String, String> = emptyMap(),
     /** File name → modification time in epoch milliseconds (native dirlist only). */
     val mtimes: Map<String, Long> = emptyMap(),
+    val pairingRequired: Boolean = false,
 )

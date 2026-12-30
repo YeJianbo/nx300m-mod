@@ -2125,6 +2125,71 @@ static int mfw_menu_launch_path(char *path,size_t size) {
     const char *service=mfw_control_root(runtime,state);
     return service&&snprintf(path,size,"%s/mfw-panel.sh",service)<(int)size&&!access(path,R_OK);
 }
+static int panel_card_matches(void) {
+    const char *expected=getenv("NX300M_MOD_CARD_CID");
+    if(!expected)return 1;
+    char cid[36];
+    FILE *in=fopen("/sys/block/mmcblk0/device/cid","r");
+    if(!in)return 0;
+    int ok=fgets(cid,sizeof cid,in)!=NULL;
+    fclose(in);
+    if(!ok)return 0;
+    cid[strcspn(cid,"\r\n")]=0;
+    return strlen(cid)==32&&!strcmp(cid,expected);
+}
+/* A resident key helper can predate the last FAT remount. Adopt only the
+ * source verified by RAM staging, once per panel, never at write time. */
+static void panel_refresh_source(void) {
+    const char *base=getenv("NX300M_MFW_RAM_BASE"),*data=getenv("NX300M_MOD_SOURCE_ROOT");
+    const char *old=getenv("NX300M_MOD_SOURCE_ID");
+    char path[NXUI_PATH],line[NXUI_PATH],id[64];
+    struct stat64 st;
+    if(!base||!data||!old||!*old||!nx_mod_root_valid(base)||!nx_mod_root_valid(data))return;
+    if(__lxstat64(3,data,&st)||!S_ISDIR(st.st_mode))return;
+    snprintf(id,sizeof id,"%llu:%llu",(unsigned long long)st.st_dev,(unsigned long long)st.st_ino);
+    if(!strcmp(old,id)||!panel_card_matches())return;
+    if(snprintf(path,sizeof path,"%s/state/verify.snapshot",base)>=(int)sizeof path)return;
+    FILE *in=fopen(path,"r");
+    if(!in)return;
+    snprintf(path,sizeof path,"manifest root=%s\n",data);
+    int match=fgets(line,sizeof line,in)&&!strcmp(line,path);
+    snprintf(path,sizeof path,"manifest source_id=%s\n",id);
+    match=match&&fgets(line,sizeof line,in)&&!strcmp(line,path);
+    fclose(in);
+    if(match&&!setenv("NX300M_MOD_SOURCE_ID",id,1))
+        fprintf(stderr,"MFW_SOURCE refreshed verified directory after remount\n");
+}
+/* The wireless action runs in a child. Keep the media lease through
+ * publication and readback, even when the panel runs from RAM. */
+static int save_hotspot_band(const char *action,const char *service) {
+    const char *data=nx_ui_data_root(),*state=getenv("NX_STATE_DIR");
+    const char *source_id=getenv("NX300M_MOD_SOURCE_ID");
+    const char *value=!strcmp(action,"hotspot-band-5g-ht40")?"5g_ht40\n":
+                      !strcmp(action,"hotspot-band-5g")?"5g\n":"2g\n";
+    char path[NXUI_PATH],id[64],actual[16];
+    struct stat64 st;
+    if(!nx_mod_root_valid(data))return 0;
+    if(getenv("NX300M_MFW_RAM_BASE")&&(!getenv("NX300M_MOD_SOURCE_ROOT")||!source_id||!*source_id))return 0;
+    if(snprintf(path,sizeof path,"%s%s",state&&*state?state:service,
+                state&&*state?"":"/.state")>=(int)sizeof path)return 0;
+    int dir=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if(dir<0)return 0;
+    int lease=openat(dir,"media-io.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(lease<0||flock(lease,LOCK_SH|LOCK_NB))return 0;
+    if(openat(dir,"media-paused",O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC)>=0||errno!=ENOENT)return 0;
+    if(__lxstat64(3,data,&st)||!S_ISDIR(st.st_mode))return 0;
+    snprintf(id,sizeof id,"%llu:%llu",(unsigned long long)st.st_dev,(unsigned long long)st.st_ino);
+    if(!panel_card_matches()||(source_id&&*source_id&&strcmp(id,source_id))){
+        fprintf(stderr,"MFW_SOURCE band save rejected: card or directory changed\n");
+        return 0;
+    }
+    if(!nx_ui_pref_write("hotspot-band",value))return 0;
+    if(snprintf(path,sizeof path,"%s/.state/hotspot-band",data)>=(int)sizeof path)return 0;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0)return 0;
+    ssize_t n=read(fd,actual,sizeof actual);
+    return n==(ssize_t)strlen(value)&&!memcmp(actual,value,(size_t)n);
+}
 static int start_mfw_action(const char *action) {
     int pipefd[2]; pid_t pid; char launcher[NXUI_PATH], runtime[NXUI_PATH], state_dir[NXUI_PATH];
     const char *service=mfw_control_root(runtime,state_dir);
@@ -2146,6 +2211,7 @@ static int start_mfw_action(const char *action) {
         dup2(pipefd[1], STDOUT_FILENO); dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]); mfw_child_close_fds();
         if(!strcmp(action,"texture-export"))_exit(texture_save_jpeg());
+        if(!strncmp(action,"hotspot-band-",13))_exit(save_hotspot_band(action,service)?0:1);
         if(setenv("NX300M_MOD_ROOT",service,1)||setenv("NX_MOD_ROOT",service,1)||
            setenv("NX_FN_SERVICE_ROOT",service,1)||
            (*state_dir&&setenv("NX_STATE_DIR",state_dir,1)))_exit(126);
@@ -2614,19 +2680,6 @@ static void poll_child(void) {
              * status query updates rows, the password entry and the focus
              * instead of leaving the pre-toggle sampling on screen. */
             if (mfw_preview==7) {
-                /* Keep the returned password only in RAM for the pairing card
-                 * and Wi-Fi QR code while page 7 stays active and hotspot=on. */
-                if(!strcmp(mfw_child_action,"hotspot-credentials")){
-                    const char *cred=strstr(output,"HOTSPOT_CREDENTIALS ");
-                    const char *pw_arg=cred?strstr(cred,"password="):NULL;
-                    if(pw_arg){
-                        const char *val=pw_arg+9;
-                        size_t len=strcspn(val," \r\n");
-                        if(len>=sizeof feature_hotspot_password)len=sizeof feature_hotspot_password-1;
-                        memcpy(feature_hotspot_password,val,len);
-                        feature_hotspot_password[len]=0;
-                    }
-                }
                 char keep[sizeof mfw_status];snprintf(keep,sizeof keep,"%s",mfw_status);
                 int keep_selected=mfw_selected;
                 feature_page(7);
@@ -2793,6 +2846,8 @@ static void poll_child(void) {
             } else message("预览操作失败 · 详情见 logs/fn-key.log");
         } else {
             if(!strcmp(mfw_child_action,"texture-export"))message("另存失败 · 请检查照片和卡内空间");
+            else if (!strncmp(mfw_child_action,"hotspot-band-",13))
+                message("频段保存未确认，请重试");
             else if (!strncmp(mfw_child_action,"nxmod-autostart-",16))
                 message("未修改 · 菜单入口未就绪或保存失败");
             else
@@ -2804,7 +2859,13 @@ static void poll_child(void) {
             /* A failed toggle still rewrote state (stop_service recovery or
              * a persisted failed:<stage>): rebuild so the failure shows and
              * the start row is retryable. */
-            if (mfw_preview==7) feature_page(7);
+            if (mfw_preview==7) {
+                char notice[sizeof status];
+                snprintf(notice,sizeof notice,"%s",status);
+                feature_page(7);
+                if(!strncmp(mfw_child_action,"hotspot-band-",13))mfw_focus_action("hotspot-band");
+                if(notice[0])message(notice);
+            }
             if(!strcmp(mfw_child_action,"view-assist-sync") && mfw_preview==13) {
                 int keep_selected=mfw_selected;
                 char notice[sizeof feature_view_sync_notice];
@@ -3815,6 +3876,7 @@ int main(int argc, char **argv) {
     nx_apply_hud_surface_style();
     if (initial_menu && !load_menu(initial_menu)) return 6;
     if (mfw_services) {
+        panel_refresh_source();
         if(open_connection){feature_page(7);start_mfw_action("hotspot-status");}
         else if(mfw_settings_direct){feature_page(5);}
         else if(srw_direct){feature_page(12);}

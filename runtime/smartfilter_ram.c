@@ -577,7 +577,7 @@ int nx_sfr_prepare(void *self,void (*callback)(void)) {
         if(!(capture&&capture->native)&&
            (get(&s->session.held)||get(&s->session.state)==NX_IPS_OPENING||
             get(&s->session.state)==NX_IPS_DRAINING)) {
-            nx_ips_fault(&s->session,-123); commit_trace(r,-16); leave(); return -16;
+            nx_ips_fault(&s->session,NX_IPS_PREPARE_REJECTED); commit_trace(r,-16); leave(); return -16;
         }
     }
 #endif

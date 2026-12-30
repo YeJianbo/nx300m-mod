@@ -25,8 +25,8 @@ android {
         targetSdk = 35
         testInstrumentationRunner = "com.nxwa.nxconnect.GalleryInteractionProbe"
         // 版本规则：<主>.<次>.<修订>；每加一次功能或修一批 bug 就把 versionCode +1
-        versionCode = 93
-        versionName = "0.23.2"
+        versionCode = 94
+        versionName = "0.23.3"
 
         externalNativeBuild {
             cmake {

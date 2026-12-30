@@ -17,14 +17,33 @@ static inline int nx_tune_key_valid(const char *key) {
     for(size_t i=0;i<n;i++)if(!((key[i]>='a'&&key[i]<='z')||(key[i]>='0'&&key[i]<='9')||key[i]=='-'||key[i]=='_'))return 0;
     return 1;
 }
-static inline int nx_tune_regular_fd(int fd) {
+static inline int nx_lut_slot_stat(int fd,size_t *length) {
     /* Use a fixed layout for both the 32-bit UI and large-file engine. */
 #if defined(__GLIBC__)
     extern int __fxstat64(int,int,struct stat64 *);
-    struct stat64 st;return !__fxstat64(3,fd,&st)&&S_ISREG(st.st_mode);
+    struct stat64 st;
+    if(__fxstat64(3,fd,&st))return 0;
 #else
-    struct stat st;return !fstat(fd,&st)&&S_ISREG(st.st_mode);
+    struct stat st;
+    if(fstat(fd,&st))return 0;
 #endif
+    if(!S_ISREG(st.st_mode))return 0;
+    if(length)*length=(size_t)st.st_size;
+    return 1;
+}
+static inline int nx_tune_regular_fd(int fd) { return nx_lut_slot_stat(fd,NULL); }
+/* Each caller opens the older checksummed slot at offset zero. Truncating
+ * first would release its FAT chain, even for a same-size replacement. */
+static inline int nx_lut_slot_overwrite(int fd,const char *text,size_t length) {
+    size_t old_size,written=0;
+    if(fd<0||!nx_lut_slot_stat(fd,&old_size))return 0;
+    while(written<length) {
+        ssize_t n=write(fd,text+written,length-written);
+        if(n>0)written+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else return 0;
+    }
+    return old_size<=length||!ftruncate(fd,(off_t)length);
 }
 static inline uint32_t nx_tune_checksum(const char *text) {
     uint32_t hash=2166136261U;
@@ -152,11 +171,7 @@ static inline int nx_tune_preset_save(const char *root,const char *id,const stru
     generation++;
     int length=snprintf(record,sizeof record,"NXTP1 %llu %08x %s",generation,nx_tune_checksum(payload),payload);
     int fd=length>0&&length<(int)sizeof record?open(path[slot],O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600):-1;
-    int ok=fd>=0&&nx_tune_regular_fd(fd)&&!ftruncate(fd,0);size_t written=0;
-    while(ok&&written<(size_t)length) {
-        ssize_t n=write(fd,record+written,(size_t)length-written);
-        if(n>0)written+=(size_t)n;else if(n<0&&errno==EINTR)continue;else ok=0;
-    }
+    int ok=nx_lut_slot_overwrite(fd,record,(size_t)length);
     if(ok&&fsync(fd))ok=0;
     if(fd>=0&&close(fd))ok=0;
     unsigned long long check_gen=0;struct nx_lut_tune check;unsigned check_strength;

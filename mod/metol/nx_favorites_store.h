@@ -163,12 +163,7 @@ static inline int nx_favorites_write_root(const char *root,const char *body,size
                              nx_tune_checksum(canonical),canonical);
     if(text_length<0||text_length>=(int)sizeof record){close(lock);close(dir);return 0;}
     int fd=open(path[slot],O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600);
-    int ok=fd>=0&&nx_lut_choice_regular_fd(fd)&&!ftruncate(fd,0);
-    size_t written=0;
-    while(ok&&written<(size_t)text_length) {
-        ssize_t n=write(fd,record+written,(size_t)text_length-written);
-        if(n>0)written+=(size_t)n;else if(n<0&&errno==EINTR)continue;else ok=0;
-    }
+    int ok=nx_lut_slot_overwrite(fd,record,(size_t)text_length);
     int durable=ok&&!fsync(fd);
     if(fd>=0&&close(fd))ok=0;
     /* Read back through the same parser before the previous record is

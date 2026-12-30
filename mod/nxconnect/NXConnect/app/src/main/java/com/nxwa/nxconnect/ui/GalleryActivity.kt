@@ -724,6 +724,20 @@ class GalleryActivity : AppCompatActivity() {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (requireBrowsingCamera() !== camera) return@launch
                 b.empty.visibility = View.VISIBLE
+                if (e is com.nxwa.nxconnect.net.CameraPairingRequired) {
+                    b.emptyLabel.text = "相机尚未配对"
+                    NxDialogBuilder(this@GalleryActivity)
+                        .setTitle("相机尚未配对")
+                        .setMessage("在相机「手机连接」中选择「配对手机」。旧版请开启「连接鉴权」并显示密钥。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("重新连接") { _, _ ->
+                            if (NxApp.camera === camera) {
+                                setResult(RESULT_OK, Intent().putExtra("reconnectCamera", camera.ip))
+                                finish()
+                            }
+                        }.show()
+                    return@launch
+                }
                 b.emptyLabel.text = "无法读取照片\n${e.message}\n下拉刷新重试"
             } finally {
                 loading = false
@@ -863,6 +877,10 @@ class GalleryActivity : AppCompatActivity() {
     private fun updateToolbarTitle() {
         val selecting = mediaAdapter.selectionMode
         val range = b.galleryAppBar.totalScrollRange
+        // The scrolling container extends below the viewport while expanded.
+        val extra = (range + appBarOffset).coerceAtLeast(0)
+        b.empty.translationY = -(extra + dp(88)) / 2f
+        b.loading.translationY = b.empty.translationY
         val disabled = b.galleryCollapsing.layoutParams.height == 0
         val compact = disabled || (range > 0 && -appBarOffset >= range)
         if (compactHeader != compact) {

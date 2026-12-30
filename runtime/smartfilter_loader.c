@@ -398,7 +398,7 @@ static int resident(struct target *t,const struct ram_state *s,const struct nx_s
     memcpy(t->original,cfg->original,sizeof t->original);
     struct nx_sfr_config expected; bind_config(t,&expected);
 #ifdef NX_SFR_SESSION
-    if((cfg->capture_legacy&~(NX_SFR_LEGACY_REBUILD|NX_IPS_LEGACY_LOCK|NX_IPS_LEGACY_WAKE|NX_SFR_CAPTURE_DEFAULT))||
+    if((cfg->capture_legacy&~(NX_SFR_LEGACY_REBUILD|NX_IPS_LEGACY_LOCK|NX_IPS_LEGACY_WAKE|NX_SFR_LEGACY_HANDOFF|NX_SFR_CAPTURE_DEFAULT))||
        cfg->session_mode>1||cfg->calltrace_enabled>1||!nx_tex_valid(cfg->fx)||
        cfg->get_lifecycle!=expected.get_lifecycle||cfg->thread_create!=expected.thread_create||
        cfg->attr_init!=expected.attr_init||cfg->attr_stack!=expected.attr_stack||

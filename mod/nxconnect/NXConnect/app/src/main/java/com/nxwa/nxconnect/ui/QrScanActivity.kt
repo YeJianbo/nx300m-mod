@@ -41,6 +41,7 @@ class QrScanActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
 
     companion object {
         const val EXTRA_SSID = "ssid"
+        const val EXTRA_CAMERA_KEY = "camera_key"
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_WPA3 = "wpa3"
         const val EXTRA_OPEN = "open"
@@ -195,6 +196,7 @@ class QrScanActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             finishWith(Intent()
                 .putExtra(EXTRA_SSID, wifi.ssid)
                 .putExtra(EXTRA_PASSWORD, wifi.password)
+                .putExtra(EXTRA_CAMERA_KEY, wifi.cameraKey)
                 .putExtra(EXTRA_WPA3, wifi.wpa3)
                 .putExtra(EXTRA_OPEN, wifi.type == QrWifiType.OPEN))
             return

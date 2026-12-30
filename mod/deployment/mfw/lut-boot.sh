@@ -132,8 +132,7 @@ boot_note() {
     note="$(date -u '+%Y-%m-%dT%H:%M:%SZ') LUT_BOOT $*"
     printf '%s\n' "$note"
     [ "$boot_card_lost" = 0 ] || return 0
-    # Bounded control-event evidence survives battery removal. No frame I/O.
-    log=$source_root/logs/fn-key.log
+    log=${NX_FN_KEY_LOG:-$state/logs/fn-key.log}
     if [ -f "$log" ] && [ ! -L "$log" ]; then printf '%s\n' "$note" >> "$log" || :; fi
 }
 boot_diag_sample() {

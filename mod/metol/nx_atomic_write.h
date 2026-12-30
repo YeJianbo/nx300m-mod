@@ -78,4 +78,36 @@ static inline int nx_atomic_text_write_card(const char *directory,const char *na
     if(close(dir)&&confirmed)return -1;
     return confirmed?1:-1;
 }
+/* Rewrite an already-existing regular card file in place: no unlink, no
+ * rename, so this path creates, removes and replaces no directory entry.
+ * A missing target stays with nx_atomic_text_write_card, whose rename
+ * lands on an absent name. The fresh fd starts at offset 0; bytes go in
+ * before the shrink-to-fit truncate, so after a power cut the new text's
+ * first newline-terminated line is already complete when the new value
+ * is shorter, and a cut during the write leaves content the caller's
+ * strict reader rejects. Only for values whose readers fail safe on
+ * torn content. Returns 1 saved, -1 written but fsync unconfirmed,
+ * 0 failed or absent. */
+static inline int nx_text_write_card_existing(const char *directory,const char *name,const char *text,size_t length) {
+    char final_file[768];
+    int final_n=snprintf(final_file,sizeof final_file,"%s/%s",directory,name);
+    if(final_n<0||final_n>=(int)sizeof final_file)return 0;
+    struct stat target;
+    if(lstat(final_file,&target)||!S_ISREG(target.st_mode))return 0;
+    int fd=open(final_file,O_WRONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0)return 0;
+    struct stat st;
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)){close(fd);return 0;}
+    int ok=1;size_t written=0;
+    while(ok&&written<length) {
+        ssize_t n=write(fd,text+written,length-written);
+        if(n>0)written+=(size_t)n;
+        else if(n<0&&errno==EINTR)continue;
+        else ok=0;
+    }
+    if(ok&&st.st_size>(off_t)length&&ftruncate(fd,(off_t)length))ok=0;
+    int durable=ok&&!fsync(fd);
+    if(close(fd))ok=0;
+    return ok?(durable?1:-1):0;
+}
 #endif

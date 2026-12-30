@@ -1,4 +1,5 @@
-/* Small card preferences; atomic publication, never a per-frame path. */
+/* Small card preferences; atomic publication (lut-category rewrites its
+ * existing entry in place, see nx_ui_pref_write), never a per-frame path. */
 static const char *nx_ui_data_root(void) {
     const char *data=getenv("NX300M_MOD_SOURCE_ROOT");return data&&*data?data:root;
 }
@@ -71,26 +72,53 @@ static int nx_ui_pref_write(const char *name,const char *text) {
     int locked;
     do locked=flock(lock,LOCK_EX); while(locked&&errno==EINTR);
     if(locked){close(lock);return 0;}
-    int result=0;
+    int result=0,existing_regular=0,category_absent=0;
+    int category=!strcmp(name,"lut-category");
     size_t length=strlen(text);
     {
         int existing=open(file,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         if(existing>=0){
             char current[256];struct stat64 cst;
-            if(!__fxstat64(3,existing,&cst)&&S_ISREG(cst.st_mode)&&(size_t)cst.st_size==length&&length<=sizeof current){
-                size_t got=0;
-                while(got<length){
-                    ssize_t n=read(existing,current+got,length-got);
-                    if(n>0)got+=(size_t)n;
-                    else if(n<0&&errno==EINTR)continue;
-                    else break;
+            if(__fxstat64(3,existing,&cst)){
+                close(existing);
+                if(category)goto done; /* stat failed: never replace the entry */
+            }else if(!S_ISREG(cst.st_mode)){
+                close(existing);
+                if(category)goto done; /* non-regular target stays untouched */
+            }else{
+                existing_regular=1;
+                if((size_t)cst.st_size==length&&length<=sizeof current){
+                    size_t got=0;
+                    while(got<length){
+                        ssize_t n=read(existing,current+got,length-got);
+                        if(n>0)got+=(size_t)n;
+                        else if(n<0&&errno==EINTR)continue;
+                        else break;
+                    }
+                    if(category&&got!=length){close(existing);goto done;}
+                    if(got==length&&memcmp(current,text,length)==0){close(existing);result=1;goto done;}
                 }
-                if(got==length&&memcmp(current,text,length)==0){close(existing);result=1;goto done;}
+                close(existing);
             }
-            close(existing);
+        }else if(category){
+            /* Only a proven ENOENT may create lut-category, through the
+             * atomic path below. Any other open/stat outcome fails this
+             * save without unlink/rename; a later save retries. */
+            if(errno!=ENOENT)goto done;
+            if(!__lxstat64(3,file,&st))goto done;
+            if(errno!=ENOENT)goto done;
+            category_absent=1;
         }
     }
-    result=nx_atomic_text_write_card(directory,name,text,length)==1;
+    /* Reuse the category entry on FAT. A torn navigation value simply
+     * resets the initial group, so it is safe to update in place. */
+    if(category){
+        if(existing_regular)
+            result=nx_text_write_card_existing(directory,name,text,length)==1;
+        else if(category_absent)
+            result=nx_atomic_text_write_card(directory,name,text,length)==1;
+    }else
+        result=nx_atomic_text_write_card(directory,name,text,length)==1;
 done:
     close(lock);
     return result;

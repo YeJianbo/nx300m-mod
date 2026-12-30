@@ -79,7 +79,13 @@ void nx_ips_release(struct nx_ips *s,unsigned reason) {
     lock(s); if(s->blockers[reason]) --s->blockers[reason]; changed(s); unlock(s);
 }
 void nx_ips_fault(struct nx_ips *s,int error) {
-    lock(s); s->error=error; s->requested=0; ++s->blockers[NX_IPS_RECOVERY]; changed(s); unlock(s);
+    lock(s);
+    /* Only a rejected Prepare preserves state, and only against an
+     * already-verified recoverable open failure: overwriting that error
+     * would strand held=2 where recoverable() can never retry it. Every
+     * other fault, including other codes, keeps its original meaning. */
+    if(error==NX_IPS_PREPARE_REJECTED&&recoverable(s)) { unlock(s); return; }
+    s->error=error; s->requested=0; ++s->blockers[NX_IPS_RECOVERY]; changed(s); unlock(s);
 }
 int nx_ips_frame_enter(struct nx_ips *s) {
     lock(s);

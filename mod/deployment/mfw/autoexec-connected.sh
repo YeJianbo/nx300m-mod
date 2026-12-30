@@ -5,15 +5,7 @@ export PATH
 [ "$#" -eq 0 ] || exit 1
 service=/mnt/mmc/nx300m-mod
 lens=/mnt/mmc/nx300m-lens-debug
-# A disabled boot must leave evidence: this check ran before log setup, so a
-# silent exit here looked identical to a broken card. One line, then stop.
-if [ -e "$service/DISABLED" ]; then
-    mkdir -p "$service/logs" 2>/dev/null || :
-    printf '%s autoexec skip: DISABLED marker\n' \
-        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-        >>"$service/logs/fn-key.log" 2>/dev/null || :
-    exit 0
-fi
+[ ! -e "$service/DISABLED" ] || exit 0
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 # Wi-Fi may not have an address at boot. The daemon listens on all interfaces
 # and refreshes discovery as the stock Remote Viewfinder brings Wi-Fi up.
@@ -22,10 +14,18 @@ export NX_REMOTE_CUSTOM_KEY=0 NX_REMOTE_PANEL_SHORTCUT=1
 # Physical entry for the panel and zero-UI look cycling. The Custom button
 # carries the mod gestures (tap = next look, hold = panel); Fn stays stock.
 export NX_REMOTE_PANEL_KEY=custom
-# Fn-entry evidence must survive power-off: the daemon's stderr lands in the
-# RAM state directory, so the trigger chain logs to this card file instead.
-mkdir -p "$service/logs" 2>/dev/null || :
-export NX_FN_KEY_LOG="$service/logs/fn-key.log"
+# Keep panel and service descriptors off the removable volume during suspend.
+# Explicit boot diagnostics still need to survive a power cycle.
+if [ "${NX_BOOT_MILESTONE_SYNC:-0}" = 1 ] ||
+   { [ -f "$service/BOOT_MILESTONE_SYNC" ] && [ ! -L "$service/BOOT_MILESTONE_SYNC" ]; }; then
+    log_dir=$service/logs
+else
+    log_dir=/tmp/nx300m-mfw/state/logs
+    [ ! -L /tmp/nx300m-mfw ] && [ ! -L /tmp/nx300m-mfw/state ] || exit 1
+fi
+[ ! -L "$log_dir" ] && [ ! -L "$log_dir/fn-key.log" ] && [ ! -L "$log_dir/fn-key.log.rotating" ] || exit 1
+(umask 077; mkdir -p "$log_dir") || exit 1
+export NX_FN_KEY_LOG="$log_dir/fn-key.log"
 # Boot-time rotation (P2-4 v2): the card log previously grew without bound
 # (1.5 MB in one session). At boot the log is quiescent — the daemon, helper
 # and every other writer start after this point — so cap it here: over

@@ -430,14 +430,14 @@ case $action in
     highiso-nr-0|highiso-nr-1|highiso-nr-2)
         level=${action##*-}
         script=$ROOT/high-iso-nr-control.sh
-        [ -r "$script" ] && [ ! -L "$script" ] || { printf '高感降噪控制脚本不可用\n' >&2; exit 69; }
+        [ -r "$script" ] && [ ! -L "$script" ] || { printf '降噪控制脚本不可用\n' >&2; exit 69; }
         line=$(/bin/sh "$script" "$level") || exit 1
         set -- $line
-        [ "$#" -eq 9 ] && [ "${3:-}" = "$level" ] || { printf '高感降噪读回不一致\n' >&2; exit 70; }
+        [ "$#" -eq 9 ] && [ "${3:-}" = "$level" ] || { printf '降噪控制读回不一致\n' >&2; exit 70; }
         case $level in
-            0) text='高感降噪已关' ;;
-            1) text='高感降噪已设为轻' ;;
-            *) text='高感降噪已设为强' ;;
+            0) text='已恢复原厂降噪' ;;
+            1) text='已设为细节优先' ;;
+            *) text='已设为低降噪' ;;
         esac
         data=${NX300M_MOD_SOURCE_ROOT:-$ROOT}
         case $data in

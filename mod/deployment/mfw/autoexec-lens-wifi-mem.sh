@@ -10,8 +10,7 @@
 #   runs `apply` when the two bytes are still stock. `status`/`apply` already
 #   report the final bytes and verification, so the old before/action/after
 #   triple is gone.
-# - Card logs are written only when the state changed or something failed;
-#   the previous version created a new log directory on every wake.
+# - Keep automatic diagnostics in RAM. Explicit requests retain card receipts.
 PATH=/bin:/usr/bin:/sbin:/usr/sbin
 export PATH
 root=/mnt/mmc/nx300m-lens-debug
@@ -56,7 +55,7 @@ for command in nice timeout cp cmp chmod stat awk mkdir rm sed; do
 done
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 worker='
-    root=$1; base=$2; source_id=$3; run_id=$4; camera_pid=$5; camera_start=$6
+    root=$1; base=$2; source_id=$3; run_id=$4; camera_pid=$5; camera_start=$6; log_root=$7
     for path in /proc/self/fd/*; do
         fd=${path##*/}
         case $fd in ""|*[!0-9]*|0|1|2) continue ;; esac
@@ -89,8 +88,8 @@ worker='
     # Invalidate any complete marker from an earlier attempt with this fixed
     # run id before this attempt can overwrite the shared log directory.
     if [ "$(stat -c "%d:%i" "$root" 2>/dev/null)" = "$source_id" ] &&
-       [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ]; then
-        rm -f "$root/logs/$run_id/complete.txt" 2>/dev/null || :
+       [ ! -L "$log_root/logs" ] && [ ! -L "$log_root/logs/$run_id" ]; then
+        rm -f "$log_root/logs/$run_id/complete.txt" 2>/dev/null || :
     fi
     keep_log=0
     finish() {
@@ -99,10 +98,10 @@ worker='
         printf "worker_exit=%s\n" "$result" >> "$ram/session.txt"
         if [ "$keep_log" -eq 1 ] || [ "$result" -ne 0 ]; then
             if [ "$(stat -c "%d:%i" "$root" 2>/dev/null)" = "$source_id" ] &&
-               [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ] &&
-               mkdir -p "$root/logs/$run_id"; then
+               [ ! -L "$log_root/logs" ] && [ ! -L "$log_root/logs/$run_id" ] &&
+               mkdir -p "$log_root/logs/$run_id"; then
                 _log_rc=0
-                destination=$root/logs/$run_id
+                destination=$log_root/logs/$run_id
                 rm -f "$destination/complete.txt" 2>/dev/null || :
                 for path in "$ram"/*.txt "$ram"/*.json "$ram"/*.log; do
                     [ -f "$path" ] || continue
@@ -114,7 +113,7 @@ worker='
                 done
                 if [ "$_log_rc" = 0 ] && [ ! -L "$destination/complete.txt" ]; then
                     printf "worker_exit=%s\n" "$result" > "$destination/complete.txt"
-                    printf "entry_version=wifi-mem-3\nstage=logged result=%s\n" "$result" > "$root/wifi-mem-entry.log" 2>/dev/null || :
+                    printf "entry_version=wifi-mem-3\nstage=logged result=%s\n" "$result" > "$log_root/wifi-mem-entry.log" 2>/dev/null || :
                 else
                     [ "$result" = 0 ] && result=1
                 fi
@@ -215,12 +214,14 @@ run_id=
 IFS= read -r run_id < "$root/WIFI_MEM_RUN_ID" || :
 case $run_id in ''|*[!0-9A-Za-z-]*) exit 0 ;; esac
 [ "${#run_id}" -le 64 ] || exit 0
+log_root=$base
+[ ! -r "$root/WIFI_MEM_REQUEST" ] || log_root=$root
 # Invalidate the previous attempt's completion marker before handing off to
 # the asynchronous worker, so an observer of this fixed run id never reads a
 # stale result as the new attempt's outcome.
 if [ "$(stat -c '%d:%i' "$root" 2>/dev/null)" = "$source_id" ] &&
-   [ ! -L "$root/logs" ] && [ ! -L "$root/logs/$run_id" ]; then
-    rm -f "$root/logs/$run_id/complete.txt" 2>/dev/null || :
+   [ ! -L "$log_root/logs" ] && [ ! -L "$log_root/logs/$run_id" ]; then
+    rm -f "$log_root/logs/$run_id/complete.txt" 2>/dev/null || :
 fi
-nice -n 19 /bin/sh -c "$worker" sh "$root" "$base" "$source_id" "$run_id" "$camera_pid" "$camera_start" </dev/null >/dev/null 2>&1 &
+nice -n 19 /bin/sh -c "$worker" sh "$root" "$base" "$source_id" "$run_id" "$camera_pid" "$camera_start" "$log_root" </dev/null >/dev/null 2>&1 &
 exit 0

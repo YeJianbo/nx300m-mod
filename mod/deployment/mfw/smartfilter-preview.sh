@@ -96,6 +96,9 @@ set -- "$operation" --pid "$camera_pid" --blob "$job/blob.bin"
 case $command in enable-s2-stock|stock) set -- "$@" --s2 ;; esac
 [ "$fixture" != 1 ] || set -- "$@" --fixture
 # Ordinary manual export preserves the loader's stricter persistence gate.
+if [ "$command" = diag-export ] && [ "${NX_FN_KEY_LOG:-}" = /tmp/nx300m-mfw/state/logs/fn-key.log ]; then
+    NX_FN_KEY_LOG=$source_root/logs/fn-key.log
+fi
 if [ "$command" = diag-export ] && [ -n "${NX_FN_KEY_LOG:-}" ]; then
     [ "$NX_FN_KEY_LOG" = "$source_root/logs/fn-key.log" ] || fail 'diagnostic log belongs to another source'
     set -- "$@" --diag-log "$NX_FN_KEY_LOG"

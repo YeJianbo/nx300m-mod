@@ -145,11 +145,16 @@ int nx_sfr_b2y_open(void *self) {
             leave(); return -12;
         }
         if(o->native) { ++o->skipped; leave(); return -16; }
-        /* This is BEFORE the original takes +0x44. Prepare is too late. */
+        /* Block mailbox updates and stream rebuilds throughout the drain,
+         * including the window before native Open takes +0x44. */
+        __sync_fetch_and_add(&s->b2y_leases,1);
         nx_ips_hold(&s->session,NX_IPS_CAPTURE);
         rc=drain_observed(s,1,&s->b2y_drain_calls,&s->b2y_drain_waits,&s->b2y_drain_total_ms,&s->b2y_drain_max_ms);
         if(rc&&rc!=NX_IPS_TIMEOUT&&rc!=NX_IPS_RETAINED) {
-            ++o->skipped; nx_ips_release(&s->session,NX_IPS_CAPTURE); leave(); return rc;
+            ++o->skipped;
+            nx_ips_release(&s->session,NX_IPS_CAPTURE);
+            __sync_fetch_and_sub(&s->b2y_leases,1);
+            leave(); return rc;
         }
         /* Stock callers do not test Open's return before Prepare/Operate.
          * A slow preview is not a failed native Open: keep CAPTURE held and
@@ -159,7 +164,6 @@ int nx_sfr_b2y_open(void *self) {
         lease_start=session_ms();
         o->opened_ms=lease_start;
         ++o->native;
-        __sync_fetch_and_add(&s->b2y_leases,1);
     } else lease_start=session_ms();
     int (*original)(void *)=(void *)nx_sfr_config.original[NX_SFR_B2Y_OPEN];
     rc=original(self);

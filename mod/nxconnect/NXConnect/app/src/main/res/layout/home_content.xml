@@ -216,6 +216,32 @@
           <com.google.android.material.button.MaterialButton
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:id="@+id/btnAuthPair"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:text="配对相机"
+            android:minHeight="60dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:textColor="@color/nx_on_surface"
+            android:textSize="17sp"
+            android:gravity="start|center_vertical"
+            app:cornerRadius="0dp"
+            app:icon="@drawable/ic_oneui_connect"
+            app:iconSize="24dp"
+            app:iconTint="@color/nx_primary"
+            app:iconPadding="14dp"
+            app:iconGravity="start" />
+          <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginStart="58dp"
+            android:layout_marginEnd="20dp"
+            android:background="@color/nx_outline_variant" />
+          <com.google.android.material.button.MaterialButton
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             android:id="@+id/btnScan"
             style="@style/Widget.Material3.Button.TextButton"
             android:text="扫码连接"

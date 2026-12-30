@@ -73,11 +73,17 @@ for name in mfw-entry.log remote.log supervisor.log service.state remote.pid \
             latest-diagnostic; do
     append_file "$name" "$STATE/$name"
 done
-if [ -f "$source_root/logs/fn-key.log" ] && [ ! -L "$source_root/logs/fn-key.log" ]; then
-    append_file 'logs/fn-key.log' "$source_root/logs/fn-key.log"
-else
+if [ -f "$STATE/logs/fn-key.log" ] && [ ! -L "$STATE/logs/fn-key.log" ]; then
     append_file 'logs/fn-key.log' "$STATE/logs/fn-key.log"
+else
+    append_file 'logs/fn-key.log' "$source_root/logs/fn-key.log"
 fi
+if [ -f "$STATE/logs/fn-key.log" ] && [ -f "$source_root/logs/fn-key.log" ] && [ ! -L "$source_root/logs/fn-key.log" ]; then
+    append_file 'card/logs/fn-key.log' "$source_root/logs/fn-key.log"
+fi
+for file in /tmp/nx300m-lens-wifi-mem/logs/*/session.txt; do
+    [ -f "$file" ] && append_file wifi-session "$file"
+done
 if [ -f /tmp/nx300m-mfw/bootstrap.log ] && [ ! -L /tmp/nx300m-mfw/bootstrap.log ]; then
     append_file 'bootstrap.log' /tmp/nx300m-mfw/bootstrap.log
 else

@@ -278,7 +278,8 @@ object NfcPayloadParser {
             else -> if (password.isEmpty() || password.length !in 8..63 || !password.all { it.code in 32..126 }) return null
         }
         if ('\u0000' in password) return null
-        return QrWifiCredential(ssid, password, type, hidden)
+        val key = value('K')?.takeIf { it.matches(Regex("[0-9a-f]{16}")) }
+        return QrWifiCredential(ssid, password, type, hidden, key)
     }
 
     /** 按未转义的分号切分字段；反斜杠转义下一个字符（`\;`、`\,`、`\:`、`\\`）。 */
@@ -326,6 +327,7 @@ data class QrWifiCredential(
     val password: String,
     val type: QrWifiType,
     val hidden: Boolean = false,
+    val cameraKey: String? = null,
 ) {
     val wpa3: Boolean get() = type == QrWifiType.WPA3
     val isWep: Boolean get() = type == QrWifiType.WEP

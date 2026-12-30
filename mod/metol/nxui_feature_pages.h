@@ -75,7 +75,7 @@ static int feature_hotspot_open,feature_hotspot_live_open,feature_hotspot_live_s
  * and this buffer is never written to a file. It is cleared when the page
  * closes or the hotspot stops. */
 static int feature_saved_value(const char *name,int fallback);
-static char feature_hotspot_password[24],feature_remote_address[32];
+static char feature_hotspot_password[24],feature_remote_address[48];
 static char feature_auth_key[17];
 static int feature_auth_pairing;
 static int feature_wifi_key_bind;
@@ -130,7 +130,7 @@ static long long feature_back_focus_deadline;
 /* High-ISO NR (N01): the panel action writes this preference only after
  * the control script's verified read-back, mirroring fw-shutter-safe. */
 static int feature_highiso_nr;
-static const char *const feature_highiso_nr_names[]={"关","轻","强"};
+static const char *const feature_highiso_nr_names[]={"原厂","细节优先","低降噪"};
 /* Interval shooting (I01/I02): saved presets only; the daemon owns the
  * running state and publishes status.txt under the runtime state dir. */
 static int feature_interval_sec=10,feature_interval_count=30;
@@ -496,9 +496,25 @@ static const char *feature_view_status_text(void) {
     return "叠层运行中";
 }
 static void feature_wireless_credentials_snapshot(void) {
-    if(mfw_preview!=7||strcmp(feature_hotspot_state,"on")!=0||
-       !feature_hotspot_live_security_known||feature_hotspot_live_open)
-        feature_hotspot_password[0]=0;
+    feature_hotspot_password[0]=0;
+    if(mfw_preview==7&&!strcmp(feature_hotspot_state,"on")&&
+       feature_hotspot_live_security_known&&!feature_hotspot_live_open){
+        FILE *conf=fopen("/var/run/nx300m-hotspot/runtime/hostapd.conf","r");
+        if(conf){
+            char line[256],pass[sizeof feature_hotspot_password]={0};
+            int match=0;
+            while(fgets(line,sizeof line,conf)){
+                line[strcspn(line,"\r\n")]=0;
+                if(!strncmp(line,"ssid=",5))match=!strcmp(line+5,feature_hotspot_ssid);
+                if(!strncmp(line,"wpa_passphrase=",15)){
+                    size_t len=strlen(line+15);
+                    if(len>=8&&len<sizeof pass)memcpy(pass,line+15,len+1);
+                }
+            }
+            if(match&&!ferror(conf))memcpy(feature_hotspot_password,pass,sizeof pass);
+            fclose(conf);
+        }
+    }
     feature_remote_address[0]=0;
     /* The pairing address is the hotspot address with the remote port; it is
      * only meaningful while the hotspot is up. */
@@ -1469,7 +1485,7 @@ static void feature_page(int page_id) {
              snprintf(value,sizeof value,"焦距 · 未读回");
          else snprintf(value,sizeof value,"%s",feature_shutter_safe_names[choice]);
          feature_add("安全快门","fw-shutter-safe",value,1);}
-        feature_add("高感降噪","highiso-nr-menu",feature_highiso_nr_names[feature_highiso_nr],1);
+        feature_add("降噪控制","highiso-nr-menu",feature_highiso_nr_names[feature_highiso_nr],1);
     }else if(page_id==5){
         feature_dial_boot=feature_saved_value("dial-boot",0);
         if(feature_dial_boot<0||feature_dial_boot>2)feature_dial_boot=0;
@@ -1571,16 +1587,6 @@ static void feature_page(int page_id) {
         int hotspot_busy=!strncmp(feature_hotspot_state,"starting",8)||!strcmp(feature_hotspot_state,"stopping");
         feature_add(hotspot_on?"关闭 MOD 热点":hotspot_busy?"热点切换中":"开启 MOD 热点",
             hotspot_on?"hotspot-stop":hotspot_busy?"unavailable":"hotspot-start","",!hotspot_busy);
-        if(hotspot_on)
-            feature_add("显示热点密码","hotspot-credentials","",1);
-        else
-            feature_add("显示热点密码","unavailable","",0);
-        /* Saved AP security. The write goes straight to the SD preference
-         * because the panel action whitelist is not part of this change; the
-         * hotspot script applies it on the next start. */
-        feature_add("热点密码","hotspot-password-toggle",
-            feature_hotspot_open?"关 · 开放网络":"开",1);
-        feature_add("网络信息","network-info","",1);
         /* 连接鉴权 state combines the persisted flag with the runtime's own
          * publication (remote-auth.status = pairing/on/off/failed, rewritten by
          * the daemon after every load and reload). A flag the daemon has not
@@ -1636,9 +1642,16 @@ static void feature_page(int page_id) {
             open_network?"关 · 建议开启":
             auth_confirmed?"关 · 兼容旧版":"关 · 待确认";
         const char *auth_action=(auth_saved_on||auth_bad)?"remote-auth-off":"remote-auth-on";
+        if(!auth_bad&&!auth_runtime_failed)
+            feature_add("配对手机",auth_saved_on?"remote-auth-key":"pair-phone",
+                        auth_saved_on?"显示配对码":"开启鉴权",1);
+        /* Saved AP security. The write goes straight to the SD preference
+         * because the panel action whitelist is not part of this change; the
+         * hotspot script applies it on the next start. */
+        feature_add("热点密码","hotspot-password-toggle",
+            feature_hotspot_open?"关 · 开放网络":"开",1);
+        feature_add("网络信息","network-info","",1);
         feature_add("连接鉴权",auth_action,auth_value,1);
-        if(auth_saved_on&&!auth_bad&&!auth_runtime_failed)
-            feature_add("显示连接密钥","remote-auth-key","",1);
         /* Boot-time hotspot opt-in. Kept last so the existing toggle/password
          * row positions stay stable for the panel tests. The service reads the
          * same preference after its HTTP listener is ready; the hotspot script
@@ -1648,15 +1661,16 @@ static void feature_page(int page_id) {
         feature_add("机顶无线键绑定","wifi-key-bind",
             feature_wifi_key_bind==1?"打开连接页":
             feature_wifi_key_bind==2?"开关热点":"原厂无线",1);
-        /* 5 GHz is an experimental speed-up path; the value names the band the
-         * AP really uses, including the honest 2.4 GHz fallback state. */
-        {int band=feature_hotspot_band(),fallback=feature_hotspot_fallback();
-         int active=feature_hotspot_active_band();
-         const char *band_text=fallback?"5G 不可用→2.4G":
-             active>=0&&active!=band?(band==1?"5G · 待重启":
-                 band==2?"5G 40M · 待重启":"2.4G · 待重启"):
-             band==1?"5 GHz (149)":band==2?"5 GHz 40MHz":"2.4 GHz";
-         feature_add("Wi-Fi 频段","hotspot-band",band_text,1);}
+        {static const char *const bands[]={"2.4 GHz","5 GHz (149)","5 GHz 40MHz"};
+         int band=feature_hotspot_band();
+         feature_add("Wi-Fi 频段","hotspot-band",bands[band],1);
+         if(hotspot_on){
+             int active=feature_hotspot_active_band();
+             if(feature_hotspot_fallback()&&band!=0)
+                 feature_add("实际频段","unavailable","回退 2.4 GHz",0);
+             else if(active>=0&&active!=band)
+                 feature_add("实际频段","unavailable",bands[active],0);
+         }}
         feature_add("检测 5G 硬件能力","hotspot-probe-5g","",1);
     }else if(page_id==8){
         feature_add("刷新状态","status","读取一次",1);
@@ -1971,8 +1985,8 @@ static int feature_action(const char *action) {
         if(mfw_readonly){message("截图模式不执行操作");return 1;}
         if(child){message("上一个操作仍在执行");return 1;}
         feature_page(4);
-        if(start_mfw_action(action))message("正在设置高感降噪…");
-        else message("高感降噪未能设置");
+        if(start_mfw_action(action))message("正在调整降噪…");
+        else message("降噪设置失败");
         return 1;
     }
     if(!strcmp(action,"interval-lcd-0")||!strcmp(action,"interval-lcd-1")){
@@ -2332,6 +2346,7 @@ static int feature_action(const char *action) {
     }
     if(!strcmp(action,"modules")){feature_page(8);start_mfw_action("status");return 1;}
     if(!strcmp(action,"unavailable")){message("当前不可用");return 1;}
+    if(!strcmp(action,"pair-phone"))action="remote-auth-on";
     if(!strcmp(action,"remote-auth-on")||!strcmp(action,"remote-auth-off")||!strcmp(action,"remote-auth-key")) {
         if(mfw_readonly){message("截图模式不执行操作");return 1;}
         if(child){message("上一个操作仍在执行");return 1;}
@@ -2343,13 +2358,11 @@ static int feature_action(const char *action) {
      * running is rejected here rather than queued. Telnet lives in the debug
      * menu (gui_debug.NX300M) and reaches the same scripts through the
      * standard panel-action path. */
-    if(!strcmp(action,"hotspot-start")||!strcmp(action,"hotspot-stop")||
-       !strcmp(action,"hotspot-credentials")){
+    if(!strcmp(action,"hotspot-start")||!strcmp(action,"hotspot-stop")){
         if(mfw_readonly){message("截图模式不执行操作");return 1;}
         if(child){message("上一个操作仍在执行");return 1;}
-        const char *panel_action=!strcmp(action,"hotspot-start")?"hotspot-toggle":
-            !strcmp(action,"hotspot-stop")?"hotspot-stop":"hotspot-credentials";
-        if(start_mfw_action(panel_action))message(!strcmp(action,"hotspot-credentials")?"正在读取热点密码…":"正在切换热点…");
+        if(start_mfw_action(!strcmp(action,"hotspot-start")?"hotspot-toggle":"hotspot-stop"))
+            message("正在切换热点…");
         else message("操作未能启动");
         return 1;
     }

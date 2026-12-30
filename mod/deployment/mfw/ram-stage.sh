@@ -313,6 +313,12 @@ fi
 
 if [ "$run" -eq 1 ]; then
     [ "$(readlink -f "$0")" = "$ROOT/mfw-ram-stage.sh" ] || fail 'resident launcher is not the verified RAM copy'
+    # Keep the physical card identity across wakes of the same daemon.
+    unset NX300M_MOD_CARD_CID
+    if [ "$SOURCE" = /mnt/mmc/nx300m-mod ] && [ -r /sys/block/mmcblk0/device/cid ] &&
+       IFS= read -r cid < /sys/block/mmcblk0/device/cid && [ "${#cid}" -eq 32 ]; then
+        export NX300M_MOD_CARD_CID="$cid"
+    fi
     cd "$ROOT"
     if [ "$mode" = service ]; then
         exec /bin/sh "$ROOT/start.sh" </dev/null >> "$STATE/service-entry.log" 2>&1 6>&-
@@ -590,7 +596,8 @@ else
 fi
 # The next wake reuses this snapshot only if every tuple still matches.
 if [ -n "$manifest_now" ] && [ -f "$manifest_now" ]; then
-    cp "$manifest_now" "$STATE/verify.snapshot" 2>/dev/null || :
+    cp "$manifest_now" "$STATE/verify.snapshot.new" &&
+        mv -f "$STATE/verify.snapshot.new" "$STATE/verify.snapshot" || fail 'cannot publish verified source snapshot'
 fi
 export NX300M_AUTO_START=1
 unset NX300M_RESTART_PENDING

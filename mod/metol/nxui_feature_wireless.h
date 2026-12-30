@@ -49,8 +49,8 @@ static void feature_wireless_qr_clear(void) {
 
 static uint64_t feature_wireless_qr_key(const char *ssid,const char *pass,int open) {
     uint64_t h=1469598103934665603ULL;
-    const char *parts[2]={ssid,pass?pass:""};
-    for(int p=0;p<2;p++){
+    const char *parts[3]={ssid,pass?pass:"",feature_auth_key};
+    for(int p=0;p<3;p++){
         for(const unsigned char *s=(const unsigned char *)parts[p];*s;s++){
             h^=(uint64_t)(*s);
             h*=1099511628211ULL;
@@ -78,6 +78,10 @@ static const struct nx_qr *feature_wireless_qr_get(const char *ssid,const char *
     int len=open?
         snprintf(payload,sizeof payload,"WIFI:T:nopass;S:%s;;",esc_ssid):
         snprintf(payload,sizeof payload,"WIFI:T:WPA;S:%s;P:%s;;",esc_ssid,esc_pass);
+    if(feature_auth_key[0]&&len>1&&len<(int)sizeof payload){
+        len-=1;
+        len+=snprintf(payload+len,sizeof payload-len,"K:%s;;",feature_auth_key);
+    }
     if(len<=0||len>=(int)sizeof payload){
         feature_wireless_qr_cache.key=key;
         feature_wireless_qr_cache.failed=1;
@@ -235,24 +239,24 @@ static void feature_draw_wireless_card(void) {
     static const char *titles[]={"热点未开启","正在开启热点","热点已开启",
         "正在关闭热点","热点启动失败","热点状态未知"};
     const struct nk_color soft=nk_rgb(164,179,196),white=nk_rgb(228,236,246);
-    if(feature_auth_key[0]){
-        if(mfw_selected>=0&&mfw_selected<item_count&&
-           !strcmp(items[mfw_selected].command,"remote-auth-key")){
-            lut_place(x+12,132,w-24,32);
-            nk_label_colored(ctx,"账户  nxmod",NK_TEXT_CENTERED,white);
-            lut_place(x+12,210,w-24,28);
-            nk_label_colored(ctx,"连接密钥",NK_TEXT_CENTERED,soft);
-            lut_place(x+12,245,w-24,36);
-            nk_label_colored(ctx,feature_auth_key,NK_TEXT_CENTERED,white);
-            return;
-        }
+    if(feature_auth_key[0]&&(mfw_selected<0||mfw_selected>=item_count||
+       strcmp(items[mfw_selected].command,"remote-auth-key"))){
         memset(feature_auth_key,0,sizeof feature_auth_key);
+        feature_wireless_qr_clear();
     }
     const int open=feature_hotspot_live_open;
     const struct nx_qr *qr=NULL;
     if(kind==FEATURE_WIRELESS_ON&&feature_hotspot_live_security_known)
         qr=feature_wireless_qr_get(feature_hotspot_ssid,feature_hotspot_password,open);
     else feature_wireless_qr_clear();
+    if(feature_auth_key[0]){
+        lut_place(x+12,68,w-24,28);
+        nk_label_colored(ctx,qr?"NXConnect 扫码配对":"连接密钥",NK_TEXT_CENTERED,white);
+        if(qr)feature_wireless_draw_qr(canvas,qr,x+(w-235.0f)/2.0f,96.0f,235.0f);
+        lut_place(x+12,qr?350:210,w-24,36);
+        nk_label_colored(ctx,feature_auth_key,NK_TEXT_CENTERED,white);
+        return;
+    }
     struct nk_color state_color=kind==FEATURE_WIRELESS_ON?nk_rgb(150,232,186):
         kind==FEATURE_WIRELESS_FAILED?nk_rgb(240,150,140):soft;
     nk_fill_rect(canvas,nk_layout_space_rect_to_screen(ctx,nk_rect(x,60,w,4)),2,state_color);
@@ -284,7 +288,7 @@ static void feature_draw_wireless_card(void) {
     }else if(feature_hotspot_password[0]){
         feature_wireless_wrap(x+16,218,w-32,60,"二维码未生成，请用密码连接 Wi-Fi。",white);
     }else{
-        feature_wireless_wrap(x+16,218,w-32,58,"选「显示热点密码」查看二维码。",white);
+        feature_wireless_wrap(x+16,218,w-32,58,"未读到热点密码，请重新开启热点。",white);
     }
     const char *labels[]={"网络","密码","App 地址"};
     const char *remote=feature_wireless_display_address(feature_remote_address);

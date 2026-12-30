@@ -446,7 +446,9 @@ static void ram_capture_retained_test(void) {
     }
     REQUIRE(ram_runtime->session.held==1);
     REQUIRE(!sem_trywait(&native_semaphore[2]));
+    unsigned before=ram_runtime->session.capture_handoffs;
     ram_b2y_open_call();
+    REQUIRE(ram_runtime->session.capture_handoffs==before+1);
     REQUIRE(ram_runtime->b2y_leases==1&&ram_runtime->session.held==1);
     REQUIRE(!sem_post(&native_semaphore[2]));
     REQUIRE(!ram_prepare()); REQUIRE(ram_finish()==1); ram_b2y_close_call();

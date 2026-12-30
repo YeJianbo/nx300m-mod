@@ -181,12 +181,7 @@ static inline int nx_lut_choice_write_root(const char *root,const struct nx_lut_
     char text[520];
     int length=snprintf(text,sizeof text,"NXCH1 %llu %08x %s",next,nx_tune_checksum(body),body);
     int fd=length>0&&length<(int)sizeof text?open(path[slot],O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600):-1;
-    int ok=fd>=0&&nx_lut_choice_regular_fd(fd)&&!ftruncate(fd,0);
-    size_t written=0;
-    while(ok&&written<(size_t)length) {
-        ssize_t n=write(fd,text+written,(size_t)length-written);
-        if(n>0)written+=(size_t)n;else if(n<0&&errno==EINTR)continue;else ok=0;
-    }
+    int ok=nx_lut_slot_overwrite(fd,text,(size_t)length);
     int durable=ok&&!fsync(fd);
     if(fd>=0&&close(fd))ok=0;
     struct nx_lut_choice check;

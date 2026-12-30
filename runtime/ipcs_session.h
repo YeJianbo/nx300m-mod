@@ -17,7 +17,8 @@ enum nx_ips_state { NX_IPS_IDLE, NX_IPS_OPENING, NX_IPS_READY,
 enum nx_ips_reason { NX_IPS_CAPTURE, NX_IPS_STREAM, NX_IPS_CONTROL,
                      NX_IPS_RECOVERY, NX_IPS_REASONS };
 enum nx_ips_error { NX_IPS_BUSY=1, NX_IPS_CHANNEL_BUSY=2, NX_IPS_RETAINED=3,
-                    NX_IPS_TIMEOUT=-110, NX_IPS_UNCERTAIN=-117 };
+                    NX_IPS_TIMEOUT=-110, NX_IPS_UNCERTAIN=-117,
+                    NX_IPS_PREPARE_REJECTED=-123 };
 #define NX_IPS_LOCKS 5U /* lifecycle first, then channels 0..3 */
 struct nx_ips_api {
     void *locks[NX_IPS_LOCKS];

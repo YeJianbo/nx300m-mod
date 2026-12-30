@@ -96,6 +96,9 @@ internal object WireBase64 {
     }
 }
 
+private const val PAIRING_HINT = "请在相机「手机连接」中开启「连接鉴权」，再重新连接"
+class CameraPairingRequired : java.io.IOException(PAIRING_HINT)
+
 /**
  * NX500 相机客户端。
  *
@@ -393,6 +396,10 @@ class NxCamera(
         // useful status. Nothing here attempts to resume camera media access.
         NxLog("相册目录请求失败 HTTP $status${code?.let { " ($it)" }.orEmpty()}：$body")
         val statusText = "HTTP $status" + code?.let { "，$it" }.orEmpty()
+        if (status == 403 && code == "pairing_required") {
+            return DirListing(path, emptyList(), emptyList(), ok = false,
+                err = PAIRING_HINT, pairingRequired = true)
+        }
         return DirListing(path, emptyList(), emptyList(), ok = false, err = "$message（$statusText）")
     }
 
@@ -452,6 +459,7 @@ class NxCamera(
     /** 列出 DCIM 根下的所有相片目录（按名称倒序 = 最新在前） */
     suspend fun listFolders(): List<String> {
         val root = listDir("")
+        if (root.pairingRequired) throw CameraPairingRequired()
         if (!root.ok) throw NxException("读取 DCIM 失败：${root.err}")
         return root.dirs.sortedDescending()
     }
@@ -459,6 +467,7 @@ class NxCamera(
     /** 列出某目录下的媒体文件（照片+视频+RAW），按序号倒序 = 最新在前 */
     suspend fun listMedia(folder: String): List<MediaEntry> {
         val listing = listDir(folder)
+        if (listing.pairingRequired) throw CameraPairingRequired()
         if (!listing.ok) throw NxException("读取 $folder 失败：${listing.err}")
         return listing.files
             .filter { MediaEntry.isMedia(it) }
