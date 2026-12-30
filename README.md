@@ -15,7 +15,7 @@
 <p align="center">
   📥 <a href="https://github.com/YeJianbo/nx300m-mod/releases"><strong>下载最新版</strong></a>
   &nbsp;·&nbsp;
-  📱 <!-- nxconnect-apk-shortcut:start --><a href="https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.17/NXConnect-NX300M-v0.23.2.apk"><strong>安卓 APK</strong></a><!-- nxconnect-apk-shortcut:end -->
+  📱 <!-- nxconnect-apk-shortcut:start --><a href="https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.22/NXConnect-NX300M-v0.23.3.apk"><strong>安卓 APK</strong></a><!-- nxconnect-apk-shortcut:end -->
   &nbsp;·&nbsp;
   📖 <a href="docs/INSTALL.md"><strong>安装与升级</strong></a>
   &nbsp;·&nbsp;
@@ -23,7 +23,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/INSTALL.md"><img src="https://img.shields.io/badge/Camera-NX300M%201.15%20%2B%20MFW-20C997?style=flat-square&logo=samsung&logoColor=white" height="20" alt="Camera" /></a>&nbsp;<a href="docs/NXCONNECT.md"><img src="https://img.shields.io/badge/Android-7.0%2B%20(SDK%2035)-20C997?style=flat-square&logo=android&logoColor=white" height="20" alt="Android" /></a>&nbsp;<!-- nxconnect-apk-badge:start --><a href="https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.17/NXConnect-NX300M-v0.23.2.apk"><img src="https://img.shields.io/badge/NXConnect-v0.23.2-00BCD4?style=flat-square" height="20" alt="NXConnect v0.23.2 APK" /></a><!-- nxconnect-apk-badge:end -->&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" height="20" alt="License" /></a>
+  <a href="docs/INSTALL.md"><img src="https://img.shields.io/badge/Camera-NX300M%201.15%20%2B%20MFW-20C997?style=flat-square&logo=samsung&logoColor=white" height="20" alt="Camera" /></a>&nbsp;<a href="docs/NXCONNECT.md"><img src="https://img.shields.io/badge/Android-7.0%2B%20(SDK%2035)-20C997?style=flat-square&logo=android&logoColor=white" height="20" alt="Android" /></a>&nbsp;<!-- nxconnect-apk-badge:start --><a href="https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.22/NXConnect-NX300M-v0.23.3.apk"><img src="https://img.shields.io/badge/NXConnect-v0.23.3-00BCD4?style=flat-square" height="20" alt="NXConnect v0.23.3 APK" /></a><!-- nxconnect-apk-badge:end -->&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" height="20" alt="License" /></a>
 </p>
 
 <p align="center">
@@ -74,7 +74,7 @@
 | **Windows 电脑装卡 / 无损升级 / LUT 工作台** | `NX300M-MOD-Windows-<版本>.zip` | 解压后运行 `NX300M-MOD.exe`，无需 Python 环境 |
 | **已有 MOD 命令行脚本无损升级** | `NX300M-MOD-Upgrade-<版本>.zip` | 支持 `preview.8` 及之后版本升级，保留个人 LUT、分组与设置 |
 | **空白 MFW 存储卡手动首装** | `NX300M-MOD-SD-<版本>.zip` | 解压到存储卡根目录即可（确认卡内含 `autoexec.sh` 与 `nx300m-mod/`） |
-| **Android 手机伴侣** | <!-- nxconnect-apk-row:start -->[NXConnect-NX300M-v0.23.2.apk](https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.17/NXConnect-NX300M-v0.23.2.apk)（`v0.1.0-preview.17`）<!-- nxconnect-apk-row:end --> | 直接侧载安装，配合相机热点扫码或手动发现连接 `:8781` |
+| **Android 手机伴侣** | <!-- nxconnect-apk-row:start -->[NXConnect-NX300M-v0.23.3.apk](https://github.com/YeJianbo/nx300m-mod/releases/download/v0.1.0-preview.22/NXConnect-NX300M-v0.23.3.apk)（`v0.1.0-preview.22`）<!-- nxconnect-apk-row:end --> | 直接侧载安装，配合相机热点扫码或手动发现连接 `:8781` |
 
 > [!TIP]
 > 装卡插回已关机的相机开机后，首次 RAM 加载需要几秒到十几秒，请等屏幕右上角可拍张数刷出后再按 `Custom` 键。若需临时彻底跳过 MOD，在卡内 `nx300m-mod/` 目录新建空文件 `DISABLED` 即可。
